@@ -356,16 +356,6 @@ pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
     crate::records::line(frames);
     crate::draw::in_place_indirect_line(frames);
-    let [twins, moved, lost] =
-        [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    if twins > 0 {
-        tracing::info!(
-            "raw twins of buffer views made per frame: {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
-            twins as f64 / frames,
-            moved as f64 / frames,
-            lost as f64 / frames
-        );
-    }
 }
 
 /// `f` of the title heap at `heap`, if that heap still exists; it stays

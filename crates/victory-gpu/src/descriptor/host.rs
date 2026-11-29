@@ -3921,18 +3921,15 @@ fn buffer_view_ok(
             .is_some_and(|end| end <= width)
 }
 
-/// Raw twins made since the last frame line, and those of them that
-/// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
-/// these that could not be moved there (null).
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
 /// no raw view. An AMD descriptor of a raw buffer is its address (48 bits),
 /// its bytes and flags; only one that says just that is changed, and only
 /// where what the handle points at is the descriptor. False: not moved.
+/// Tests only since the raw twins it moved went (the card measurement in
+/// `indirect` still uses it).
+#[cfg(test)]
 pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
     // (Off dwords too, as the typed view it stands for begins there: a view
     // of 16 bit values at an odd one.)
@@ -3965,42 +3962,6 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
         words.add(2).write(bytes - by);
     }
     true
-}
-
-/// The bytes a buffer view the host takes ([`buffer_view_ok`]) shows as a raw
-/// view (first dword, dwords, and the bytes past that dword it begins: a raw
-/// view begins on 16 bytes); of a buffer of `width` bytes.
-fn twin_window(
-    format: DXGI_FORMAT,
-    first: u64,
-    count: u32,
-    stride: u32,
-    raw: bool,
-    width: u64,
-) -> Option<(u64, u32, u32)> {
-    use std::sync::atomic::Ordering::Relaxed;
-    TWINS[0].fetch_add(1, Relaxed);
-    let element = if raw {
-        4
-    } else if stride > 0 {
-        u64::from(stride)
-    } else {
-        crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes)
-    };
-    let (start, end) = (
-        first * element,
-        ((first + u64::from(count)) * element).next_multiple_of(4),
-    );
-    let end = end.min(width & !3);
-    let from = start & !(RAW_ALIGN - 1);
-    if end <= start {
-        return None;
-    }
-    let dwords = u32::try_from((end - from) / 4).ok()?;
-    if from != start {
-        TWINS[1].fetch_add(1, Relaxed);
-    }
-    Some((from / 4, dwords, (start - from) as u32))
 }
 
 fn mirrored_srv(
@@ -4235,32 +4196,6 @@ fn buffer_srv(
             host.device
                 .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin)
         };
-    } else if let Some(twin) = twin {
-        let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0
-                && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
-                    && move_raw(twin, start, count.saturating_mul(4), by))
-            {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
-        } else {
-            null_buffer_view(twin);
-        }
     }
     Some(Some(shadow.buffer.clone()))
 }
@@ -4403,37 +4338,6 @@ fn buffer_uav(
                 twin,
             )
         };
-    } else if let Some(twin) = twin {
-        let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                CounterOffsetInBytes: 0,
-                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device.CreateUnorderedAccessView(
-                    &shadow.buffer,
-                    None::<&ID3D12Resource>,
-                    Some(&desc),
-                    twin,
-                );
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0
-                && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
-                    && move_raw(twin, start, count.saturating_mul(4), by))
-            {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
-        } else {
-            null_buffer_view(twin);
-        }
     }
     Some(Some(shadow.buffer.clone()))
 }
@@ -5647,26 +5551,6 @@ mod tests {
         ));
         // a structured view the host takes as it is
         assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 1, 10, 12, false, 4096));
-    }
-
-    /// The raw twin of a view shows the same bytes: typed and structured ones
-    /// that begin on 16 bytes, whole dwords, none past the buffer.
-    #[test]
-    fn raw_twins_show_the_views_bytes() {
-        let (u16s, u32s, none) = (DXGI_FORMAT(57), DXGI_FORMAT(42), DXGI_FORMAT_UNKNOWN);
-        assert_eq!(twin_window(u32s, 4, 10, 0, false, 4096), Some((4, 10, 0)));
-        assert_eq!(twin_window(u16s, 8, 7, 0, false, 4096), Some((4, 4, 0)));
-        // the last dword would reach past the buffer
-        assert_eq!(twin_window(u16s, 8, 7, 0, false, 30), Some((4, 3, 0)));
-        assert_eq!(twin_window(none, 2, 3, 24, false, 4096), Some((12, 18, 0)));
-        assert_eq!(
-            twin_window(DXGI_FORMAT_R32_TYPELESS, 8, 5, 0, true, 4096),
-            Some((8, 5, 0))
-        );
-        // where no raw view begins: from the 16 bytes below
-        assert_eq!(twin_window(none, 1, 3, 24, false, 4096), Some((4, 20, 8)));
-        assert_eq!(twin_window(u32s, 1, 10, 0, false, 4096), Some((0, 11, 4)));
-        assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
     }
 
     /// What a slot is made as is made beside the heap and copied in whole: the
