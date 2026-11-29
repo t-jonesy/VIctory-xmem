@@ -10,8 +10,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// (The translator's largest file, emit/lower.rs, is 887 KiB of source.)
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -250,7 +250,8 @@ mod tests {
             "extension not allowed"
         );
         assert!(
-            !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
+            // Short lines, so only the size can refuse it.
+            check("a.rs", &b"a\n".repeat(600 * 1024)) == ["1228800 bytes exceeds the 1048576-byte limit"],
             "too big"
         );
     }
