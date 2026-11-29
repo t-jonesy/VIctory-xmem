@@ -1715,7 +1715,7 @@ impl State {
         } else {
             DEPTH_WRITE
         };
-        let settled_state = state | 0;
+        let settled_state = state;
         if self.settled == (list.epoch(), self.depth, settled_state) {
             return true;
         }

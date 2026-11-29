@@ -209,9 +209,9 @@ pub fn run(
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
-    if native.is_some() {
+    if let Some(native) = native {
         let durable = if all.is_empty() {
-            native.unwrap()
+            native
         } else {
             known::artifacts(&dir)
         };
