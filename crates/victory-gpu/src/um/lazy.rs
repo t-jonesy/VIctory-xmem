@@ -493,7 +493,7 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             .take_while(|&i| kind(i) == (touched, seen))
             .count();
         let (base, from) = (at + k * K64, offset + (k * K64) as u64);
-        let protection = if touched { READ_WRITE } else { 0 };
+        let protection = if touched { READ_WRITE } else { 0 } | hidden_unless(seen);
         let shown = super::map(id, from, n * K64, base, protection);
         if shown {
             count(if seen { SEEN_AT_ONCE } else { NOT_SEEN }, n as u64);
@@ -620,6 +620,18 @@ fn reserve(base: usize) -> bool {
     }
 }
 
+/// `HIDDEN` for a page the card has not been shown yet, so it is mapped
+/// lazily, except with the card's own ray-tracing node test: its walk reads
+/// title memory with no fault to reveal a hidden page, so a hidden page reads
+/// as zeros and geometry goes black (#33, #38).
+fn hidden_unless(seen: bool) -> u32 {
+    if seen || victory_shader::emit::host_bvh() {
+        0
+    } else {
+        HIDDEN
+    }
+}
+
 fn make(entry: u64, base: usize) -> bool {
     let Some(um) = get() else {
         return false;
@@ -637,7 +649,7 @@ fn make(entry: u64, base: usize) -> bool {
     if !reserve(base) {
         return false;
     }
-    let protection = READ_WRITE;
+    let protection = READ_WRITE | hidden_unless(entry & SEEN != 0);
     if !um.show_as(memory, (entry >> INDEX) * K64 as u64, K64, base, protection) {
         unsafe {
             mem::VirtualFree(
