@@ -49,6 +49,18 @@ patched() {
   git -C "$1" submodule -q foreach --recursive 'git diff --full-index --ignore-submodules=dirty HEAD'
 }
 
+# Whether deps/<name> is still exactly what .git/um-patch recorded. A record
+# written before patched() used --full-index holds abbreviated ids; compare
+# those the old way, or the first patch update after the switch stops here
+# and tools/patch.sh would write the old diff back over it.
+unchanged() {
+  local want
+  want=$(sha256sum < "$1/.git/um-patch")
+  [ "$(patched "$1" | sha256sum)" = "$want" ] && return
+  [ "$({ git -C "$1" diff --ignore-submodules=dirty HEAD
+         git -C "$1" submodule -q foreach --recursive 'git diff --ignore-submodules=dirty HEAD'; } | sha256sum)" = "$want" ]
+}
+
 submodule_of() {
   local name=${2##*/}
   name=${name#*.}
