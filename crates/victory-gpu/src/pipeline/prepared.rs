@@ -66,10 +66,17 @@ pub(super) fn inventory(dir: &Path) -> HashSet<String> {
 
 /// Writes `blob` under `path` (its name and hash first, checked when it is
 /// read back: a file cut short or left empty by a crash is refused and the
-/// pipeline made again). `durable`: flushed to the disk before the rename,
-/// for `victory warm`, which runs alone and whose whole point is the files.
+/// pipeline made again). Never flushed to the disk.
 ///
-/// While the title plays nothing is flushed, and nothing is written on the
+/// Not by `victory warm` either: there a flush (Wine's `FlushFileBuffers`,
+/// an `fsync`) cost 6.6 ms a file with one writer and 10.8 ms with ten
+/// (btrfs on NVMe), against a median of 10.3 ms for making a pipeline (a
+/// warm of 89,159). A warm process that ends does not lose what it wrote;
+/// only the machine going down does, and then a file not yet on the disk
+/// is missing or empty, made again by the next warm, or cut short, which
+/// the hash refuses at first use, where it is made again and saved.
+///
+/// While the title plays nothing is written on the
 /// worker that made the pipeline ([`save_later`]). With the cache on a
 /// rotating disk that the title's streaming keeps busy (io pressure 50 to
 /// 60 %), each flush forced a journal commit that waited
@@ -83,7 +90,7 @@ pub(super) fn inventory(dir: &Path) -> HashSet<String> {
 /// (`blk_mq_get_tag`), and every thread that asked it anything stood still
 /// with it: the log fell silent for up to 7 s, with the title's present
 /// taking 4 to 5 s.
-fn save(path: &Path, name: &str, blob: &[u8], durable: bool) -> io::Result<()> {
+fn save(path: &Path, name: &str, blob: &[u8]) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
@@ -93,9 +100,6 @@ fn save(path: &Path, name: &str, blob: &[u8], durable: bool) -> io::Result<()> {
         f.write_all(name.as_bytes())?;
         f.write_all(blake3::hash(blob).as_bytes())?;
         f.write_all(blob)?;
-        if durable {
-            f.sync_all()?;
-        }
         drop(f);
         std::fs::rename(&tmp, path)
     })();
@@ -127,7 +131,7 @@ fn store() -> Option<&'static SyncSender<Job>> {
                     for job in rx {
                         match job {
                             Job::Save(path, name, bytes) => {
-                                if let Err(e) = save(&path, &name, &bytes, false) {
+                                if let Err(e) = save(&path, &name, &bytes) {
                                     tracing::warn!(%e, file = %path.display(), "native pipeline not saved");
                                 }
                             }
@@ -150,7 +154,7 @@ fn store() -> Option<&'static SyncSender<Job>> {
 /// written is made again, as it was before it was first saved.
 fn save_later(path: PathBuf, name: &str, bytes: Vec<u8>) {
     let Some(store) = store() else {
-        if let Err(e) = save(&path, name, &bytes, false) {
+        if let Err(e) = save(&path, name, &bytes) {
             tracing::warn!(%e, file = %path.display(), "native pipeline not saved");
         }
         return;
@@ -210,7 +214,7 @@ pub(super) fn rectangle(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, String>
         save_later(path, name, bytes);
         return made;
     }
-    if let Err(e) = save(&path, name, &bytes, true) {
+    if let Err(e) = save(&path, name, &bytes) {
         eprintln!(
             "Could not save generated geometry shader {}: {e}. Rerun play to resume.",
             path.display()
@@ -280,8 +284,7 @@ pub(super) fn pipeline(
         };
         std::fs::create_dir_all(path.parent().unwrap())
             .and_then(|_| {
-                std::fs::hard_link(&old, &path)
-                    .or_else(|_| save(&path, name, &file[64..], !LIVE.get()))
+                std::fs::hard_link(&old, &path).or_else(|_| save(&path, name, &file[64..]))
             })
             .map_err(|e| {
                 tracing::error!(%e, file = %path.display(), "native pipeline not saved");
@@ -307,7 +310,7 @@ pub(super) fn pipeline(
         super::library::MADE.fetch_add(1, Ordering::Relaxed);
         return Ok(pso);
     }
-    save(&path, name, data, true).map_err(|err| {
+    save(&path, name, data).map_err(|err| {
         tracing::error!(%err, file = %path.display(), "native pipeline not saved");
         windows::core::Error::empty()
     })?;
