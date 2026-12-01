@@ -569,7 +569,11 @@ fn upscaler() -> &'static Upscaler {
             Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),
             Some("performance") => fsr(0.5, "FSR 4 Performance", "FSR4 P"),
             _ => {
-                let host = var("VICTORY_FSR_HOST").as_deref() == Some("1");
+                // FidelityFX serves the title only where it picks
+                // FidelityFX: Series S, or Series X with VICTORY_UPSCALER=7.
+                let host = var("VICTORY_FSR_HOST").as_deref() == Some("1")
+                    && (crate::console::current() == crate::console::Console::SeriesS
+                        || var("VICTORY_UPSCALER").as_deref() == Some("7"));
                 Upscaler {
                     scale: var("VICTORY_RENDER_SCALE")
                         .and_then(|v| v.parse::<f32>().ok())
