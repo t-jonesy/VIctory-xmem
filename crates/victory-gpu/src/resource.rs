@@ -3646,15 +3646,41 @@ pub(crate) fn title_texture(
 
 /// The bytes of title memory a texture with the resource description
 /// `desc` (as words) takes where the title placed it; `None` for a buffer
-/// and for a description without a size.
+/// and for a description without a size. Remembered (by thread): it works
+/// out the whole console layout, and is asked for each placed texture view
+/// a slot is written with, each slot the texture pass looks at and each
+/// late flip (a view from level 0 asked it afresh every time through
+/// [`placed_bytes_from`]).
 #[cfg(windows)]
 pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    if d.dimension == BUFFER {
-        return None;
+    type Known = std::collections::HashMap<[u32; 14], Option<u64>>;
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
     }
-    footprint(&d).map(|f| f.size)
+    // Words 1 and 13 are the padding of the layout (as in `texture_at`):
+    // what the title's stack held, not part of the description.
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    if let Some(known) = KNOWN.with(|known| known.borrow().get(&key).copied()) {
+        return known;
+    }
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { key.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let bytes = if d.dimension == BUFFER {
+        None
+    } else {
+        footprint(&d).map(|f| f.size)
+    };
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        // (A title has a few thousand descriptions: a bound, not a limit.)
+        if known.len() >= 1 << 16 {
+            known.clear();
+        }
+        known.insert(key, bytes);
+    });
+    bytes
 }
 
 /// The resource [`texture_at`] made for a texture placed at `address` with
@@ -5539,6 +5565,29 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// What `placed_bytes` remembers is what the layout says, the same for
+    /// descriptions that differ only in their padding.
+    #[cfg(windows)]
+    #[test]
+    fn placed_bytes_are_remembered_whatever_the_padding_holds() {
+        // 256x256 BC7, nine levels, 4 KiB blocks.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        // SAFETY: 56 bytes in the description's layout.
+        let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let whole = footprint(&d).unwrap().size;
+        let mut padded = desc;
+        (padded[1], padded[13]) = (0xdead, 0xbeef);
+        for _ in 0..2 {
+            assert_eq!(placed_bytes(&desc), Some(whole));
+            assert_eq!(placed_bytes(&padded), Some(whole));
+            assert_eq!(placed_bytes_from(&desc, 0), Some(whole));
+        }
+        let mut buffer = desc;
+        buffer[0] = BUFFER;
+        assert_eq!(placed_bytes(&buffer), None);
+        assert_eq!(placed_bytes(&buffer), None);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
