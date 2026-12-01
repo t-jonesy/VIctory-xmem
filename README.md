@@ -21,7 +21,9 @@ echo 'GAME=/path/to/your/dump' > run.conf
 ```
 
 `setup.sh` fetches and builds Mesa, vkd3d-proton, a wineserver for your Wine,
-the Windows SDK and VIctory itself. It names any tool it misses.
+the Windows SDK and VIctory itself. It names any tool it misses. Fetching the
+SDK asks you to accept Microsoft's license (`XWIN_ACCEPT_LICENSE=1 ./setup.sh`
+accepts it unattended).
 Saves, caches and logs stay in `local/`.
 
 The first `play` prepares every pipeline from your dump before the game opens:
