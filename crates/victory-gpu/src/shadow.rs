@@ -655,6 +655,7 @@ impl Drop for Shadow {
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if let Some(card) = self.card.as_ref().filter(|card| card.on_card) {
             CARD_SIDE_BYTES[usize::from(self.window)].fetch_sub(card.size, Ordering::Relaxed);
+            CARD_RESERVED.fetch_sub(card.size, Ordering::Relaxed);
         }
     }
 }
@@ -1740,6 +1741,52 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// Bytes of two-sided copies whose card side is alive (counted against the
+/// card limit). Copies give theirs back in `Drop`; it was a running total of
+/// all ever placed, so after the limit had passed through it over a session
+/// every later copy went to the PC's memory whatever room the card had.
+static CARD_RESERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Reserves `len` bytes of `used` within `most` and makes the card's buffer
+/// with `make`; the reservation is undone when the limit would be passed or
+/// `make` gives nothing.
+fn reserve_card<T>(
+    used: &AtomicU64,
+    len: u64,
+    most: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if used.fetch_add(len, Ordering::Relaxed) + len > most {
+        used.fetch_sub(len, Ordering::Relaxed);
+        return None;
+    }
+    let made = make();
+    if made.is_none() {
+        used.fetch_sub(len, Ordering::Relaxed);
+    }
+    made
+}
+
+#[cfg(test)]
+mod card_reserve_tests {
+    use super::*;
+
+    #[test]
+    fn the_count_is_of_copies_alive() {
+        let used = AtomicU64::new(0);
+        let most = 100;
+        assert_eq!(reserve_card(&used, 60, most, || Some(())), Some(()));
+        assert_eq!(used.load(Ordering::Relaxed), 60);
+        assert_eq!(reserve_card(&used, 60, most, || Some(())), None);
+        assert_eq!(used.load(Ordering::Relaxed), 60);
+        assert_eq!(reserve_card(&used, 30, most, || None::<()>), None);
+        assert_eq!(used.load(Ordering::Relaxed), 60);
+        used.fetch_sub(60, Ordering::Relaxed);
+        assert_eq!(reserve_card(&used, 100, most, || Some(())), Some(()));
+        assert_eq!(used.load(Ordering::Relaxed), 100);
+    }
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -1762,22 +1809,15 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
     // that the side shaders see is in the PC's memory.
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = 4294967296;
     let size = len.next_multiple_of(1 << 16);
     let room = host
         .video_memory()
         .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(size)?;
-    let on_card = if room && USED.fetch_add(size, Ordering::Relaxed) + size <= most {
-        host.uav_buffer(size).or_else(|| {
-            USED.fetch_sub(size, Ordering::Relaxed);
-            None
-        })
+    let on_card = if room {
+        reserve_card(&CARD_RESERVED, size, most, || host.uav_buffer(size))
     } else {
-        if room {
-            USED.fetch_sub(size, Ordering::Relaxed);
-        }
         None
     };
     let (buffer, on_card) = match on_card {
