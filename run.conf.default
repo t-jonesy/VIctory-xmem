@@ -33,10 +33,10 @@ VICTORY_FULLSCREEN_RES=
 VICTORY_BVH_BUILDER=1
 
 # Ray tracing with the card's own node test (0: without it).
-VICTORY_BVH_HARDWARE=
+VICTORY_BVH_HARDWARE=1
 
 # Title memory paging (0: memory stays where it starts, RAM or card).
-VICTORY_PAGES=
+VICTORY_PAGES=1
 
 # Paging interval in ms.
 # choices: 200|400|800
@@ -53,7 +53,7 @@ VICTORY_PAGE_ADAPTIVE=
 VICTORY_POOL_MOVE=
 
 # 0: the CPU reads title memory on the card itself (about 100 MB/s).
-VICTORY_CARD_PULL=
+VICTORY_CARD_PULL=1
 
 # Also move to the card pages it was only shown, never read hot.
 VICTORY_PAGES_SEEN=
@@ -69,12 +69,18 @@ VICTORY_FSR_4K=
 # AMD frame generation on top of FSR 4.
 VICTORY_FIDELITYFX_FRAMEGEN=
 
-# Separate 4K HUD plane, including with host FSR.
-# choices: 3840x2160
+# Separate HUD plane of that size, including with host FSR. At a 1920x1080
+# output a 4K HUD plane is on unless 0.
+# choices: 0|3840x2160
 VICTORY_UI_PLANE=
 
-# FSR 4 for the title's own upscaling, any profile.
+# FSR 4 for the title's own FidelityFX upscaling (Series S: 720p to 1080p).
+# Series X picks its own upscaler, so there it needs VICTORY_UPSCALER=7 too.
 VICTORY_FSR_HOST=
+
+# The upscaler the title picks: 6 its own, 7 FidelityFX.
+# choices: 6|7
+VICTORY_UPSCALER=
 
 # Log time spent in Present and DXGI display timestamps.
 VICTORY_PRESENT_TIMING=
@@ -84,13 +90,21 @@ VICTORY_PRESENT_TIMING=
 VICTORY_SKIP_BINK=
 
 # 0: open the game without preparing pipelines first (made at first use).
-VICTORY_WARM=
+VICTORY_WARM=1
 
-# Share GPU-written mips with compatible placed views.
+# Share GPU-written mips with compatible placed views. Also keeps textures the
+# GPU built from stale uploads (coloured confetti, green streaks on faces).
 VICTORY_PLACED_COPIED=
 
 # Keep individual GPU-written mips through deferred uploads.
 VICTORY_KEEP_GPU_WRITTEN=
+
+# Indirect mesh records (n, 0, 0) run as (n, 1, 1): black beach terrain fix.
+# Off by default: reported to make character meshes explode on RDNA3.
+VICTORY_MESH_ONE_DIM=
+
+# 0: don't read PlayStation or other HID pads XInput doesn't list.
+VICTORY_HID_PADS=1
 
 # No sound.
 MUTE=

@@ -137,16 +137,27 @@ pub fn set_open(open: bool) {
     OPEN.store(open, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the menu is enabled (`VICTORY_MENU=1`; off by default).
+/// Whether the menu is enabled (`VICTORY_MENU=1`; off by default). Read
+/// once: it is asked every present.
 pub fn enabled() -> bool {
-    std::env::var("VICTORY_MENU").is_ok_and(|v| v.trim() == "1")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MENU").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The menu's state: a value (or none) for each setting, and the selected
 /// row.
+///
+/// A setting's value is the menu's own (from its file, or changed in the
+/// menu) or else the one the game was started with (`run.conf` or the
+/// command line), shown but never written: the file holds only what was set
+/// in the menu, so `run.conf` keeps working for everything else.
 pub struct Menu {
     pub settings: Vec<Setting>,
-    values: Vec<Option<String>>,
+    /// The menu's own values: `Some` for a row its file holds or the menu
+    /// changed (`Some(None)`: "not set" chosen in the menu).
+    own: Vec<Option<Option<String>>>,
+    /// What the game was started with, for rows the menu doesn't hold.
+    inherited: Vec<Option<String>>,
     /// Settings the game turned off at this start, and why.
     pub attention: Vec<(String, String)>,
     pub selected: usize,
@@ -157,19 +168,23 @@ impl Menu {
     /// started with; none: the setting's default applies.
     pub fn new(settings: Vec<Setting>, conf: &str, env: impl Fn(&str) -> Option<String>) -> Menu {
         let parsed = parse(&settings, conf);
-        let values = settings
+        let own = settings
             .iter()
             .map(|s| {
                 parsed
                     .iter()
                     .find(|(n, _)| *n == s.name)
-                    .map(|(_, v)| v.clone())
-                    .or_else(|| env(&s.name).filter(|v| !v.is_empty()))
+                    .map(|(_, v)| Some(v.clone()))
             })
+            .collect();
+        let inherited = settings
+            .iter()
+            .map(|s| env(&s.name).filter(|v| !v.is_empty()))
             .collect();
         Menu {
             settings,
-            values,
+            own,
+            inherited,
             attention: Vec::new(),
             selected: 0,
         }
@@ -217,33 +232,45 @@ impl Menu {
     }
 
     /// The selected setting to its next (`step` 1) or previous (-1) value;
-    /// "not set" sits before the first and after the last.
+    /// "not set" sits before the first and after the last, except where the
+    /// game was started with a value: the file can't unset what `run.conf`
+    /// sets, so the menu doesn't offer it.
     pub fn change(&mut self, step: i32) {
-        let Some(setting) = self.settings.get(self.selected) else {
+        let row = self.selected;
+        let Some(setting) = self.settings.get(row) else {
             // The action row takes no value.
             return;
         };
-        let at = match &self.values[self.selected] {
+        let unset = usize::from(self.inherited[row].is_none());
+        let at = match self.value(row) {
             None => 0,
             Some(v) => setting
                 .choices
                 .iter()
                 .position(|c| c == v)
-                .map_or(0, |i| i + 1),
+                .map_or(0, |i| i + unset),
         };
-        let n = setting.choices.len() as i32 + 1;
+        let n = (setting.choices.len() + unset) as i32;
         let next = (at as i32 + step).rem_euclid(n) as usize;
-        self.values[self.selected] = (next > 0).then(|| setting.choices[next - 1].clone());
+        self.own[row] = Some(match next.checked_sub(unset) {
+            Some(i) => Some(setting.choices[i].clone()),
+            None => None,
+        });
     }
 
+    /// The selected setting back to what the game was started with: the
+    /// file no longer holds it.
     pub fn reset(&mut self) {
-        if let Some(v) = self.values.get_mut(self.selected) {
+        if let Some(v) = self.own.get_mut(self.selected) {
             *v = None;
         }
     }
 
     pub fn value(&self, row: usize) -> Option<&str> {
-        self.values[row].as_deref()
+        match &self.own[row] {
+            Some(own) => own.as_deref(),
+            None => self.inherited[row].as_deref(),
+        }
     }
 
     /// What applies for `row`: its value, else the default (`true`).
@@ -254,20 +281,25 @@ impl Menu {
         }
     }
 
-    /// The file's text: a line for each setting that has a value.
+    /// The file's text: a line for each setting the menu holds a value for
+    /// (never one only inherited from `run.conf`).
     pub fn conf(&self) -> String {
         self.settings
             .iter()
-            .zip(&self.values)
-            .filter_map(|(s, v)| v.as_ref().map(|v| format!("{}={v}\n", s.name)))
+            .zip(&self.own)
+            .filter_map(|(s, v)| v.as_ref()?.as_ref().map(|v| format!("{}={v}\n", s.name)))
             .collect()
     }
 
+    /// Written whole to a file beside it, then renamed over it: a run that
+    /// reads it meanwhile, or a crash, never sees half a file.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, self.conf())
+        let part = path.with_extension("conf.part");
+        std::fs::write(&part, self.conf())?;
+        std::fs::rename(&part, path)
     }
 }
 
@@ -352,6 +384,30 @@ mod tests {
         assert_eq!(m.conf(), "VICTORY_OUTPUT=b\nMUTE=0\n");
         let m = Menu::new(parse_defs(DEFS), "", env);
         assert_eq!(m.value(2), Some("1"));
+    }
+
+    /// What `run.conf` sets is shown, but the file keeps only what the menu
+    /// set: editing one setting must not freeze the others into the file.
+    #[test]
+    fn values_from_run_conf_are_shown_but_never_saved() {
+        let env = |n: &str| (n == "MUTE").then(|| "1".to_owned());
+        let mut m = Menu::new(parse_defs(DEFS), "", env);
+        assert_eq!(m.value(2), Some("1"));
+        assert_eq!(m.conf(), "");
+        m.selected = 1;
+        m.change(1);
+        assert_eq!(m.conf(), "VICTORY_OUTPUT=a\n");
+        // A setting run.conf sets cycles through its choices, never "not set".
+        m.selected = 2;
+        m.change(1);
+        assert_eq!(m.value(2), Some("0"));
+        m.change(1);
+        assert_eq!(m.value(2), Some("1"));
+        assert_eq!(m.conf(), "VICTORY_OUTPUT=a\nMUTE=1\n");
+        // Cleared: back to what run.conf says, and out of the file.
+        m.reset();
+        assert_eq!(m.value(2), Some("1"));
+        assert_eq!(m.conf(), "VICTORY_OUTPUT=a\n");
     }
 
     #[test]

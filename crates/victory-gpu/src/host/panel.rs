@@ -13,7 +13,9 @@
 //! panel's place: Up/Down select, Left/Right change, Delete clears, `F1` or
 //! Esc closes. It edits the README's `run.conf` settings, saved at once to
 //! `VICTORY_MENU_FILE` (`run.sh` sources it after `run.conf`); they apply at
-//! the next start. The game still receives the keys while the menu is open.
+//! the next start. While the menu is open the game gets no keyboard or mouse
+//! input; it closes by itself when the window loses focus, or when it can't
+//! be drawn, so the game is never left without input.
 //!
 //! Renders real anti-aliased monospace TrueType text (`DejaVu Sans Mono` via GDI
 //! into a 32-bit memory DIB) and alpha-blends it into a corner of the swapchain
@@ -40,7 +42,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_RETURN, VK_LEFT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
     VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SC_CLOSE, WM_SYSCOMMAND,
+};
 
 use super::{Host, HostList, transition};
 use victory_core::menu;
@@ -305,6 +309,16 @@ fn menu_open() -> bool {
     MENU.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// Closes the menu, if open, and gives the game its input back.
+fn close_menu(why: &str) {
+    let mut guard = MENU.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.take().is_some() {
+        menu::set_open(false);
+        MENU_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(why, "menu: closed");
+    }
+}
+
 fn menu_file() -> Option<std::path::PathBuf> {
     std::env::var_os("VICTORY_MENU_FILE").map(Into::into)
 }
@@ -322,7 +336,18 @@ fn leave(m: &menu::Menu, restart: bool) {
         return;
     }
     tracing::info!(restart, "menu: leaving");
-    std::process::exit(0);
+    // As a user close (lifecycle's SC_CLOSE): the title ends the way it does
+    // from the close button, which saves the pipelines made this run. Only
+    // if the window can't be told, straight out.
+    // SAFETY: plain window queries and a posted message.
+    let posted = foreground_is_ours()
+        && unsafe {
+            PostMessageW(GetForegroundWindow(), WM_SYSCOMMAND, SC_CLOSE as usize, 0) != 0
+        };
+    if !posted {
+        tracing::warn!("menu: the window could not be told to close; leaving at once");
+        std::process::exit(0);
+    }
 }
 
 /// Keys of the menu, edge-detected: F1, Esc, Up, Down, Left, Right, Delete.
@@ -333,7 +358,13 @@ struct MenuKeys {
 
 impl MenuKeys {
     fn poll(&mut self) {
-        if !menu::enabled() || !foreground_is_ours() {
+        if !menu::enabled() {
+            return;
+        }
+        if !foreground_is_ours() {
+            // An open menu would keep the game's input away while the
+            // player is elsewhere, and still on coming back.
+            close_menu("the window lost focus");
             self.held = 0;
             return;
         }
@@ -2065,6 +2096,10 @@ impl Panel {
         };
         let key = (format, mode, advance);
         if self.failed == Some(key) {
+            if in_menu {
+                // Invisible, it would still take the game's input.
+                close_menu("its overlay could not be built");
+            }
             return;
         }
         if self

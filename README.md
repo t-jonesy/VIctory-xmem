@@ -62,7 +62,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_MESH_ONE_DIM=1` | Indirect mesh records `(n, 0, 0)` run as `(n, 1, 1)` (black beach terrain fix). Off by default: reported to make character meshes explode on RDNA3 |
 | `VICTORY_HID_PADS=0` | Don't read PlayStation or other HID pads XInput doesn't list (XInput pads only) |
 | `VICTORY_PANEL=full` | Performance panel: `full` (everything), `compact` (graph and a summary line), `fps` (just the frame rate) or `off`. `F3` hides it, `Shift+F3` steps through the modes; the in-game menu changes it at once |
-| `VICTORY_MENU=1` | In-game settings menu on `F1` (off by default): Up/Down select, Left/Right change, Del clear. It edits the settings in this table, saves them at once to `local/menu.conf` (read after `run.conf`), and they apply at the next start (the menu's "Save and restart game" row restarts for you, "Quit game" closes it). Every setting, with its description and default, is listed in `run.conf.default`: add a switch there and it appears in the menu |
+| `VICTORY_MENU=1` | In-game settings menu on `F1` (off by default): Up/Down select, Left/Right change, Del clear. It edits the settings in this table and saves the ones you change at once to `local/menu.conf` (read after `run.conf`; values that come from `run.conf` are shown but never copied there), and they apply at the next start (the menu's "Save and restart game" row restarts for you, "Quit game" closes it). Every setting, with its description and default, is listed in `run.conf.default`: add a switch there and it appears in the menu |
 | `MUTE=1` | No sound |
 
 The residency log includes the duration of the last pass and the number of

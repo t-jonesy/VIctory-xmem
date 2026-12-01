@@ -63,9 +63,11 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/local/menu.conf") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 if [ -f "$root/local/menu.conf" ]; then
-  # The in-game menu's settings (VICTORY_MENU=1, F1): plain NAME=value lines only.
+  # The in-game menu's settings (VICTORY_MENU=1, F1): plain NAME=value lines
+  # only, and only for settings run.conf.default lists.
+  menu_names=" $(sed -n 's/^\([A-Za-z0-9_]*\)=.*/\1/p' "$root/run.conf.default" | tr '\n' ' ') "
   while IFS= read -r line; do
-    [[ $line =~ ^[A-Za-z0-9_]+=[A-Za-z0-9._-]+$ ]] && export "$line"
+    [[ $line =~ ^[A-Za-z0-9_]+=[A-Za-z0-9._-]+$ ]] && [[ $menu_names == *" ${line%%=*} "* ]] && export "$line"
   done < "$root/local/menu.conf"
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
