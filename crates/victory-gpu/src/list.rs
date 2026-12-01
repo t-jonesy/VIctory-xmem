@@ -1919,16 +1919,31 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        // (Eight at most in D3D12: no memory of the heap for them.)
+        let mut room = [0u64; 8];
+        let more: Vec<u64>;
+        let handles: &[u64] = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            let range = (0..u64::from(count)).map(|i| first + 128 * i);
+            match room.get_mut(..count as usize) {
+                Some(room) => {
+                    for (slot, handle) in room.iter_mut().zip(range) {
+                        *slot = handle;
+                    }
+                    room
+                }
+                None => {
+                    more = range.collect();
+                    &more
+                }
+            }
         } else {
-            items(handles, count).to_vec()
+            items(handles, count)
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
