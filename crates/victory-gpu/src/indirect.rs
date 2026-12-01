@@ -318,8 +318,11 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 const REST: u32 = 1;
 
 /// Whether an indirect mesh record is its first count alone, run as `(x, 1,
-/// 1)` whatever its other two counts hold (`VICTORY_MESH_ONE_DIM`, on; `0`:
-/// multiplied by them, each at most 1, as before).
+/// 1)` whatever its other two counts hold (`VICTORY_MESH_ONE_DIM=1`; off by
+/// default: multiplied by them, each at most 1, as before).
+///
+/// Off by default: upstream PR #45, which introduced it, was closed after an
+/// RDNA3 report that it makes character meshes explode (gone when reverted).
 ///
 /// The title's mesh programs are one-dimensional, and a direct dispatch of
 /// one has always run so (`crate::draw` `dispatch_mesh`). Most of its
@@ -330,10 +333,10 @@ const REST: u32 = 1;
 fn one_dim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_MESH_ONE_DIM").as_deref() != Ok("0");
-        if !on {
+        let on = std::env::var("VICTORY_MESH_ONE_DIM").as_deref() == Ok("1");
+        if on {
             tracing::info!(
-                "indirect mesh records multiplied by their y and z (VICTORY_MESH_ONE_DIM=0)"
+                "indirect mesh records run as their first count alone (VICTORY_MESH_ONE_DIM=1)"
             );
         }
         on
