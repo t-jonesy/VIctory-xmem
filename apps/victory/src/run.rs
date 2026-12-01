@@ -180,10 +180,19 @@ pub fn run(
         victory_loader::load(&prepared, &cache)?
     } else {
         // `VICTORY_FSR_HOST=1` (off by default): AMD's PC FidelityFX serves
-        // the title's own upscaling at its own sizes, on any console
-        // profile; on Series S that is the title's 720p -> 1080p FSR, whose
-        // console programs are translated otherwise.
+        // the title's FidelityFX upscaling at its own sizes. On Series S that
+        // is the title's 720p -> 1080p FSR, whose console programs are
+        // translated otherwise; Series X's picker chooses the title's own
+        // upscaler (6), so there FidelityFX runs only with VICTORY_UPSCALER=7.
         let host_fsr = std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1");
+        if host_fsr
+            && matches!(console, Console::SeriesX)
+            && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim() != "7")
+        {
+            eprintln!(
+                "VIctory: VICTORY_FSR_HOST=1 on Series X does nothing unless VICTORY_UPSCALER=7: the title picks its own upscaler"
+            );
+        }
         if host_fsr && cfg.fidelityfx_dir.is_none() {
             victory_core::menu::needs_attention(
                 "VICTORY_FSR_HOST",
