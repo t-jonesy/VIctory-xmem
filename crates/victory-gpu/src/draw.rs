@@ -5381,9 +5381,12 @@ impl State {
         // was recorded after is not used: a new one is opened here, after it.
         if ordered {
             self.window = None;
+            if kind == DISPATCH {
+                self.batch = None;
+            }
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if max == 1 && count.is_none() {
+        let batch = if !(ordered && kind == DISPATCH) && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
