@@ -309,11 +309,23 @@ pub(crate) const POOL_SIZE: Site = Site {
     bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04], // mov ecx, 4000000h
 };
 
+/// The `mov eax, 82 MB` just before [`POOL_SIZE`]: the size Series S takes
+/// (`cmovne rcx, rax`). Patched beside it so the plane fits on either console.
+pub(crate) const POOL_SIZE_S: Site = Site {
+    at: 0x247ad45,
+    what: "the back buffers' pool size (Series S)",
+    bytes: &[0xb8, 0x00, 0x00, 0x20, 0x05], // mov eax, 5200000h
+};
+
 /// `VICTORY_UI_PLANE=<w>x<h>`: the title draws its interface on a plane of
 /// that size (3840x2160 is what it is laid out for), composed over the scene.
 /// `None` if unset or not one of the title's modes (said why).
 pub(crate) fn asked_ui_plane() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_UI_PLANE").ok()?;
+    // `0` and `1` are the fixed 4K plane's switch (`ui_plane::requested`).
+    if matches!(spec.trim(), "0" | "1") {
+        return None;
+    }
     let size = parse_output(&spec);
     if size.is_none() {
         eprintln!(
@@ -339,6 +351,13 @@ pub(crate) fn pool_size(output: (u32, u32), plane: (u32, u32)) -> u32 {
 /// What goes at [`POOL_SIZE`]: `mov ecx, size`.
 pub(crate) fn pool_size_code(size: u32) -> Vec<u8> {
     let mut c = vec![0xb9];
+    c.extend(size.to_le_bytes());
+    c
+}
+
+/// What goes at [`POOL_SIZE_S`]: `mov eax, size`.
+pub(crate) fn pool_size_s_code(size: u32) -> Vec<u8> {
+    let mut c = vec![0xb8];
     c.extend(size.to_le_bytes());
     c
 }
@@ -567,7 +586,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 }
 
 /// The interface plane alone, for a title whose output is set elsewhere
-/// (the FSR 4K path, `output` 3840x2160).
+/// (the FSR path, `output` the size FSR upscales to).
 ///
 /// # Safety
 /// As [`apply_asked`].
@@ -593,8 +612,11 @@ unsafe fn push_ui_plane(
     (w, h): (u32, u32),
     asked: &mut Vec<(&'static Site, Vec<u8>, String)>,
 ) {
-    // The pool check must not stop a pool left larger than the title's.
-    if !asked.iter().any(|(site, ..)| site.at == POOL_CHECK.at) {
+    // The pool check must not stop a pool left larger than the title's
+    // (unless it is already patched: the FSR path writes it into the image).
+    if !asked.iter().any(|(site, ..)| site.at == POOL_CHECK.at)
+        && unsafe { matches(base, size, &POOL_CHECK) } == Patched::Done
+    {
         asked.push((
             &POOL_CHECK,
             pool_check_code(),
@@ -606,6 +628,13 @@ unsafe fn push_ui_plane(
         &POOL_SIZE,
         pool_size_code(pool),
         format!("{} MiB", pool >> 20),
+    ));
+    // Series S takes eax's size: never less than its own 82 MB.
+    let pool_s = pool.max(82 << 20);
+    asked.push((
+        &POOL_SIZE_S,
+        pool_size_s_code(pool_s),
+        format!("{} MiB", pool_s >> 20),
     ));
     // SAFETY: the defaults' site is checked byte for byte before it is
     // written; the page is ours and outlives the title.
@@ -752,6 +781,8 @@ mod tests {
         );
         // 1440p scene, 4K interface: 2 x 14.06 MiB + 2 x 31.69 MiB + 16 MiB -> 112 MiB.
         assert_eq!(pool_size((2560, 1440), (3840, 2160)), 112 << 20);
+        assert_eq!(pool_size_s_code(82 << 20), POOL_SIZE_S.bytes);
+        assert_eq!(pool_size_code(64 << 20), POOL_SIZE.bytes);
         assert_eq!(pool_size((1280, 720), (1280, 720)), 64 << 20);
     }
 

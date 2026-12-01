@@ -14,9 +14,11 @@ pub(super) fn supports(output: (u32, u32)) -> bool {
     matches!(output, (1920, 1080) | (1280, 720))
 }
 
-/// Enabled for `(1920, 1080)` whenever the two-plane compositor is active unless
-/// `VICTORY_UI_PLANE=0`; for `(1280, 720)` when `VICTORY_UI_PLANE=1` or
-/// `VICTORY_UI_PLANE_720=1`.
+/// Enabled for `(1920, 1080)` whenever the two-plane compositor is active and
+/// `VICTORY_UI_PLANE` is unset or `1` (`0` turns it off; a size, `<w>x<h>`,
+/// asks for the sized plane of [`super::asked_ui_plane`] instead, and the two
+/// must not both patch the pool); for `(1280, 720)` when `VICTORY_UI_PLANE=1`
+/// or `VICTORY_UI_PLANE_720=1`.
 pub(super) fn requested(
     output: (u32, u32),
     ui_plane: Option<&OsStr>,
@@ -27,9 +29,8 @@ pub(super) fn requested(
         return false;
     }
     let one = Some(OsStr::new("1"));
-    let zero = Some(OsStr::new("0"));
     match output {
-        (1920, 1080) => ui_plane != zero,
+        (1920, 1080) => ui_plane.is_none() || ui_plane == one,
         (1280, 720) => ui_plane == one || ui_plane_720 == one,
         _ => false,
     }
@@ -85,6 +86,9 @@ mod tests {
         assert!(requested((1920, 1080), on, None, on));
         assert!(!requested((1920, 1080), off, None, None));
         assert!(!requested((1920, 1080), on, None, off));
+        // A size asks for the sized plane instead, not both.
+        let sized = Some(OsStr::new("3840x2160"));
+        assert!(!requested((1920, 1080), sized, None, None));
 
         // 720p stays opt-in via VICTORY_UI_PLANE=1 or VICTORY_UI_PLANE_720=1.
         assert!(!requested((1280, 720), None, None, None));

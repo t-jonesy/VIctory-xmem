@@ -303,7 +303,11 @@ pub fn run(
             if fsr.is_none() {
                 victory_loader::resolution::apply_asked(image.base(), size)
             } else {
-                victory_loader::resolution::apply_ui_plane(image.base(), size, (3840, 2160))
+                victory_loader::resolution::apply_ui_plane(
+                    image.base(),
+                    size,
+                    fsr_4k::requested_output().map_or((3840, 2160), |[w, h]| (w, h)),
+                )
             }
         };
     }
