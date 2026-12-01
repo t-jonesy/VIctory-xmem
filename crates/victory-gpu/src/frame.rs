@@ -164,6 +164,14 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// Frames begun and draws run on the host so far, both only growing: for
+/// code outside this crate that watches how much the title draws (the input
+/// layer's `VICTORY_AUTO_START` waits for a world by it).
+#[cfg(windows)]
+pub fn progress() -> (u64, u64) {
+    (current(), crate::draw::drawn())
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];

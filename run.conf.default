@@ -396,6 +396,10 @@ VICTORY_LOG=info
 # label: Log present timing
 VICTORY_PRESENT_TIMING=
 
+# Testing: press A every 2 s until the world loads, to get past the start
+# screen with nobody at the pad.
+VICTORY_AUTO_START=
+
 # group: Menu
 
 # Performance panel (F3 hides it, Shift+F3 steps through the modes; changes
