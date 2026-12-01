@@ -103,6 +103,10 @@ VICTORY_KEEP_GPU_WRITTEN=
 # Off by default: reported to make character meshes explode on RDNA3.
 VICTORY_MESH_ONE_DIM=
 
+# Clamp in-place indirect executions alone, against pop-in (costs frame rate).
+# choices: dispatch|all
+VICTORY_IN_PLACE_ALONE=
+
 # Testing: press A every 2 s until the world loads, to get past the start
 # screen with nobody at the pad.
 VICTORY_AUTO_START=

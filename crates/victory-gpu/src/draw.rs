@@ -288,6 +288,36 @@ static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Which in-place indirect executions are clamped alone, outside any batch
+/// (`VICTORY_IN_PLACE_ALONE`): none by default; `dispatch` (#121) or `all`.
+///
+/// Alone, each costs a clamp of its own after a wait for every earlier
+/// shader write, and the title issues 5000 to 11000 a frame: RX 9070 XT,
+/// 4K FSR performance, idle cinematic camera, daytime, 60 s each, 0 /
+/// dispatch / 0 / dispatch: 21.5 / 14.2 / 23.3 / 14.9 fps, GPU wait 14 /
+/// 25 / 13 / 31 ms; `all` at night 11.8 fps against `dispatch`'s 13.2.
+/// Nothing went missing in either; turn it on where pop-in shows.
+fn in_place_alone(kind: u32) -> bool {
+    static SET: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let set = match std::env::var("VICTORY_IN_PLACE_ALONE").as_deref().map(str::trim) {
+            Ok("all") => 2,
+            Ok("dispatch") => 1,
+            _ => 0,
+        };
+        tracing::info!(
+            kinds = ["none", "dispatches", "all"][usize::from(set)],
+            "in-place indirect executions clamped alone (VICTORY_IN_PLACE_ALONE)"
+        );
+        set
+    });
+    match set {
+        2 => true,
+        1 => kind == 2, // DISPATCH in `execute_indirect`
+        _ => false,
+    }
+}
+
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
 fn in_place_indirect(arguments: u64, kind: u32) {
     IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
@@ -5379,16 +5409,21 @@ impl State {
         let ordered = in_place;
         // Alone: no batch at all. Else a batch that a shader writing buffers
         // was recorded after is not used: a new one is opened here, after it.
-        // Every kind: in-place draws batched with records the title's culling
-        // passes write later lose palms and trees for runs of frames (the
-        // initial commit's VICTORY_PORT_CONSTANTS_ORDER_ALONE notes, runs
-        // pop-5 and pop-11 to pop-15); alone they stayed (pop-14).
+        // Kept out of batches opened before the passes that write their
+        // records only on request (`in_place_alone`): `dispatch` (#121) or
+        // `all` (the initial commit's default: in-place draws batched lost
+        // palms and trees for runs of frames, runs pop-5 and pop-11 to
+        // pop-15); each costs a clamp and a wait. By default batched, as
+        // before #121: half again the frame rate here.
+        let alone = ordered && in_place_alone(kind);
         if ordered {
             self.window = None;
+        }
+        if alone {
             self.batch = None;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if !ordered && max == 1 && count.is_none() {
+        let batch = if !alone && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
