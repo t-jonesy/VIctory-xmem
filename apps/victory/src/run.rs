@@ -453,6 +453,10 @@ pub fn run(
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
     }
+    #[cfg(windows)]
+    if execute {
+        victory_hle::live::start();
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
