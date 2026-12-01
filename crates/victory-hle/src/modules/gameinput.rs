@@ -1857,7 +1857,7 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
-            if focused() {
+            if focused() && !victory_core::menu::is_open() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1909,6 +1909,10 @@ mod host {
                 return PadState::default();
             };
 
+            // The settings menu is open: the title gets no mouse.
+            if victory_core::menu::is_open() {
+                return PadState::default();
+            }
             let key_down = |vk: i32| {
                 // SAFETY: plain async key state query.
                 unsafe { GetAsyncKeyState(vk) < 0 }

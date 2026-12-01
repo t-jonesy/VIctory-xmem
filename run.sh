@@ -5,6 +5,27 @@ case "$mode" in
   shaders|warm|play) ;;
   *) echo "usage: run.sh shaders|warm|play [VAR=value...]"; exit 1;;
 esac
+if [ ! -d "${GAME:-}" ] && [ ! -f "$root/run.conf" ] && [ -t 0 ]; then
+  # First run: ask where the game dump is and keep the answer in run.conf.
+  echo "No run.conf yet. Where is your game folder (the one with game_scarlett_master.exe)?"
+  while read -r -e -p "Game folder: " answer; do
+    answer=${answer/#\~/$HOME}
+    answer=${answer%/}
+    if [ -f "$answer/game_scarlett_master.exe" ]; then
+      GAME=$(cd "$answer" && pwd)
+      # Based on run.conf.default: its settings come commented out, so nothing
+      # changes until a line is uncommented.
+      {
+        echo "GAME=$GAME"
+        echo
+        sed -E 's/^([A-Za-z0-9_]+=)/#\1/' "$root/run.conf.default" 2>/dev/null
+      } > "$root/run.conf"
+      echo "Saved to $root/run.conf"
+      break
+    fi
+    echo "No game_scarlett_master.exe in '$answer'. Try again (Ctrl+C to quit)."
+  done || exit 1
+fi
 if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
 if [ -z "${EXE:-}" ]; then
   if [ -f "$root/target/x86_64-pc-windows-msvc/release/victory.exe" ]; then
@@ -40,6 +61,13 @@ if [ -f "$root/run.conf" ]; then
   source "$root/run.conf"
   set +a
 fi
+export VICTORY_MENU_FILE=$(win "$root/local/menu.conf") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
+if [ -f "$root/local/menu.conf" ]; then
+  # The in-game menu's settings (VICTORY_MENU=1, F1): plain NAME=value lines only.
+  while IFS= read -r line; do
+    [[ $line =~ ^[A-Za-z0-9_]+=[A-Za-z0-9._-]+$ ]] && export "$line"
+  done < "$root/local/menu.conf"
+fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
@@ -74,5 +102,14 @@ case "$mode" in
   warm) args=(warm --used);;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
-exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+rm -f "$root/local/restart"
+systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+code=$?
+if [ -f "$root/local/restart" ]; then
+  # The in-game menu asked for a restart with the settings it saved.
+  rm -f "$root/local/restart"
+  echo "Restarting with the menu's settings..."
+  exec "$0" "$mode" "$@"
+fi
+exit $code

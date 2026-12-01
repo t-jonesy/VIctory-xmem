@@ -57,7 +57,27 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
-    let fsr = fsr_4k::FsrPreset::requested()?;
+    victory_core::menu::clear_attention();
+    let mut fsr = fsr_4k::FsrPreset::requested()?;
+    // A switch that can't work here is turned off for this run, and the menu
+    // marks it, instead of the game not starting.
+    if fsr.is_some() && !matches!(console, Console::SeriesX) {
+        victory_core::menu::needs_attention(
+            "VICTORY_FSR_4K",
+            "FSR 4 needs the Series X profile (CONSOLE=series-x)",
+        );
+        // SAFETY: nothing else is running yet; the title has not started.
+        unsafe { std::env::set_var("VICTORY_FSR_4K", "0") };
+        fsr = None;
+    } else if fsr.is_some() && cfg.fidelityfx_dir.is_none() {
+        victory_core::menu::needs_attention(
+            "VICTORY_FSR_4K",
+            "amd_fidelityfx_upscaler_dx12.dll not found (run ./setup.sh fsr4)",
+        );
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_FSR_4K", "0") };
+        fsr = None;
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -73,10 +93,6 @@ pub fn run(
         victory_hle::known_pipelines::prepare_start()?;
     }
     let image = if let Some(preset) = fsr {
-        anyhow::ensure!(
-            matches!(console, Console::SeriesX),
-            "FSR requires Series X mode"
-        );
         let output = fsr_4k::requested_output()?;
         fsr_4k::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
@@ -110,7 +126,13 @@ pub fn run(
         // is the title's 720p -> 1080p FSR, whose console programs are
         // translated otherwise; Series X's picker chooses the title's own
         // upscaler (6), so there FidelityFX runs only with VICTORY_UPSCALER=7.
-        if std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1") {
+        let host_fsr = std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1");
+        if host_fsr && cfg.fidelityfx_dir.is_none() {
+            victory_core::menu::needs_attention(
+                "VICTORY_FSR_HOST",
+                "amd_fidelityfx_upscaler_dx12.dll not found (run ./setup.sh fsr4)",
+            );
+        } else if host_fsr {
             if matches!(console, Console::SeriesX)
                 && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim() != "7")
             {

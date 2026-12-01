@@ -66,6 +66,16 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
         }
         return;
     }
+    // The settings menu is open: the title gets no keys. Keys held when it
+    // opened are let go once.
+    static MENU_WAS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let menu_open = victory_core::menu::is_open();
+    if MENU_WAS_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open && menu_open {
+        release_all_held();
+    }
+    if menu_open {
+        return;
+    }
     // SAFETY: on the title's thread, with the title's handler and object.
     unsafe { translate(me, &e) };
     let count = (me.object as usize + BUFFER_COUNT) as *const u16;

@@ -1,0 +1,96 @@
+# Every setting the in-game menu (VICTORY_MENU=1, F1) lists, with what it does.
+# Add a switch here and it shows up in the menu.
+#
+# Format: comment lines above a NAME=default line are its description;
+# "# choices: a|b|c" lists the values the menu cycles through (default 0|1);
+# the value after "=" is what applies when nothing sets it, shown by the menu
+# (it is not applied from here; empty: unset).
+# Your own values go in run.conf (or on the command line); the menu's go in
+# local/menu.conf.
+
+# Performance panel (F3 hides it, Shift+F3 steps through the modes; changes
+# here apply at once). full: everything; compact: graph and a summary line;
+# fps: just the frame rate.
+# choices: full|compact|fps|off
+VICTORY_PANEL=full
+
+# Console profile.
+# choices: series-x|series-s
+CONSOLE=series-x
+
+# Output size. With FSR 4: 3840x2160 unless set.
+# choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
+VICTORY_OUTPUT=2560x1440
+
+# Borderless full screen.
+VICTORY_FULLSCREEN=
+
+# Full screen size, if not the screen's.
+# choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
+VICTORY_FULLSCREEN_RES=
+
+# Ray tracing (0: off).
+VICTORY_BVH_BUILDER=1
+
+# Ray tracing with the card's own node test (0: without it).
+VICTORY_BVH_HARDWARE=
+
+# Title memory paging (0: memory stays where it starts, RAM or card).
+VICTORY_PAGES=
+
+# Paging interval in ms.
+# choices: 200|400|800
+VICTORY_PAGE_PASS_MS=400
+
+# Paging pass budget in MiB.
+# choices: 16|32|64|128
+VICTORY_PAGE_MOVE_MB=32
+
+# Adjust the paging budget using migration time and present intervals.
+VICTORY_PAGE_ADAPTIVE=
+
+# Drain occupied texture blocks under VRAM pressure.
+VICTORY_POOL_MOVE=
+
+# 0: the CPU reads title memory on the card itself (about 100 MB/s).
+VICTORY_CARD_PULL=
+
+# Also move to the card pages it was only shown, never read hot.
+VICTORY_PAGES_SEEN=
+
+# MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
+# choices: 2048|4096|8192|12288
+KEEP_FREE=8192
+
+# FSR 4 to the output size (needs ./setup.sh fsr4).
+# choices: quality|balanced|performance
+VICTORY_FSR_4K=
+
+# AMD frame generation on top of FSR 4.
+VICTORY_FIDELITYFX_FRAMEGEN=
+
+# Separate 4K HUD plane, including with host FSR.
+# choices: 3840x2160
+VICTORY_UI_PLANE=
+
+# FSR 4 for the title's own upscaling, any profile.
+VICTORY_FSR_HOST=
+
+# Log time spent in Present and DXGI display timestamps.
+VICTORY_PRESENT_TIMING=
+
+# Skip the title's one-time movies; all: the looping menu backgrounds too.
+# choices: 1|all
+VICTORY_SKIP_BINK=
+
+# 0: open the game without preparing pipelines first (made at first use).
+VICTORY_WARM=
+
+# Share GPU-written mips with compatible placed views.
+VICTORY_PLACED_COPIED=
+
+# Keep individual GPU-written mips through deferred uploads.
+VICTORY_KEEP_GPU_WRITTEN=
+
+# No sound.
+MUTE=
