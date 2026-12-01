@@ -1001,6 +1001,12 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+/// A render target's host texture (none: a null view) and view.
+type TargetView<'a> = (
+    Option<&'a ID3D12Resource>,
+    Option<D3D12_RENDER_TARGET_VIEW_DESC>,
+);
+
 /// The host address of a root view: its buffer's host copy, or for a constant
 /// buffer not 256-byte aligned there (the console needs 16) a copy in upload
 /// memory. shortcut: a root view has no size; constant buffers are taken as 64
@@ -1401,8 +1407,10 @@ impl State {
         self.targets_set = true;
         self.settled = (u64::MAX, 0, 0);
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        // (Eight at most in D3D12: no memory of the heap for the targets
+        // set again, most of the calls.)
+        let mut views: Few<TargetView<'_>, 8> = Few::default();
+        let mut keys: Few<TargetKey, 8> = Few::default();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -1451,12 +1459,14 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        let now = (
-            keys,
-            dsv.as_ref()
-                .map(|(texture, record)| (texture.as_raw() as usize, record.key())),
-        );
-        if self.host_targets.as_ref() == Some(&now) {
+        let depth_key = dsv
+            .as_ref()
+            .map(|(texture, record)| (texture.as_raw() as usize, record.key()));
+        if self
+            .host_targets
+            .as_ref()
+            .is_some_and(|(set, depth)| set[..] == keys[..] && *depth == depth_key)
+        {
             return;
         }
         // Tests can construct a native pipeline directly through the device entry point.
@@ -1483,7 +1493,7 @@ impl State {
             });
             self.native_targets.samples = samples.unwrap_or(1);
         }
-        self.host_targets = Some(now);
+        self.host_targets = Some((keys.to_vec(), depth_key));
         let rtvs: Vec<_> = views
             .iter()
             .map(|(texture, desc)| host.rtv(*texture, desc.as_ref()))
