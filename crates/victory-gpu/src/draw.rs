@@ -5740,14 +5740,16 @@ impl State {
         let ordered = in_place;
         // Alone: no batch at all. Else a batch that a shader writing buffers
         // was recorded after is not used: a new one is opened here, after it.
+        // Every kind: in-place draws batched with records the title's culling
+        // passes write later lose palms and trees for runs of frames (the
+        // initial commit's VICTORY_PORT_CONSTANTS_ORDER_ALONE notes, runs
+        // pop-5 and pop-11 to pop-15); alone they stayed (pop-14).
         if ordered {
             self.window = None;
-            if kind == DISPATCH {
-                self.batch = None;
-            }
+            self.batch = None;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if !(ordered && kind == DISPATCH) && max == 1 && count.is_none() {
+        let batch = if !ordered && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
