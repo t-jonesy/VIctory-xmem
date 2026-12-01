@@ -167,9 +167,8 @@ fn save_later(path: PathBuf, name: &str, bytes: Vec<u8>) {
 /// be written: at the end of a run.
 pub(super) fn flush(most: std::time::Duration) {
     let Some(store) = store() else { return };
-    let (done, finished) = mpsc::channel();
-    if store.send(Job::Flush(done)).is_ok() {
-        let _ = finished.recv_timeout(most);
+    if let Err(error) = super::flush::queue(store, Job::Flush, most) {
+        tracing::warn!(%error, "native pipeline cache flush incomplete");
     }
 }
 
