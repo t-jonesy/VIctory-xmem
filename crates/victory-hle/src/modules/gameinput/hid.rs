@@ -501,8 +501,21 @@ mod host {
 
     impl Pads {
         /// The connected pads' ids and states, oldest first; starts looking
-        /// for pads on first use.
+        /// for pads on first use. None with `VICTORY_HID_PADS=0`: no scan
+        /// thread, XInput pads alone (a wheel, throttle or receiver of the
+        /// joystick class would otherwise count as a pad).
         pub fn connected(&self) -> Vec<(u64, PadState)> {
+            static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let off = *OFF.get_or_init(|| {
+                let off = std::env::var("VICTORY_HID_PADS").is_ok_and(|v| v.trim() == "0");
+                if off {
+                    tracing::info!("HID pads not read (VICTORY_HID_PADS=0)");
+                }
+                off
+            });
+            if off {
+                return Vec::new();
+            }
             if !self.started.swap(true, Ordering::Relaxed) {
                 let pads = Arc::clone(&self.pads);
                 let spawned = std::thread::Builder::new()
