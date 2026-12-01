@@ -206,12 +206,15 @@ struct Bits<'a> {
 
 impl Bits<'_> {
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
-        }
-        (v << (24 + self.pos % 8) >> 32) as u32
+        // Bits past the first 5 bytes are shifted out.
+        let v = match self.data.get(byte..).and_then(|b| b.first_chunk::<8>()) {
+            Some(&b) => u64::from_be_bytes(b),
+            None => (0..8).fold(0, |v, i| {
+                v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64
+            }),
+        };
+        (v << (self.pos % 8) >> 32) as u32
     }
 
     fn read(&mut self, n: u32) -> u32 {
@@ -240,11 +243,18 @@ impl Bits<'_> {
     }
 }
 
+/// Input bits [`Vlc::first`] is indexed by.
+const FIRST_BITS: u32 = 9;
+
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
 /// handed out in table order, each the next free one of its length.
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// By the first [`FIRST_BITS`] of the input: the length and symbol of
+    /// the code every input starting so is read as, or length 0 when that
+    /// takes more bits.
+    first: Vec<(u8, i32)>,
 }
 
 impl Vlc {
@@ -255,13 +265,37 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        // The search is monotonic in the input: when the lowest and the
+        // highest input with the same first bits find the same code, every
+        // input between them does.
+        let first = (0..1u32 << FIRST_BITS)
+            .map(|prefix| {
+                let low = prefix << (32 - FIRST_BITS);
+                let i = Self::search(&codes, low);
+                if i == Self::search(&codes, low | u32::MAX >> FIRST_BITS) {
+                    (codes[i].1, codes[i].2)
+                } else {
+                    (0, 0)
+                }
+            })
+            .collect();
+        Vlc { codes, first }
+    }
+
+    /// The code input `v` (left-aligned) starts with: the last at or below it.
+    fn search(codes: &[(u32, u8, i32)], v: u32) -> usize {
+        codes.partition_point(|c| c.0 <= v) - 1
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
+        let (len, symbol) = match self.first[(v >> (32 - FIRST_BITS)) as usize] {
+            (0, _) => {
+                let (_, len, symbol) = self.codes[Self::search(&self.codes, v)];
+                (len, symbol)
+            }
+            known => known,
+        };
         bits.pos += len as usize;
         symbol
     }
@@ -1441,6 +1475,104 @@ mod tests {
                 "n {n}: untabled {before:.0} ns, tabled {after:.0} ns, {:.1}x",
                 before / after
             );
+        }
+    }
+
+    /// The first-bits table reads every input as the search over all the
+    /// codes does: checked at both ends of every prefix of the table (the
+    /// search is monotonic, so what lies between follows), at the codes'
+    /// edges and on noise.
+    #[test]
+    fn first_bits_read_as_the_search() {
+        let c = codes();
+        let mut noise = Noise(0xa409_3822_299f_31d0);
+        for vlc in [
+            &c.scale,
+            &c.scale_rl,
+            &c.coef[0],
+            &c.coef[1],
+            &c.vec4,
+            &c.vec2,
+            &c.vec1,
+        ] {
+            let prefixes = (0..1u32 << FIRST_BITS).flat_map(|p| {
+                let low = p << (32 - FIRST_BITS);
+                [low, low | u32::MAX >> FIRST_BITS]
+            });
+            let edges = vlc
+                .codes
+                .iter()
+                .flat_map(|c| [c.0, c.0.wrapping_sub(1), c.0 | 1]);
+            let random: Vec<u32> = (0..4096).map(|_| noise.next() as u32).collect();
+            for v in prefixes.chain(edges).chain(random) {
+                let data = [v.to_be_bytes(), [0; 4]].concat();
+                let mut b = Bits {
+                    data: &data,
+                    pos: 0,
+                    end: 64,
+                };
+                let symbol = vlc.read(&mut b);
+                let (_, len, want) = vlc.codes[Vlc::search(&vlc.codes, v)];
+                assert_eq!((b.pos, symbol), (usize::from(len), want), "{v:#010x}");
+            }
+        }
+    }
+
+    /// `peek32` gives the 32 bits from any position, zeros past the data.
+    #[test]
+    fn peek32_reads_up_to_the_end_and_zeros_past_it() {
+        let data = Noise(0x0801_f2e2_8574_43c3).bytes(13, 0);
+        for pos in 0..data.len() * 8 + 48 {
+            let mut want = 0u64;
+            for i in 0..5 {
+                want = want << 8 | u64::from(*data.get(pos / 8 + i).unwrap_or(&0));
+            }
+            let want = (want << (24 + pos % 8) >> 32) as u32;
+            let b = Bits {
+                data: &data,
+                pos,
+                end: 0,
+            };
+            assert_eq!(b.peek32(), want, "{pos}");
+        }
+    }
+
+    /// Release benchmark of the prefix codes on even noise, which picks
+    /// each code as often as an encoder using it would:
+    /// `cargo test --release -p victory-formats vlc_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn vlc_throughput() {
+        let data = Noise(0x243f_6a88_85a3_08d3).bytes(1 << 20, 0);
+        let end = data.len() * 8 - 64;
+        let c = codes();
+        let tables = [
+            ("scale", &c.scale),
+            ("scale_rl", &c.scale_rl),
+            ("coef0", &c.coef[0]),
+            ("coef1", &c.coef[1]),
+            ("vec4", &c.vec4),
+            ("vec2", &c.vec2),
+            ("vec1", &c.vec1),
+        ];
+        for (name, vlc) in tables {
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let mut b = Bits {
+                    data: &data,
+                    pos: 0,
+                    end,
+                };
+                let (mut n, mut sum) = (0u64, 0i64);
+                let started = std::time::Instant::now();
+                while b.pos < end {
+                    sum += i64::from(vlc.read(std::hint::black_box(&mut b)));
+                    n += 1;
+                }
+                std::hint::black_box(sum);
+                best = best.min(started.elapsed().as_secs_f64() * 1e9 / n as f64);
+            }
+            println!("{name}: {best:.2} ns a symbol");
         }
     }
 
