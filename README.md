@@ -40,7 +40,8 @@ The full tool and `pkg-config` lists are in [docs/BUILD.md](docs/BUILD.md).
 
 `setup.sh` fetches and builds Mesa, vkd3d-proton, a patched Wine server (unless
 Proton is used), the Windows SDK and VIctory itself. `./setup.sh fsr4` is the
-optional FSR 4 step. `build.sh` builds the Windows target; `update.sh` merges
+optional FSR 4 step. Fetching the SDK asks you to accept Microsoft's license
+(`XWIN_ACCEPT_LICENSE=1 ./setup.sh` accepts it unattended). `build.sh` builds the Windows target; `update.sh` merges
 the latest `origin/main` and rebuilds. Before merging, it backs up the title's
 saves and settings to `saves-backup/` in this checkout, keeping the newest 10
 per data directory.
