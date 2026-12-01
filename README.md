@@ -57,6 +57,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
 | `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
+| `VICTORY_MESH_ONE_DIM=1` | Indirect mesh records `(n, 0, 0)` run as `(n, 1, 1)` (black beach terrain fix). Off by default: reported to make character meshes explode on RDNA3 |
 | `MUTE=1` | No sound |
 
 The residency log includes the duration of the last pass and the number of
