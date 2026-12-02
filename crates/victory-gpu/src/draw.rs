@@ -526,6 +526,12 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// What [`State::memory_ready`] gathers for each draw that reads title
+    /// memory by address (the addresses, what may be written, the root
+    /// constants), kept so that it is gathered with no memory of the heap.
+    memory_addresses: Vec<u64>,
+    memory_written: Vec<u64>,
+    memory_constants: Vec<u32>,
     reflection_miss: Option<ID3D12Resource>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
@@ -1294,6 +1300,9 @@ impl State {
             viewports,
             scissors,
             ambient_tables,
+            memory_addresses,
+            memory_written,
+            memory_constants,
             root_srv_slots,
             root_uav_slots,
             scanned,
@@ -1748,24 +1757,30 @@ impl State {
     /// the views whose addresses it takes (`t`: the ray-tracing structures
     /// it walks).
     fn memory_ready(
-        &self,
+        &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
         let heap = self.view_heap().1;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        // (Taken out while `self` is looked at, and put back after.)
+        let mut addresses = std::mem::take(&mut self.memory_addresses);
+        let mut written = std::mem::take(&mut self.memory_written);
+        let mut constants = std::mem::take(&mut self.memory_constants);
+        addresses.clear();
+        written.clear();
+        constants.clear();
         // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
+        written.extend(
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+                .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(&Root::View(address)) => Some(address),
+                    _ => None,
+                }),
+        );
         for root in self.roots_ref(compute) {
             match root {
                 // (Of a program that only walks structures, the structures'
@@ -1782,9 +1797,13 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(
+        let ready = crate::memory::ready(
             list, heap, &addresses, &written, &constants, use_, t.threads,
-        )
+        );
+        self.memory_addresses = addresses;
+        self.memory_written = written;
+        self.memory_constants = constants;
+        ready
     }
 
     /// The bound heap holding `handle`.
@@ -5485,12 +5504,12 @@ impl State {
         };
         let rects = u64::from(count / 3);
         for slot in 0..32 {
-            let elements: Vec<(u32, u32)> = p
-                .inputs
-                .iter()
-                .filter(|e| e.slot == slot && !e.per_instance)
-                .map(|e| (e.offset, e.format))
-                .collect();
+            // (Moved into the expansion made at submission: kept inline,
+            // with no memory of the heap for the few a slot has.)
+            let mut elements: Few<(u32, u32), 16> = Few::default();
+            for e in p.inputs.iter().filter(|e| e.slot == slot && !e.per_instance) {
+                elements.push((e.offset, e.format));
+            }
             if elements.is_empty() {
                 continue;
             }
