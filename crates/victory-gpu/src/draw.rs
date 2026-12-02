@@ -929,6 +929,37 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// The title's milliseconds a frame, smoothed over the last few frames,
+/// as the passes of `frame` see them (at least 1).
+fn frame_ms(frame: u64) -> u64 {
+    // The frame last seen and the moment it was first seen, and the
+    // smoothed milliseconds a frame (in sixteenths of one).
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static SMOOTHED: AtomicU64 = AtomicU64::new(0);
+    let before = SEEN[0].load(Ordering::Relaxed);
+    if frame > before
+        && SEEN[0]
+            .compare_exchange(before, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let now = crate::host::now_ms();
+        let then = SEEN[1].swap(now, Ordering::Relaxed);
+        if before != 0 && then != 0 {
+            // (A wait of more than a second, a loading screen, counts as
+            // a second.)
+            let each = (now.saturating_sub(then) / (frame - before)).min(1000) << 4;
+            let old = SMOOTHED.load(Ordering::Relaxed);
+            let new = if old == 0 { each } else { (old * 3 + each) / 4 };
+            SMOOTHED.store(new, Ordering::Relaxed);
+        }
+    }
+    match SMOOTHED.load(Ordering::Relaxed) >> 4 {
+        // Not timed yet: as at 60 frames a second.
+        0 => 16,
+        ms => ms,
+    }
+}
+
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
@@ -3697,15 +3728,12 @@ impl State {
         // half a frame per second, while the title streams by the clock.
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
-        static PASSED: AtomicU64 = AtomicU64::new(0);
-        let now = crate::host::now_ms();
-        let took = now
-            .saturating_sub(PASSED.swap(now, Ordering::Relaxed))
-            .max(1);
-        // (`took` is since the last pass, of any heap and list: several a
-        // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
-        // second)
-        let most = (4000 / took).clamp(16, 256);
+        // Timed from frame to frame: timed from pass to pass (several a
+        // frame, of any heap and list) this was 256 frames nearly always,
+        // 10-18 s at 14-25 frames a second, and a texture whose memory the
+        // title streamed in was shown 0.9 s late on average and up to 16 s
+        // (`texture_late` "away_to_upload", the play of 2026-12-02).
+        let most = (4000 / frame_ms(frame)).clamp(16, 256);
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
