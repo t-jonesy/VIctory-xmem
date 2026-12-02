@@ -59,6 +59,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_FSR_HOST=1` | FSR 4 for the title's own upscaling at its own sizes (Series S: 720p to 1080p), after `./setup.sh fsr4`. Series X picks its own upscaler instead, so there it needs `VICTORY_UPSCALER=7` too |
 | `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
+| `VICTORY_SKIP_INTRO=1` | Skip only the intro movie, straight to the menu (the other movies play) |
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
 | `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |

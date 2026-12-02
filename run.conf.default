@@ -89,6 +89,9 @@ VICTORY_PRESENT_TIMING=
 # choices: 1|all
 VICTORY_SKIP_BINK=
 
+# Skip only the intro movie, straight to the menu (the other movies play).
+VICTORY_SKIP_INTRO=
+
 # 0: open the game without preparing pipelines first (made at first use).
 VICTORY_WARM=1
 
