@@ -40,6 +40,7 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
+pub(crate) mod trust;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Around<'a> {
@@ -296,6 +297,12 @@ fn widest(amd: bool) -> u32 {
     if amd { 1 << 20 } else { 65_535 }
 }
 
+/// [`widest`] for the host's own card.
+fn widest_here() -> u32 {
+    static WIDEST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *WIDEST.get_or_init(|| widest(host().is_some_and(|h| amd(&h.device))))
+}
+
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
     use windows::Win32::Graphics::Dxgi::{
@@ -330,7 +337,7 @@ const REST: u32 = 1;
 /// counts itself are `(n, 0, 0)`: the literal record of the console's
 /// `DISPATCH_MESH_X` (a count, two reserved words, the payload's address).
 /// Multiplied out they drew nothing, and beaches were shaded black.
-fn one_dim() -> bool {
+pub(crate) fn one_dim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("VICTORY_MESH_ONE_DIM").as_deref() == Ok("1");
@@ -3815,6 +3822,171 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
         }
+    }
+
+    /// The sanity check of executions read unclamped ([`trust::would_clamp`])
+    /// says of each record what the clamp of one record makes of it.
+    #[test]
+    fn trust_check_predicts_the_clamp() {
+        let Some(mut gpu) = WarpHarness::new().or_else(|| WarpHarness::on(false)) else {
+            return;
+        };
+        let wide = widest(amd(&gpu.device));
+        let values = [
+            0u32,
+            1,
+            3,
+            100,
+            65_535,
+            65_536,
+            1 << 20,
+            (1 << 20) + 1,
+            (1 << 23) - 1,
+            1 << 23,
+            1 << 24,
+            (1 << 26) + 1,
+            u32::MAX,
+        ];
+        let mut records: Vec<(u32, [u32; 3])> = Vec::new();
+        for kind in [0u32, 1, 2, 10] {
+            for a in values {
+                for b in [0u32, 1, 2, 1024, 65_536, u32::MAX] {
+                    for c in [0u32, 1, 7] {
+                        records.push((kind, [a, b, c]));
+                    }
+                }
+            }
+        }
+        let (src, src_ptr, _) = gpu.shared_buffer(64 << 10);
+        let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(64 << 10);
+        let (back, back_ptr, _) = gpu.shared_buffer(64 << 10);
+        let dst = gpu.default_uav(64 << 10);
+        // SAFETY: mapped buffers of 64 KiB, which nothing reads yet:
+        // records 32 bytes apart, a fresh budget of 32 bytes for each.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 64 << 10);
+            for (i, (_, words)) in records.iter().enumerate() {
+                for (w, word) in words.iter().chain(&[0xAB, 0xCD]).enumerate() {
+                    src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(*word);
+                }
+            }
+        }
+        assert!(records.len() * 32 <= 64 << 10);
+        let mut before = D3D12_RESOURCE_STATE_COMMON;
+        for (i, (kind, _)) in records.iter().enumerate() {
+            let stride = batch::words(*kind).unwrap() * 4;
+            assert!(record_clamp_as(
+                &gpu.clamp,
+                &gpu.list,
+                (&dst, before),
+                budget_gpu + i as u64 * 32,
+                (&src, i as u64 * 32),
+                None,
+                (*kind, stride, 1),
+                false,
+            ));
+            // SAFETY: an open list; the clamped record is readable as
+            // arguments.
+            unsafe {
+                gpu.list.ResourceBarrier(&[transition(
+                    &dst,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                gpu.list.CopyBufferRegion(&back, i as u64 * 16, &dst, 0, 12);
+                gpu.list.ResourceBarrier(&[transition(
+                    &dst,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                )]);
+            }
+            before = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        }
+        gpu.submit_and_wait();
+        let mut changed = 0;
+        for (i, (kind, record)) in records.iter().enumerate() {
+            // SAFETY: the list has run; mapped words.
+            let clamped: [u32; 3] = std::array::from_fn(|w| unsafe {
+                back_ptr.cast::<u32>().add(i * 4 + w).read_volatile()
+            });
+            let said = trust::would_clamp(*kind, *record, wide, one_dim());
+            changed += usize::from(said.is_some());
+            assert_eq!(
+                said.map_or(*record, |(r, _)| r),
+                clamped,
+                "record {i} of kind {kind}: {record:?} ({said:?})"
+            );
+        }
+        assert!(changed > 100, "{changed} of {} records changed", records.len());
+    }
+
+    /// An indirect dispatch reads its record where a shader of the same list
+    /// wrote it, with nothing between them but the barrier of an execution
+    /// read unclamped (`trust`).
+    #[test]
+    fn a_trusted_dispatch_reads_what_a_shader_wrote() {
+        const WRITER: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer records : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    records.Store3(0, uint3(5, 1, 1));
+    records.Store3(12, uint3(3, 2, 1));
+}
+"#;
+        let Some(mut gpu) = WarpHarness::new().or_else(|| WarpHarness::on(false)) else {
+            return;
+        };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            gpu.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        if known.is_err() || !options.EnhancedBarriersSupported.as_bool() {
+            return;
+        }
+        let precise: ID3D12GraphicsCommandList7 = gpu.list.cast().unwrap();
+        let writer = compile_cs(&gpu.device, WRITER).expect("the writer must compile");
+        let records = gpu.default_uav(64 << 10);
+        let hits = gpu.default_uav(64 << 10);
+        let (back, back_ptr, _) = gpu.shared_buffer(256);
+        let sig = gpu.signature(2, 12);
+        // SAFETY: an open list; live buffers and pipelines.
+        unsafe {
+            gpu.list.SetComputeRootSignature(&writer.root);
+            gpu.list.SetPipelineState(&writer.pso);
+            gpu.list
+                .SetComputeRootUnorderedAccessView(0, records.GetGPUVirtualAddress());
+            gpu.list.Dispatch(1, 1, 1);
+            crate::waits::record(
+                &precise,
+                &crate::waits::into_indirect(crate::waits::COMPUTE, false),
+            );
+            gpu.list.SetComputeRootSignature(&gpu.worker.root);
+            gpu.list.SetPipelineState(&gpu.worker.pso);
+            gpu.list
+                .SetComputeRootUnorderedAccessView(0, hits.GetGPUVirtualAddress());
+            gpu.list.ExecuteIndirect(&sig, 2, &records, 0, None, 0);
+            crate::waits::record(
+                &precise,
+                &D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                },
+            );
+            gpu.list.CopyBufferRegion(&back, 0, &hits, 0, 4);
+        }
+        gpu.submit_and_wait();
+        // SAFETY: the list has run; a mapped word.
+        let ran = unsafe { back_ptr.cast::<u32>().read_volatile() };
+        assert_eq!(ran, 5 + 3 * 2, "every group of both records, once");
     }
 }
 

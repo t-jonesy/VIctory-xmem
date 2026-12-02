@@ -832,6 +832,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let buffers = host
+            .iter()
+            .any(|b| b.kind == UAV_BARRIER.kind && b.first.is_null());
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -846,8 +849,30 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.barriers(host) };
         }
+        if buffers {
+            widen_for_trust(list);
+        }
     }
     0
+}
+
+/// After a title barrier that waits for every shader write
+/// (`VICTORY_INDIRECT_TRUST=2`): what it waited for is made readable as
+/// indirect arguments too, for executions that read the title's records
+/// unclamped (`crate::indirect::trust`).
+#[cfg(windows)]
+fn widen_for_trust(list: &crate::host::HostList) {
+    if crate::indirect::trust::level() == crate::indirect::trust::Level::Title
+        && let Some(precise) = list.list.precise()
+    {
+        // SAFETY: an open list.
+        unsafe {
+            crate::waits::record(
+                precise,
+                &crate::waits::into_indirect(crate::waits::SHADERS, true),
+            )
+        };
+    }
 }
 
 /// Moves a title texture's host copy to `state` in the list, if needed.
@@ -1732,6 +1757,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.barriers(&[barrier]) };
+            widen_for_trust(list);
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2302,13 +2328,14 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         match precise {
             Some(precise) => {
                 with_state(this, |_, state| state.synced(asked.stages()));
-                unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
+                unsafe { crate::waits::record(precise, &crate::waits::title(asked.stages())) };
             }
             None => {
                 with_state(this, |_, state| state.synced(crate::waits::SHADERS));
                 let barrier =
                     unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 unsafe { list.list.barriers(&[barrier]) };
+                widen_for_trust(list);
             }
         }
     }
