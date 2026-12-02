@@ -2879,3 +2879,164 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+/// `v_readfirstlane_b32` under a guard (`s_and_saveexec` with no branch) in
+/// 32 threads, the console's first lane at or above `s0`: the same lane
+/// read, some in EXEC or none (then the wave's first lane, as the console
+/// leaves it), whichever lane a host lane reads where none is in EXEC
+/// ([`super::uniform_first_lane`]). Every thread stores what it read; the
+/// translations differ, so the switch is seen to reach the read.
+#[test]
+fn a_guarded_first_lane_read_reads_the_same_lane_with_a_lane_every_lane_agrees_on() {
+    let body = [
+        0x4A0A_00FF, // v_add_nc_u32 v5, 100, v0
+        100,
+        0x7D86_0000,              // v_cmp_le_u32 vcc, s0, v0 (threads at or above s0)
+        0xBE8C_3C6A,              // s_and_saveexec_b32 s12, vcc_lo
+        vop1(0x002, 13, vgpr(5)), // v_readfirstlane_b32 s13, v5
+        0xBEFE_030C,              // s_mov_b32 exec_lo, s12
+        vop1(0x001, 0, sgpr(13)), // v_mov_b32 v0, s13
+    ];
+    let build = |on: bool| {
+        super::UNIFORM_FIRST_LANE_HERE.set(Some(on));
+        let shader = build_cs(&body, 32, 0);
+        super::UNIFORM_FIRST_LANE_HERE.set(None);
+        shader
+    };
+    let (off, on) = (build(false), build(true));
+    assert_ne!(off.dxil, on.dxil, "the switch reaches the read");
+    let inputs = [[0, 0, 0, 0], [5, 0, 0, 0], [31, 0, 0, 0], [40, 0, 0, 0]];
+    let want = [100, 105, 131, 100];
+    for (name, shader) in [("off", &off), ("on", &on)] {
+        run_cases(shader, &inputs, |backend, i, inp, got| {
+            assert_eq!(
+                got, want[i],
+                "{backend}, switch {name}, first lane at or above {}",
+                inp[0]
+            );
+        });
+    }
+}
+
+/// Title memory by address (`global_load_dwordx4` per lane, `s_load_dwordx4`
+/// by address) through the host's directory and its copies, with the lanes
+/// reading one copy (`s2` = 0: every lane in page 1) or two (`s2` = 1: odd
+/// lanes in page 2, a copy of its own whose start is 64 bytes in): the same
+/// dwords with [`super::uniform_memory`] as without, on the hardware and
+/// WARP.
+#[test]
+fn title_memory_reads_the_same_dwords_in_turns_by_view() {
+    use super::host::Stride;
+    let body = [
+        0x3402_0084,             // v_lshlrev_b32 v1, 4, v0 (16 bytes a lane)
+        0x3604_0002,             // v_and_b32 v2, s2, v0
+        0x3404_0490,             // v_lshlrev_b32 v2, 16, v2 (the next page)
+        0x4A06_0200,             // v_add_nc_u32 v3, s0, v1
+        0x4A06_0503,             // v_add_nc_u32 v3, v3, v2
+        vop1(0x001, 4, sgpr(1)), // v_mov_b32 v4, s1
+        0xDC38_8000,             // global_load_dwordx4 v[5:8], v[3:4], off
+        0x057D_0003,
+        s_load_dwordx4(12, 0)[0], // s_load_dwordx4 s[12:15], s[0:1], 0
+        s_load_dwordx4(12, 0)[1],
+        vop1(0x001, 9, sgpr(12)), // v_mov_b32 v9..v12, s12..s15
+        vop1(0x001, 10, sgpr(13)),
+        vop1(0x001, 11, sgpr(14)),
+        vop1(0x001, 12, sgpr(15)),
+        0x341A_0085, // v_lshlrev_b32 v13, 5, v0 (32 bytes a lane)
+        0xE078_1020, // buffer_store_dwordx4 v[5:8], v13, s[8:11], 0 offen offset:32
+        0x8002_050D,
+        0xE078_1030, // buffer_store_dwordx4 v[9:12], v13, s[8:11], 0 offen offset:48
+        0x8002_090D,
+    ];
+    let build = |on: bool| {
+        super::UNIFORM_MEMORY_HERE.set(Some(on));
+        let shader = build_cs(&body, 32, 0);
+        super::UNIFORM_MEMORY_HERE.set(None);
+        shader
+    };
+    let (off, on) = (build(false), build(true));
+    assert_ne!(off.dxil, on.dxil, "the switch reaches the reads");
+    assert!(on.root_srvs.contains(&super::SLOT_MEMORY));
+    // Copy 1 at heap slot 1 holds page 1 from its start, copy 2 at slot 2
+    // page 2 from byte 64.
+    let first: Vec<u32> = (0..1024).map(|i| 0x1000_0000 + i).collect();
+    let second: Vec<u32> = (0..1024).map(|i| 0x2000_0000 + i).collect();
+    let directory = vec![0, 0, 1, 0, 2, 64, 0, 0];
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for (name, shader) in [("off", &off), ("on", &on)] {
+            let Ok((root, pso)) = host.compute_pipeline(shader) else {
+                assert!(!host.runs_wave32(), "{label}: pipeline");
+                continue;
+            };
+            for split in [0u32, 1] {
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    ud[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) => [0x1_0000, 0, split, 0][u.dword as usize],
+                        (RootType::Table, 1) => 0,
+                        (RootType::Other(super::USER_MEMORY_BASE), _) => 0,
+                        other => panic!("unexpected user data {other:?}"),
+                    };
+                }
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![
+                                (0, Root::Constants(ud)),
+                                (1, Root::Uav(64)),
+                                (
+                                    2,
+                                    Root::View {
+                                        srv: true,
+                                        data: directory.clone(),
+                                    },
+                                ),
+                            ],
+                            views: &[
+                                View::RawUav(33 * 8),
+                                View::Buffer {
+                                    data: &first,
+                                    stride: Stride::Raw,
+                                },
+                                View::Buffer {
+                                    data: &second,
+                                    stride: Stride::Raw,
+                                },
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch: {e}"));
+                for lane in 0..32usize {
+                    let at = lane * 8 + 8;
+                    let (copy, from) = if split == 1 && lane % 2 == 1 {
+                        (&second, 16 + lane * 4)
+                    } else {
+                        (&first, lane * 4)
+                    };
+                    assert_eq!(
+                        out[0][at..at + 4],
+                        copy[from..from + 4],
+                        "{label}, switch {name}, split {split}, lane {lane}: global_load_dwordx4"
+                    );
+                    assert_eq!(
+                        out[0][at + 4..at + 8],
+                        first[..4],
+                        "{label}, switch {name}, split {split}, lane {lane}: s_load_dwordx4"
+                    );
+                }
+            }
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no SM 6.6 device ran");
+}
