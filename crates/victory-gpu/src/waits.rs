@@ -154,6 +154,54 @@ pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
     }
 }
 
+/// A barrier that makes the earlier writes of `stages` (shaders) and, with
+/// `copies`, of copies readable as indirect arguments: for executions that
+/// read the title's records unclamped (`crate::indirect::trust`).
+#[cfg(windows)]
+pub(crate) fn into_indirect(stages: u8, copies: bool) -> D3D12_GLOBAL_BARRIER {
+    let stages = if stages & SHADERS == 0 {
+        SHADERS
+    } else {
+        stages
+    };
+    let mut before = after(stages);
+    let mut access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    if copies {
+        before.SyncBefore = D3D12_BARRIER_SYNC(before.SyncBefore.0 | D3D12_BARRIER_SYNC_COPY.0);
+        access |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
+    }
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: before.SyncBefore,
+        SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+        AccessBefore: D3D12_BARRIER_ACCESS(access),
+        AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+    }
+}
+
+/// `barrier` (one of the title's, [`after`]) that also makes what it waits
+/// for readable as indirect arguments (`VICTORY_INDIRECT_TRUST=2`).
+#[cfg(windows)]
+pub(crate) fn with_indirect(barrier: D3D12_GLOBAL_BARRIER) -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncAfter: D3D12_BARRIER_SYNC(barrier.SyncAfter.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0),
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            barrier.AccessAfter.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0,
+        ),
+        ..barrier
+    }
+}
+
+/// The title's barrier for `stages`: [`after`], widened when the title's
+/// records are read unclamped (`VICTORY_INDIRECT_TRUST=2`).
+#[cfg(windows)]
+pub(crate) fn title(stages: u8) -> D3D12_GLOBAL_BARRIER {
+    if crate::indirect::trust::level() == crate::indirect::trust::Level::Title {
+        with_indirect(after(stages))
+    } else {
+        after(stages)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) const CLAMPED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
     SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,

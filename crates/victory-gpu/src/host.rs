@@ -1223,6 +1223,10 @@ pub(crate) struct HostList {
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    /// Records of executions read unclamped, copied aside to be put through
+    /// the clamp's rules when the list comes back
+    /// (`VICTORY_INDIRECT_TRUST_CHECK`, `crate::indirect::trust`).
+    pub(crate) trust_samples: Mutex<crate::indirect::trust::Samples>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -3964,6 +3968,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
+                trust_samples: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -5127,6 +5132,8 @@ impl HostList {
         let started = crate::clock::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        // Every submission of the list has run: what it copied aside is there.
+        crate::indirect::trust::evaluate(&self.trust_samples);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states

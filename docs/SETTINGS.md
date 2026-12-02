@@ -75,6 +75,7 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `KEEP_FREE` | `8192` | 2048, 4096, 8192, 12288 | MiB of RAM left to the system. 2048 by default on hosts with 18 GiB or less |
 | `VICTORY_TILE_HEAP_MB` | unset | 3977, 4500, 5000, 5500 | Series X streaming heap in MiB (the title's own is 6236). 3977 is Series S's size: much less pinned RAM, for PCs with 16 GB. Series X may stream more and count on the larger heap, so it can show late or blurry textures or other issues. See [16 GB of RAM](../README.md#16-gb-of-ram) |
 | `VICTORY_IN_PLACE_ALONE` | unset | dispatch, all | Clamp in-place indirect dispatches (`all`: every kind) alone, outside any batch, against pop-in from records written later in the frame. Off by default: it cost about a third of the frame rate in testing (22 vs 15 fps) with nothing visibly missing |
+| `VICTORY_INDIRECT_TRUST` | unset | 1 | Indirect executions read the title's argument records directly instead of through a clamping copy pass (+2.2% fps, 1% lows +7% on RX 9070 XT). Drops only safety caps; mesh records stay clamped while `VICTORY_MESH_ONE_DIM=1` is on. `=2` widens the title's own barriers instead; `VICTORY_INDIRECT_TRUST_CHECK=N` checks one execution in N against the clamp |
 
 `VICTORY_CARD_PULL`:
 
