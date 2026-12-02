@@ -2147,8 +2147,8 @@ diff --git a/src/compiler/spirv/vtn_amd.c b/src/compiler/spirv/vtn_amd.c
 index 3adfaf8..d819ebd 100644
 --- a/src/compiler/spirv/vtn_amd.c
 +++ b/src/compiler/spirv/vtn_amd.c
-@@ -215,3 +215,18 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
- 
+@@ -215,3 +215,32 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
+
     return true;
  }
 +
@@ -2156,6 +2156,20 @@ index 3adfaf8..d819ebd 100644
 +vtn_handle_radv_bvh64_instruction(struct vtn_builder *b, SpvOp ext_opcode,
 +                                  const uint32_t *w, unsigned count)
 +{
++   if (ext_opcode >= 2 && ext_opcode <= 5) {
++      vtn_fail_if(count != 6, "Invalid RADV.bvh64 load instruction");
++      const unsigned n = ext_opcode - 1;
++      nir_def *addr = nir_pack_64_2x32(&b->nb, vtn_get_nir_ssa(b, w[5]));
++      nir_def *v = nir_build_load_global(&b->nb, n, 32, addr, .align_mul = 4,
++                                         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++      nir_def *undef = nir_undef(&b->nb, 1, 32);
++      nir_def *c[4];
++      for (unsigned i = 0; i < 4; i++)
++         c[i] = i < n ? nir_channel(&b->nb, v, i) : undef;
++      vtn_push_nir_ssa(b, w[2], nir_vec(&b->nb, c, 4));
++      return true;
++   }
++
 +   vtn_fail_if(ext_opcode != 1 || count != 11, "Invalid RADV.bvh64 instruction");
 +
 +   nir_def *desc = nir_as_uniform(&b->nb, vtn_get_nir_ssa(b, w[5]));
