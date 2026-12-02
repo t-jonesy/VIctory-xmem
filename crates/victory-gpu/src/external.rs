@@ -23,6 +23,9 @@ impl Recording<'_> {
     pub fn texture(&self, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
         let texture = crate::resource::host_resource(resource)?.clone();
         crate::list::ensure_state(self.0, resource, state);
+        // Recorded now: the provider may hold the bare list from
+        // [`Recording::commands`], which does not send held barriers.
+        self.0.list.flush();
         let state = crate::host::legal_state(&texture, state);
         Some((texture, state))
     }
@@ -36,6 +39,8 @@ impl Recording<'_> {
             crate::texture::upload_from(self.0, resource, 0);
         }
         self.0.twin_use(resource, false, false);
+        // Recorded now, as in [`Recording::texture`].
+        self.0.list.flush();
         Some(())
     }
 
