@@ -1052,16 +1052,7 @@ impl TextureQueue {
 
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due(frame), max, frame)
-    }
-
-    /// The slots due at `frame`, for [`TextureQueue::in_order`].
-    fn all_due(&self, frame: u64) -> Due {
-        let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
-        }
-        due
+        Self::in_order(self.scan(frame, true).0, max, frame)
     }
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
@@ -1252,23 +1243,41 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
-    /// For the frame line: slots in the queue; of them due at `frame`;
-    /// waiting for their memory (looked at, never uploaded); uploaded in
-    /// part; and the frames the oldest due one has waited since its write.
-    fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
+    /// Collect the due slots and the frame statistics in one walk under
+    /// the queue lock. A scheduled recheck sets looks to one too, but
+    /// already has a complete upload. A subsequent later() increments
+    /// looks again even if the old fingerprint is still present.
+    fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        let mut due = Due::default();
+        let (mut count, mut away, mut partly, mut rechecks) = (0, 0, 0, 0);
+        let (mut oldest, mut overdue) = (0, 0);
+        for (&index, w) in &self.slots {
             if w.mapped > 0 {
-                c[3] += 1;
+                partly += 1;
+            } else if w.looks == 1 && w.checked.2 != 0 {
+                rechecks += 1;
             } else if w.looks > 0 {
-                c[2] += 1;
+                away += 1;
             }
             if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
+                count += 1;
+                oldest = oldest.max(frame.saturating_sub(w.written));
+                // A write due immediately uses zero. Its wait only starts
+                // when the current view was written.
+                overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
+                if collect {
+                    let fresh = usize::from(w.looks == 0 && w.mapped == 0);
+                    due[fresh].push((w.written, index, w.write));
+                }
             }
         }
-        c
+        let slots = self.slots.len() as u64;
+        (due, [slots, count, away, partly, oldest, rechecks, overdue])
+    }
+
+    #[cfg(test)]
+    fn census(&self, frame: u64) -> [u64; 7] {
+        self.scan(frame, false).1
     }
 }
 
@@ -2032,8 +2041,8 @@ impl HostHeap {
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
-    /// ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+    /// ([`TextureQueue::scan`]).
+    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 7]) {
         self.texture_slots_wanted(frame, max, &[])
     }
 
@@ -2074,7 +2083,7 @@ impl HostHeap {
         frame: u64,
         max: usize,
         wanted: &[(u32, u64)],
-    ) -> (Vec<(u32, u64)>, [u64; 5]) {
+    ) -> (Vec<(u32, u64)>, [u64; 7]) {
         let (due, census, mut priority) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             let priority: Vec<_> = wanted
@@ -2085,14 +2094,7 @@ impl HostHeap {
                         .then_some((slot, w.write))
                 })
                 .collect();
-            let (due, census) = (
-                if max == 0 {
-                    Due::default()
-                } else {
-                    textures.all_due(frame)
-                },
-                textures.census(frame),
-            );
+            let (due, census) = textures.scan(frame, max != 0);
             (due, census, priority)
         };
         let mut order = TextureQueue::in_order(due, max, frame);
@@ -5662,6 +5664,30 @@ mod tests {
     }
 
     #[test]
+    fn texture_rechecks_are_distinct_from_missing_memory_and_overdue_work() {
+        let mut q = TextureQueue::default();
+        for slot in 1..=5 {
+            q.written(slot, 1, 1, false);
+        }
+        q.recheck(1, 1, 400, (4096, 4096), 17, 2, 1, None);
+        q.later(2, 2, 398, 8);
+        q.partly(3, 3, 401, 4096);
+        q.hold(4, 4);
+        q.done(5, 5);
+        let (due, counts) = q.scan(400, true);
+        assert_eq!(counts, [4, 2, 1, 1, 399, 1, 1]);
+        assert_eq!(due[0], [(1, 1, 1), (1, 2, 2)]);
+        assert!(due[1].is_empty());
+        assert_eq!(q.scan(400, false), (Due::default(), counts));
+
+        // A lost mapping leaves the old fingerprint in place.
+        q.later(1, 1, 400, 8);
+        assert_eq!(q.census(400), [4, 1, 2, 1, 399, 0, 1]);
+        q.changed(1, 401, 401);
+        assert_eq!(q.scan(401, true).0[1], [(401, 1, 6)]);
+    }
+
+    #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();
         // Slots 10..18 written in frames 1..9, slot 5 last.
@@ -5673,7 +5699,7 @@ mod tests {
         // newest, oldest, newest, oldest, and so on
         assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
         assert_eq!(q.due(9, 2).len(), 2);
-        assert_eq!(q.census(9), [9, 9, 0, 0, 8]);
+        assert_eq!(q.census(9), [9, 9, 0, 0, 8, 0, 8]);
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
         let write = |q: &TextureQueue, index: u32| {
             q.due(u64::MAX, 100)

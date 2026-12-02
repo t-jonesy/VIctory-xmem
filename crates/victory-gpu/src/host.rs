@@ -7835,11 +7835,17 @@ impl Meter {
             );
             image_fence::status();
             {
-                let [queued, due, away, partly, oldest] = [0, 1, 2, 3, 4]
-                    .map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
+                let [queued, due, away, partly, oldest, rechecks, overdue] =
+                    crate::draw::HEAP_TEXTURES_QUEUE
+                        .each_ref()
+                        .map(|c| c.load(Ordering::Relaxed));
                 let [same, parts, tails] =
                     [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
                 tracing::info!(
+                    full_upload_rechecks = rechecks,
+                    max_overdue_frames = overdue,
+                    peak_overdue_frames =
+                        crate::draw::HEAP_TEXTURES_OVERDUE_PEAK.swap(0, Ordering::Relaxed),
                     "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
                          {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
                          the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
