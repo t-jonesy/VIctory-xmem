@@ -42,6 +42,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
+| `VICTORY_UNIFORM_FIRST_LANE=1` | A console first-lane read under a guard stays scalar on the host, so the ray-tracing walkers read nodes, instances and their stacks with scalar loads instead of a directory lookup and a loop over the lanes' views per dword. Off by default; changes the translations, so shaders are prepared again once (`./run.sh shaders` and a warm) |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `VICTORY_PAGE_PASS_MS`, `VICTORY_PAGE_MOVE_MB` | Paging interval and pass budget, default 400 ms and 32 MiB |
 | `VICTORY_PAGE_ADAPTIVE=1` | Adjust the discretionary page budget using migration time and render-thread present intervals |

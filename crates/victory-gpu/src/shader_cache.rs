@@ -111,6 +111,12 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // First-lane reads the host compiler sees as scalar
+        // (`VICTORY_UNIFORM_FIRST_LANE`): only when on, so that the
+        // translations made without it stay valid.
+        if victory_shader::emit::uniform_first_lane() {
+            bytes.extend_from_slice(b"uniform first lane\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
