@@ -40,6 +40,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_OUTPUT=2560x1440` | Output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160. 2560x1440 by default; with FSR 4, 3840x2160 unless set |
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
+| `VICTORY_PILLARBOX=1` | With `VICTORY_FULLSCREEN=1`, black bars on a screen that is not 16:9 (ultrawide); uses a little more VRAM |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
@@ -55,6 +56,9 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_UI_PLANE=3840x2160` | Separate HUD plane of that size, including with host FSR (at the FSR output size). At a 1920x1080 output a 4K HUD plane is on by default; `VICTORY_UI_PLANE=0` turns it off |
 | `VICTORY_FSR_HOST=1` | FSR 4 for the title's own upscaling at its own sizes (Series S: 720p to 1080p), after `./setup.sh fsr4`. Series X picks its own upscaler instead, so there it needs `VICTORY_UPSCALER=7` too |
 | `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
+| `VICTORY_LOD_SCALE=0.35` | How far detailed models reach: 1.0 (the title's) is 1,000 m, 0.1 is 145 m. 0.05 to 1.0; fewer draws, more pop-in |
+| `VICTORY_SMALL_CULL=2.5` | Small objects go sooner the higher it is (the title's 1.0; 0.25 to 16) |
+| `VICTORY_VEHICLE_LOD_BIAS=0.5` | Simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
@@ -62,10 +66,12 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_MESH_ONE_DIM=1` | Indirect mesh records `(n, 0, 0)` run as `(n, 1, 1)` (black beach terrain fix). Off by default: reported to make character meshes explode on RDNA3 |
 | `VICTORY_HID_PADS=0` | Don't read PlayStation or other HID pads XInput doesn't list (XInput pads only) |
 | `VICTORY_PANEL=full` | Performance panel: `full` (everything), `compact` (graph and a summary line), `fps` (just the frame rate) or `off`. `F3` hides it, `Shift+F3` steps through the modes; the in-game menu changes it at once |
+| `VICTORY_LOG=warn` | How much VIctory logs: `info` (default), `warn`, `error` or `off`; quieter runs format and write less text. Also takes a filter such as `victory_gpu=warn,info`. `VERBOSE=1` turns the Wine, vkd3d-proton and DXVK lines back on |
 | `VICTORY_MENU=1` | In-game settings menu on `F1` (off by default): Up/Down select, Left/Right change, Del clear. It edits the settings in this table and saves the ones you change at once to `local/menu.conf` (read after `run.conf`; values that come from `run.conf` are shown but never copied there), and they apply at the next start (the menu's "Save and restart game" row restarts for you, "Quit game" closes it). Every setting, with its description and default, is listed in `run.conf.default`: add a switch there and it appears in the menu |
 | `VICTORY_AUTO_START=1` | For testing: presses A every 2 s from 5 s after launch, with or without focus, until the title draws a world (at least 1000 draws a frame; `=<n>` for another threshold), so a run gets past the start screen on its own. Gives up after 10 minutes |
 | `VICTORY_IN_PLACE_ALONE=dispatch` | Clamp in-place indirect dispatches (`all`: every kind) alone, outside any batch, against pop-in from records written later in the frame. Off by default: it cost about a third of the frame rate in testing (22 vs 15 fps) with nothing visibly missing |
 | `MUTE=1` | No sound |
+| `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0). Off by default |
 
 The residency log includes the duration of the last pass and the number of
 pages demoted after a CPU access within two seconds of promotion. Use

@@ -30,6 +30,20 @@ mod halves;
 
 type Why = &'static str;
 
+/// Enable guarded DPP pixel quad reads with `1`, or those reads plus pixel
+/// `ds_swizzle` quad reads with `2`. Off by default.
+pub fn quad_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "1" || v == "2")
+    })
+}
+
+fn quad_guard_swizzle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "2"))
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -7133,6 +7147,25 @@ impl<'a> Lower<'a> {
         quad && self.s.pixel
     }
 
+    /// Read a pixel quad lane, returning zero if that lane did not run this block.
+    /// The second read of `x` XORed with a fixed marker tests whether the
+    /// neighbour held a value from this branch.
+    fn quad_read_guarded(&mut self, x: V, lanes: [u8; 4]) -> V {
+        let r = self.quad_read(x, lanes);
+        if !self.s.pixel || !quad_guard_on() || lanes == [0, 1, 2, 3] {
+            return r;
+        }
+        let c = self.cur;
+        let magic = self.s.m.i32(0x5AC3_1F27);
+        let marked = self.s.m.bin(c, Bin::Xor, x, magic);
+        let other = self.quad_read(marked, lanes);
+        let c = self.cur;
+        let expect = self.s.m.bin(c, Bin::Xor, r, magic);
+        let ran = self.s.m.cmp(c, pred::EQ, other, expect);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(c, ran, r, zero)
+    }
+
     /// `x` of the lane of this lane's quad that `lanes` names for each of
     /// the quad's four, by the host's quad operations. Only used in pixel
     /// shaders (no `partial_active`).
@@ -7357,7 +7390,11 @@ impl<'a> Lower<'a> {
                     [0, 1, 2, 3]
                         .map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
-                self.quad_read(x, lanes)
+                if quad_guard_swizzle_on() {
+                    self.quad_read_guarded(x, lanes)
+                } else {
+                    self.quad_read(x, lanes)
+                }
             } else {
                 let x = match self.active_guard(guard) {
                     Some(g) => {
@@ -12858,7 +12895,7 @@ impl<'a> Lower<'a> {
         } else if let Dpp::Row { ctrl, .. } = dpp
             && self.helpers_read(quad)
         {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            self.quad_read_guarded(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else {
             self.read_lane(x, safe_src)
         };

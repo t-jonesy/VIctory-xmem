@@ -2059,9 +2059,12 @@ impl Panel {
         list: &HostList,
         back: &ID3D12Resource,
         (width, height): (u32, u32),
+        frame: (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        self.output_size = [width, height];
+        // The title's output, which its render size is a scale of; `width` x
+        // `height` is only where the panel goes (the window with black bars).
+        self.output_size = [frame.0, frame.1];
         for (_, presents) in &mut self.retired {
             *presents += 1;
         }

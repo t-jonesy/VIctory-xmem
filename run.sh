@@ -51,7 +51,10 @@ export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dx
 if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
   export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
 fi
-export DISABLE_LSFGVK=1
+# Quiet: Wine, vkd3d-proton and DXVK log lines are off unless VERBOSE=1.
+if [ "${VERBOSE:-0}" != 1 ]; then
+  export WINEDEBUG=-all VKD3D_DEBUG=none VKD3D_SHADER_DEBUG=none DXVK_LOG_LEVEL=none
+fi
 unset MLFG_UPGRADE FSR_FG_WATERMARK || true
 export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
 # Re-apply user overrides from run.conf (so VICTORY_* settings in run.conf stick),
@@ -72,6 +75,11 @@ if [ -f "$root/local/menu.conf" ]; then
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
+# lsfg-vk (Lossless Scaling frame generation, a Vulkan layer) only when asked for, by naming the profile
+# (lsfg-vk 2.x: LSFGVK_PROFILE=<profile name>) or the entry (lsfg-vk 1.0: LSFG_PROCESS=<exe name>) in the
+# environment, run.conf or as an argument. victory.exe keeps it off in its pipeline workers (run.rs).
+if [ -n "${LSFGVK_PROFILE:-}" ]; then unset DISABLE_LSFGVK; else export DISABLE_LSFGVK=1; fi
+if [ -n "${LSFG_PROCESS:-}" ]; then unset DISABLE_LSFG; else export DISABLE_LSFG=1; fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
@@ -112,6 +120,22 @@ if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.
   rm -f "$root/local/restart"
   echo "Restarting with the menu's settings..."
+  # Let the old session give its memory back first: the RAM cap of the next
+  # one is taken from what is available now. Wait for its unit to end, then
+  # until available memory has stopped growing (at most 60 s).
+  for _ in $(seq 30); do
+    systemctl --user is-active -q "um-$mode-$$.scope" || break
+    sleep 1
+  done
+  sync
+  prev=0
+  for _ in $(seq 60); do
+    now=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+    (( prev > 0 && now - prev < 100 )) && break
+    prev=$now
+    sleep 1
+  done
+  sleep 3
   exec "$0" "$mode" "$@"
 fi
 exit $code

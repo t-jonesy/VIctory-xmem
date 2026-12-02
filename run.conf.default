@@ -14,6 +14,12 @@
 # choices: full|compact|fps|off
 VICTORY_PANEL=full
 
+# How much the game logs (stderr and the run log). info: as now; warn: warnings
+# and errors only; error: errors only; off: nothing. Quieter means less work
+# formatting and writing text.
+# choices: info|warn|error|off
+VICTORY_LOG=info
+
 # Console profile.
 # choices: series-x|series-s
 CONSOLE=series-x
@@ -28,6 +34,10 @@ VICTORY_FULLSCREEN=
 # Full screen size, if not the screen's.
 # choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
 VICTORY_FULLSCREEN_RES=
+
+# With full screen, black bars on a screen that is not 16:9 (ultrawide); a
+# little more VRAM.
+VICTORY_PILLARBOX=
 
 # Ray tracing (0: off).
 VICTORY_BVH_BUILDER=1
@@ -85,6 +95,19 @@ VICTORY_UPSCALER=
 # Log time spent in Present and DXGI display timestamps.
 VICTORY_PRESENT_TIMING=
 
+# How far detailed models reach: 1.0 (the title's) is 1,000 m, 0.1 is 145 m
+# (0.05 to 1.0). Fewer draws, more pop-in.
+# choices: 0.25|0.35|0.5|0.75|1.0
+VICTORY_LOD_SCALE=
+
+# Small objects go sooner the higher it is (the title's 1.0; 0.25 to 16).
+# choices: 1.0|1.5|2.5|3.5
+VICTORY_SMALL_CULL=
+
+# Simpler distant vehicles the higher it is (the title's 0.0; -2 to 4).
+# choices: 0.0|0.5|1.0|1.5
+VICTORY_VEHICLE_LOD_BIAS=
+
 # Skip the title's one-time movies; all: the looping menu backgrounds too.
 # choices: 1|all
 VICTORY_SKIP_BINK=
@@ -98,6 +121,11 @@ VICTORY_PLACED_COPIED=
 
 # Keep individual GPU-written mips through deferred uploads.
 VICTORY_KEEP_GPU_WRITTEN=
+
+# Pixel shader quad reads from lanes that did not run the block give 0, as on
+# the console. 2: ds_swizzle quad reads too. Shaders are translated again.
+# choices: 1|2
+VICTORY_QUAD_GUARD=
 
 # Indirect mesh records (n, 0, 0) run as (n, 1, 1): black beach terrain fix.
 # Off by default: reported to make character meshes explode on RDNA3.

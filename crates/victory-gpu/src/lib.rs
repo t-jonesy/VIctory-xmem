@@ -60,7 +60,11 @@ mod material_demand;
 mod memory;
 pub mod object;
 #[cfg(windows)]
+mod pillarbox;
+#[cfg(windows)]
 pub mod pipeline;
+#[cfg(windows)]
+mod card_pool;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]

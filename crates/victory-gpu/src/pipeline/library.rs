@@ -494,6 +494,10 @@ fn create_native_library(
     library.ok_or_else(windows::core::Error::empty)?.cast()
 }
 
+/// Where `vkd3d_shader_interface_key` sits in vkd3d-proton's library header
+/// (`struct vkd3d_serialized_pipeline_library_toc`: six u32, `vkd3d_build`, then this u64).
+const INTERFACE_KEY: std::ops::Range<usize> = 32..40;
+
 pub(super) fn native_id() -> Option<Vec<u8>> {
     let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
     let library = create_native_library(&device, &[]).ok()?;
@@ -503,6 +507,33 @@ pub(super) fn native_id() -> Option<Vec<u8>> {
     }
     let mut buf = vec![0; size];
     unsafe { library.Serialize(&mut buf) }.ok()?;
+    // With lsfg-vk (frame generation layer) on the device, vkd3d-proton's shader interface key differs
+    // (the layer's device extensions), so the prepared pipelines' key would change and all of them be
+    // made again, by workers that run without the layer and so under the old key. The driver's cache
+    // that holds them does not depend on the layer: a run with it (`VICTORY_LSFG`, set by `run`) takes
+    // the header saved by the last run without it, if nothing else (vkd3d build, driver) changed since.
+    let saved = folder().map(|d| d.join("native-id.bin"));
+    if std::env::var_os("VICTORY_LSFG").is_some_and(|v| v == "1") {
+        let old = saved.and_then(|p| std::fs::read(p).ok());
+        let same = |old: &[u8]| {
+            old.len() == buf.len()
+                && old.len() >= INTERFACE_KEY.end
+                && old[..INTERFACE_KEY.start] == buf[..INTERFACE_KEY.start]
+                && old[INTERFACE_KEY.end..] == buf[INTERFACE_KEY.end..]
+        };
+        match old {
+            Some(old) if same(&old) => {
+                tracing::info!("native pipeline key: the one saved by the last run without lsfg-vk");
+                return Some(old);
+            }
+            _ => tracing::warn!(
+                "native pipeline key: none saved for this vkd3d-proton and driver by a run without \
+                 lsfg-vk (start once without it to save one); using the key with the layer"
+            ),
+        }
+    } else if let Some(p) = saved {
+        let _ = std::fs::write(p, &buf);
+    }
     Some(buf)
 }
 
@@ -704,6 +735,9 @@ pub(crate) fn save(now: bool) {
         // their own: before the process ends.
         super::prepared::flush(Duration::from_secs(10));
     }
+    // Unbounded on purpose (upstream #114 bounds it to 10 s): this serialises
+    // the whole library (about 1.3 GB) and the process is terminated right
+    // after, so a bound on a slow disk would drop every pipeline of the run.
     if let Some(writer) = writer()
         && now
     {

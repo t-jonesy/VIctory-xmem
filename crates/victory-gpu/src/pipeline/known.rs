@@ -478,14 +478,20 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
     }
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
+    let skipped = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..super::prepared::jobs().min(ranges.len()))
             .map(|_| {
                 scope.spawn(|| -> std::io::Result<()> {
                     while let Some(bytes) = ranges.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if !crate::shader_cache::on_disk(&build, bytes) {
-                            crate::shader_cache::precompile(bytes)
-                                .map_err(std::io::Error::other)?;
+                            if let Err(err) = crate::shader_cache::precompile(bytes) {
+                                let s = skipped.fetch_add(1, Ordering::Relaxed) + 1;
+                                if s <= 5 {
+                                    tracing::warn!(%err, "skipping untranslatable shader during repair");
+                                }
+                                continue;
+                            }
                             if !crate::shader_cache::on_disk(&build, bytes) {
                                 return Err(std::io::Error::other("shader translation not saved"));
                             }
@@ -505,7 +511,12 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
         }
         Ok::<_, std::io::Error>(())
     })?;
-    if let Some(present) = present {
+    let s = skipped.load(Ordering::Relaxed);
+    if s != 0 {
+        println!("{s} untranslatable shaders skipped during repair");
+    } else if let Some(present) = present {
+        // Only a set found whole is recorded: with shaders skipped, the next
+        // repair looks for them again.
         present.record();
     }
     Ok(())
