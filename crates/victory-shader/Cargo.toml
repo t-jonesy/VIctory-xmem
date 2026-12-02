@@ -22,6 +22,10 @@ diagnostics = []
 name = "guard_runs"
 harness = false
 
+[[example]]
+name = "isa_probe"
+required-features = ["host"]
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [

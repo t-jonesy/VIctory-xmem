@@ -412,6 +412,25 @@ pub(crate) fn expected(view: &View) -> Option<(u64, u64, u32, bool, bool)> {
     ))
 }
 
+/// The range a program reading `view` as raw bytes finds for its record in
+/// the table ([`row`]: the first byte's title address and the length), for
+/// the record to carry it (`victory_shader::emit::records_carry_ranges`).
+/// None for a constant buffer view, whose record names it whole, and for a
+/// view of no buffer (no bytes there either).
+pub(crate) fn carried_range(view: &View) -> Option<(u64, u32)> {
+    match kind(view) {
+        _ if matches!(view, View::Constant(..)) => None,
+        Kind::Buffer => {
+            range(view).map(|(start, len)| (start, len.min(u64::from(u32::MAX)) as u32))
+        }
+        Kind::Structure => Some((
+            crate::descriptor::host::view_address(view).unwrap_or(0),
+            u32::MAX,
+        )),
+        Kind::Texture | Kind::Other => None,
+    }
+}
+
 pub(crate) fn entry_made(i: u32, view: Option<&View>) {
     if i < victory_shader::emit::RECORDS_ENTRIES - 1 {
         row(i as usize, view);
