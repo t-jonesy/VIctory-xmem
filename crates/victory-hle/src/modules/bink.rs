@@ -4,7 +4,10 @@
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
 //! once. Off unless asked for: `1` skips the movies that do not loop (logos,
 //! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark).
+//! dark). `VICTORY_SKIP_INTRO=1` skips only the intro, straight to the menu:
+//! the title opens its movies from memory, so no name reaches the DLL, and
+//! the intro is the first movie, skipped only when its size and length are
+//! the intro's ([`INTRO`]); no later movie is skipped.
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -24,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
@@ -38,7 +41,15 @@ enum Mode {
     /// Movies that play once.
     NotLooping,
     All,
+    /// Only the intro.
+    Intro,
 }
+
+/// The intro's width, height and frame count; the title's other movies are
+/// 1920x1080.
+const INTRO: (u32, u32, u32) = (3840, 2160, 450);
+/// Whether the first movie has been looked at ([`Mode::Intro`]).
+static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
 
 fn parse_mode(value: Option<&OsStr>) -> Mode {
     let Some(value) = value.and_then(OsStr::to_str) else {
@@ -118,7 +129,10 @@ static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref());
+        let mut mode = parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref());
+        if mode == Mode::Off && std::env::var("VICTORY_SKIP_INTRO").is_ok_and(|v| v.trim() == "1") {
+            mode = Mode::Intro;
+        }
         if mode != Mode::Off {
             tracing::info!(?mode, "Bink movies are skipped");
         }
@@ -174,7 +188,14 @@ fn skipped(movie: *mut Movie) -> bool {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let skip = m.frames > 0 && (!looping || MODE.load(Ordering::Relaxed) == Mode::All as u8);
+        let mode = MODE.load(Ordering::Relaxed);
+        let wanted = if mode == Mode::Intro as u8 {
+            let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
+            first && (m.width, m.height, m.frames) == INTRO
+        } else {
+            !looping || mode == Mode::All as u8
+        };
+        let skip = m.frames > 0 && wanted;
         tracing::info!(
             width = m.width,
             height = m.height,
@@ -360,5 +381,37 @@ mod tests {
         close(menu_ptr, 0, 0, 0);
         // A null handle (a failed open) goes to the DLL.
         assert_eq!(wait(std::ptr::null_mut(), 0, 0, 0), 7);
+
+        // The intro only: the first movie, when it is the 4K one of 450
+        // frames; not another movie, nor a later one like the intro.
+        bind(Mode::Intro, dll, "BinkWait", dll_wait);
+        let intro = || {
+            let mut m = movie(450, 0);
+            (m.width, m.height) = (3840, 2160);
+            m
+        };
+        let mut first = intro();
+        let first_ptr: *mut Movie = &mut *first;
+        let mut again = intro();
+        let again_ptr: *mut Movie = &mut *again;
+        let mut logo = movie(450, 0);
+        let logo_ptr: *mut Movie = &mut *logo;
+        assert_eq!(wait(first_ptr, 0, 0, 0), 0);
+        assert_eq!(first.frame_num, 450);
+        assert_eq!(wait(again_ptr, 0, 0, 0), 7);
+        assert_eq!(wait(logo_ptr, 0, 0, 0), 7);
+        for m in [first_ptr, again_ptr, logo_ptr] {
+            close(m, 0, 0, 0);
+        }
+        // A first movie that is not the intro: nothing is skipped.
+        FIRST_SEEN.store(false, Ordering::Relaxed);
+        let mut logo = movie(450, 0);
+        let logo_ptr: *mut Movie = &mut *logo;
+        let mut late = intro();
+        let late_ptr: *mut Movie = &mut *late;
+        assert_eq!(wait(logo_ptr, 0, 0, 0), 7);
+        assert_eq!(wait(late_ptr, 0, 0, 0), 7);
+        close(logo_ptr, 0, 0, 0);
+        close(late_ptr, 0, 0, 0);
     }
 }
