@@ -75,6 +75,7 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `KEEP_FREE` | `8192` | 2048, 4096, 8192, 12288 | MiB of RAM left to the system. 2048 by default on hosts with 18 GiB or less |
 | `VICTORY_TILE_HEAP_MB` | unset | 3977, 4500, 5000, 5500 | Series X streaming heap in MiB (the title's own is 6236). 3977 is Series S's size: much less pinned RAM, for PCs with 16 GB. Series X may stream more and count on the larger heap, so it can show late or blurry textures or other issues. See [16 GB of RAM](../README.md#16-gb-of-ram) |
 | `VICTORY_UNIFORM_FIRST_LANE` | unset | 1 | A console first-lane read under a guard stays scalar on the host, so the ray-tracing walkers read nodes, instances and their stacks with scalar loads instead of a directory lookup and a loop over the lanes' views per dword. Off by default; changes the translations, so shaders are prepared again once (`./run.sh shaders` and a warm) |
+| `VICTORY_UNIFORM_MEMORY` | unset | 1 | Reads of title memory by address go through one view the same in every lane: a scalar read (`s_load` by address) through the first lane's, a per-lane read of several dwords in turns by view, instead of the host compiler's loop over the lanes' views around every dword. Off by default; changes the translations, so shaders are prepared again once (`./run.sh shaders` and a warm) |
 
 `VICTORY_CARD_PULL`:
 

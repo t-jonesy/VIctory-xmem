@@ -269,6 +269,31 @@ pub fn uniform_first_lane() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_FIRST_LANE").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`uniform_memory`], for its thread only.
+    pub(crate) static UNIFORM_MEMORY_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a read of title memory by address (`global_load_*`,
+/// `s_load_*` by address) takes the lanes in turns by the view of the host
+/// copy they read, in a loop of the translation's own, each turn one read
+/// of all its dwords through a view the same in every lane of the turn
+/// (`VICTORY_UNIFORM_MEMORY=1`). Off, the view may differ by lane and the
+/// host compiler loops over the lanes' views around every dword it reads
+/// (four loops for four dwords) even when every lane reads one view. Off by
+/// default; changes the translations: the shader cache keys on it only when
+/// on, so that translations made without it stay valid.
+pub fn uniform_memory() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UNIFORM_MEMORY_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_MEMORY").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
