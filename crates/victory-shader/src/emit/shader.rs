@@ -148,6 +148,116 @@ pub fn record_places(first: u32, second: u32) -> [u32; 2] {
     [x >> RECORD_PLACE_SHIFT, y >> RECORD_PLACE_SHIFT]
 }
 
+/// Where in a view's record (32 bytes in the title's heap) the host writes
+/// [`record_place_offsets`] of its key: words 4 and 5, beside the tag, the
+/// key and the slot the host gave it (words 0 to 3).
+pub const RECORD_PLACES_AT: u32 = 16;
+
+/// The byte offsets, in the table of the views' slots (16 bytes a place),
+/// of the two places [`record_places`] gives the key `(first, second)`. A
+/// function of the key alone: right in every copy of the record, however
+/// old, where the slot in word 3 may have been given away since. The host
+/// writes them into every view's record ([`RECORD_PLACES_AT`]); shaders
+/// translated with [`records_carry_places`] read them there instead of
+/// hashing the key again.
+pub fn record_place_offsets(first: u32, second: u32) -> [u32; 2] {
+    record_places(first, second).map(|place| (place % RECORD_PLACES) << 4)
+}
+
+/// `VICTORY_RECORD_PLACES`: which views read through their records find
+/// their slots at the places the record carries ([`RECORD_PLACES_AT`]), not
+/// at places hashed from the key again (some 16 scalar instructions less for
+/// each one a program resolves, every wave).
+/// - unset or `0`: none.
+/// - `1`: textures. The same slot either way where the record was written
+///   by the host or copied whole, as a console texture descriptor (eight
+///   dwords) always is.
+/// - `2`: every view found by its slot, typed buffers too (whose console
+///   descriptors are four dwords: a title copying only those would leave the
+///   places of the record that was there before, and the view read nothing).
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn records_carry_places() -> u32 {
+    #[cfg(test)]
+    if let Some(level) = CARRY_PLACES_HERE.get() {
+        return level;
+    }
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        match crate::envs::var("VICTORY_RECORD_PLACES").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        }
+    })
+}
+
+/// Where in a buffer view's record the host writes the view's range when
+/// [`records_carry_ranges`] is on: words 4 to 7, in place of the places of
+/// its key (the table of the views' slots holds no key of a view a program
+/// reads as raw bytes, and typed buffers then hash their places).
+/// [`record_range_words`] gives them.
+pub const RECORD_RANGE_AT: u32 = 16;
+/// Word 7 of a record that carries its range: its word 2 (the key's second
+/// half) with these bits flipped, so that no record carrying anything else
+/// there (zeros, places, or a key copied as it is) passes for one.
+pub const RECORD_RANGE_MARK: u32 = u32::from_le_bytes(*b"vRNG");
+/// Where in word 3 of a record that carries its range (beside the host's
+/// slot hint, bits 0 to 19, and its flags, bits 30 and 31) bits 32 to 39
+/// of the view's first byte are.
+pub const RECORD_RANGE_HIGH: u32 = 20;
+
+/// What the host writes into the record of key `(first, second)` of a view
+/// of `len` bytes from title address `start` on, when
+/// [`records_carry_ranges`] is on: words 4 to 7 (at [`RECORD_RANGE_AT`]) and
+/// the bits it ors into word 3. The words are the range the program would
+/// find in the host's table for the record: the start's low 32 bits and the
+/// length, then the key itself, by which a program tells them from what a
+/// record left there before holds (a title that copied only words 0 to 3, a
+/// console buffer descriptor's four dwords). A function of the key and its
+/// view alone, so every whole copy of the record stays right.
+pub fn record_range_words(first: u32, second: u32, start: u64, len: u32) -> ([u32; 4], u32) {
+    (
+        [start as u32, len, first, second ^ RECORD_RANGE_MARK],
+        ((start >> 32) as u32 & 0xFF) << RECORD_RANGE_HIGH,
+    )
+}
+
+/// `VICTORY_RECORD_RANGES`: whether programs read the buffers they read as
+/// raw bytes through their records without the host's table of ranges:
+/// constant buffer views by the address and size their records name,
+/// other buffer views by the range the host wrote into their records
+/// ([`record_range_words`]). Spares every such buffer a dependent load (the
+/// table's row, between the record's and the view's) and some 15 scalar
+/// instructions. A record whose words 4 to 7 do not hold its own range
+/// (copied by halves, which a title never did that we know of) reads as an
+/// empty view. Typed buffers then hash their key's places at any
+/// [`records_carry_places`] level: a buffer's record carries its range
+/// where the places would be.
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn records_carry_ranges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CARRY_RANGES_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var("VICTORY_RECORD_RANGES")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`records`], [`records_carry_places`] and
+    /// [`records_carry_ranges`].
+    pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CARRY_PLACES_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TWINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -164,6 +274,10 @@ pub fn set_records(first: u32) {
 }
 
 pub fn records() -> u32 {
+    #[cfg(test)]
+    if let Some(first) = RECORDS_HERE.get() {
+        return first;
+    }
     RECORDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// [`RootType::Other`] user words the host fills with the console address

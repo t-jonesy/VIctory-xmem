@@ -2816,6 +2816,173 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// bytes under an earlier part's declared writes would go missing).
 pub(crate) const JOINS: (usize, usize) = (8, 48);
 
+/// Whether the parts of submissions joined in one ([`JOINS`]) go to the
+/// queue in one call, a list of ours that waits for everything before it
+/// and makes it seen standing between each two of them, instead of in calls
+/// of their own (`VICTORY_PARTS_ONE_CALL=1`; off by default). Only with
+/// enhanced barriers (`crate::waits::precise`): the wait is a global
+/// barrier, all syncs, all accesses.
+///
+/// Why: every call to the queue is a submission of its own to the kernel,
+/// and the card stands between two of them. Three RGP frames (the cinematic
+/// camera, 4K, 24 fps): ~45 such submissions a frame for ~17 flights (the
+/// rest are joined parts), the graphics queue idle 2.1-7.8 ms a frame, all
+/// of it at the boundaries between them: about 8 us at each, and 0.1-2.3 ms
+/// at 3 to 13 of them, although in two of the three frames the next
+/// submission had been made 7 to 40 ms before (so nothing of ours was late).
+/// One call per flight makes ~19 boundaries a frame of the ~45.
+///
+/// What a call boundary gave between the parts, the barrier gives too: what
+/// was sent before is done, and its writes seen, before what follows starts.
+/// (vkd3d-proton also does a resource's first-use layout transition at the
+/// start of the call that first uses it, now possibly before an earlier
+/// part; it leaves that out for placed render targets and depth, which is
+/// where it could clobber an alias.)
+fn parts_in_one_call() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::switch::on("VICTORY_PARTS_ONE_CALL");
+        let on = asked && crate::waits::precise();
+        if asked {
+            tracing::info!(
+                on,
+                "joined parts of submissions go to the queue in one call, a barrier between them \
+                 (VICTORY_PARTS_ONE_CALL; needs enhanced barriers)"
+            );
+        }
+        on
+    })
+}
+
+/// Since the last frame-rate line, of submissions sent ahead: calls to the
+/// queue; places where a joined part begins inside a submission; of those,
+/// the ones sent in the same call as the part before them, behind a barrier
+/// ([`parts_in_one_call`]).
+static PART_CALLS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+const CALLS_MADE: usize = 0;
+const CALLS_CUTS: usize = 1;
+const CALLS_BEHIND: usize = 2;
+
+/// Where, in `len` lists cut into parts at `cuts` (the first list of each
+/// part after the first, in order), a wait for everything before goes when
+/// the parts go in one call: once at each cut with lists on both sides.
+fn barriers_at(len: usize, cuts: &[usize]) -> Vec<usize> {
+    let mut at: Vec<usize> = cuts.iter().copied().filter(|&c| c > 0 && c < len).collect();
+    at.sort_unstable();
+    at.dedup();
+    at
+}
+
+/// `lists` with what `barrier` makes in front of each place of `at` (in
+/// order, each less than the number of lists).
+fn with_barriers<T>(lists: Vec<T>, at: &[usize], mut barrier: impl FnMut() -> T) -> Vec<T> {
+    let mut out = Vec::with_capacity(lists.len() + at.len());
+    let mut next = at.iter().peekable();
+    for (i, list) in lists.into_iter().enumerate() {
+        while next.next_if(|&&c| c == i).is_some() {
+            out.push(barrier());
+        }
+        out.push(list);
+    }
+    out
+}
+
+#[cfg(test)]
+mod part_call_tests {
+    use super::{barriers_at, with_barriers};
+
+    /// A barrier between every two parts with lists on both sides, never in
+    /// front of the first list or behind the last, once where parts with
+    /// no lists of their own leave several cuts at one place.
+    #[test]
+    fn barriers_go_between_parts_only() {
+        assert_eq!(barriers_at(10, &[3, 7]), [3, 7]);
+        assert_eq!(barriers_at(10, &[0, 3, 3, 10]), [3]);
+        assert_eq!(barriers_at(10, &[]), [] as [usize; 0]);
+        assert_eq!(barriers_at(0, &[0]), [] as [usize; 0]);
+        assert_eq!(barriers_at(4, &[2, 1]), [1, 2]);
+    }
+
+    /// The lists keep their order, a barrier in front of each cut.
+    #[test]
+    fn barriers_stand_in_front_of_each_part() {
+        let lists: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        let mut made = 0;
+        let out = with_barriers(lists.clone(), &barriers_at(6, &[2, 5, 5]), || {
+            made += 1;
+            format!("b{made}")
+        });
+        assert_eq!(out, ["0", "1", "b1", "2", "3", "4", "b2", "5"]);
+        assert_eq!(with_barriers(lists.clone(), &[], || unreachable!()), lists);
+        // As the calls would have been: the same lists, in the same order.
+        let calls: Vec<String> = out.into_iter().filter(|l| !l.starts_with('b')).collect();
+        assert_eq!(calls, lists);
+    }
+
+    /// On the host device: three parts in one call, each copying what the
+    /// one before it wrote, with the barrier lists of `Host::parts_in_one`
+    /// between them; what comes out at the end is what went in.
+    #[cfg(windows)]
+    #[test]
+    fn parts_in_one_call_run_in_order_on_the_card() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+        let Some(host) = super::host() else {
+            return;
+        };
+        const BYTES: usize = 1 << 20;
+        let made: Option<Vec<_>> = (0..4).map(|_| host.shared_buffer(BYTES as u64)).collect();
+        let Some(buffers) = made else {
+            return;
+        };
+        let pattern: Vec<u8> = (0..BYTES).map(|i| (i * 7 + i / 4096) as u8).collect();
+        // SAFETY: mapped host buffers of BYTES each.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), buffers[0].1, BYTES);
+            for (_, at) in &buffers[1..] {
+                std::ptr::write_bytes(*at, 0, BYTES);
+            }
+        }
+        let made: windows::core::Result<Vec<_>> = (0..3).map(|_| host.new_list()).collect();
+        let Ok(parts) = made else {
+            return;
+        };
+        for (i, part) in parts.iter().enumerate() {
+            // SAFETY: open lists; buffers of BYTES each, common, promoted for copies.
+            unsafe {
+                part.list
+                    .CopyBufferRegion(&buffers[i + 1].0, 0, &buffers[i].0, 0, BYTES as u64)
+            };
+            part.close();
+        }
+        let lists: Vec<Option<ID3D12CommandList>> =
+            parts.iter().map(|p| p.list.cast().ok()).collect();
+        let mut pooled = Vec::new();
+        let at = super::barriers_at(lists.len(), &[1, 2]);
+        let Ok(one) = host.parts_in_one(lists, &at, &mut pooled) else {
+            panic!("no barrier lists were made");
+        };
+        assert_eq!((one.len(), pooled.len()), (5, 2));
+        // SAFETY: closed lists; a fence and an event of our own.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            host.queue.ExecuteCommandLists(&one);
+            host.queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            let out = std::slice::from_raw_parts(buffers[3].1, BYTES);
+            assert!(out == &pattern[..], "the last part saw what the first wrote");
+            super::preludes_sent(pooled, 0, host.fence.GetCompletedValue());
+        }
+        parts.iter().for_each(|p| p.reset());
+    }
+}
+
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
@@ -3148,6 +3315,16 @@ fn late_line(frames: f64) {
         waits[WHY_FENCE],
         ms[WHY_FENCE],
     );
+    {
+        let [calls, cuts, behind] = [CALLS_MADE, CALLS_CUTS, CALLS_BEHIND]
+            .map(|i| PART_CALLS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "calls to the queue per frame by submissions sent ahead: {calls:.1} ({sent:.1} submissions, {cuts:.1} \
+             joined parts begin inside one, {behind:.1} of them sent in the call before them behind a barrier; \
+             VICTORY_PARTS_ONE_CALL {})",
+            if parts_in_one_call() { "on" } else { "off" },
+        );
+    }
     {
         let r: Vec<f64> = RELAY_STATS
             .iter()
@@ -3955,6 +4132,51 @@ impl Host {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
 
+    /// `lists` for one call to the queue, a closed list of ours that waits
+    /// for everything before it in front of each place of `at`
+    /// ([`parts_in_one_call`]); the lists of ours join `pooled`, given back
+    /// once the submission has run, as preludes are. The lists as they were
+    /// if one could not be made.
+    fn parts_in_one(
+        &self,
+        lists: Vec<Option<ID3D12CommandList>>,
+        at: &[usize],
+        pooled: &mut Vec<Pooled>,
+    ) -> Result<Vec<Option<ID3D12CommandList>>, Vec<Option<ID3D12CommandList>>> {
+        let mut barriers = Vec::with_capacity(at.len());
+        for _ in at {
+            let Some(taken) = take_prelude(self) else {
+                return Err(lists);
+            };
+            // SAFETY: a pooled list the card is done with, its allocator reset.
+            let recorded = unsafe {
+                taken.list.Reset(&taken.allocator.0, None).and_then(|()| {
+                    place::wait_for_all(self, &taken.list);
+                    taken.list.Close()
+                })
+            };
+            let list = taken.list.cast::<ID3D12CommandList>().ok();
+            pooled.push(taken);
+            match (recorded, list) {
+                (Ok(()), Some(list)) => barriers.push(list),
+                (Err(e), _) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            error = %e,
+                            "a barrier between joined parts did not record: they go in calls of \
+                             their own"
+                        )
+                    });
+                    return Err(lists);
+                }
+                (Ok(()), None) => return Err(lists),
+            }
+        }
+        let mut barriers = barriers.into_iter();
+        Ok(with_barriers(lists, at, || barriers.next()))
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent, and what is
     /// to be done once they have run comes back with the submission lock
@@ -4159,13 +4381,30 @@ impl Host {
                 .iter()
                 .filter_map(|&n| firsts.get(n).copied())
                 .collect();
+            let inside = barriers_at(lists.len(), &cuts);
+            PART_CALLS[CALLS_CUTS].fetch_add(inside.len() as u64, Ordering::Relaxed);
+            let lists = if !inside.is_empty() && parts_in_one_call() {
+                self.parts_in_one(lists, &inside, &mut pooled)
+            } else {
+                Err(lists)
+            };
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 image_fence::sending(*submitted);
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                match &lists {
+                    Ok(one) => {
+                        PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+                        PART_CALLS[CALLS_BEHIND].fetch_add(inside.len() as u64, Ordering::Relaxed);
+                        self.queue.ExecuteCommandLists(one);
+                    }
+                    Err(lists) => {
+                        let mut from = 0;
+                        for to in cuts.into_iter().chain([lists.len()]) {
+                            PART_CALLS[CALLS_MADE].fetch_add(1, Ordering::Relaxed);
+                            self.queue.ExecuteCommandLists(&lists[from..to]);
+                            from = to;
+                        }
+                    }
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
