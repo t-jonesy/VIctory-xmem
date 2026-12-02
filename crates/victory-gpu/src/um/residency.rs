@@ -61,6 +61,14 @@ const RETIRED: u8 = 2;
 const CROWDED: u8 = 4;
 const TOUCHED: u8 = 8;
 const STRIKES: u8 = 0xf0;
+/// Strikes after which a page stays in the PC's memory: the processor (the
+/// title, or our reads of it) took it down this many times, each time after
+/// its probation. Its probation doubled each time but stopped at 51 s, and
+/// such pages went up and down for as long as the game ran: session
+/// play-1202-2047 took 39,412 down for a touch (11,327 within two seconds of
+/// going up) and read 2.2 GB of title memory on the card at about 100 MB/s, in
+/// 5 s windows of 20-30 ms a frame.
+const SETTLED: u8 = 4;
 
 const UP: usize = 0;
 const DOWN_COLD: usize = 1;
@@ -616,6 +624,9 @@ fn tick(ticks: u64, budget: &mut usize) {
                     strike(paged, index);
                     continue;
                 }
+                if (flags & STRIKES) >> 4 >= SETTLED {
+                    continue;
+                }
                 if quiet != 0 {
                     paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
                     continue;
@@ -637,6 +648,9 @@ fn tick(ticks: u64, budget: &mut usize) {
             } else {
                 // A page of a write-combined pool our reads brought down
                 // waits out its strikes before it goes up again.
+                if (flags & STRIKES) >> 4 >= SETTLED {
+                    continue;
+                }
                 let quiet = paged.quiet[index].load(Ordering::Relaxed);
                 if quiet != 0 {
                     paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
