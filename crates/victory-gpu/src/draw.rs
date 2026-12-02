@@ -288,6 +288,22 @@ static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Whether a global UAV barrier goes before every draw or dispatch whose
+/// shader walks title memory by address on the card (the hardware node
+/// test): `VICTORY_RT_UAV_BARRIER`, on unless `0`. From #43, to flush the
+/// structure builder's writes before `image_bvh64_intersect_ray` reads them;
+/// one full barrier per such call.
+fn rt_uav_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_RT_UAV_BARRIER").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::info!("no UAV barrier before hardware node test calls (VICTORY_RT_UAV_BARRIER=0)");
+        }
+        on
+    })
+}
+
 /// Which in-place indirect executions are clamped alone, outside any batch
 /// (`VICTORY_IN_PLACE_ALONE`): none by default; `dispatch` (#121) or `all`.
 ///
@@ -1950,7 +1966,7 @@ impl State {
                 let ready = self.memory_ready(list, t, compute, use_);
                 #[cfg(feature = "diagnostics")]
                 BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if uses_card {
+                if uses_card && rt_uav_barrier() {
                     let barrier = D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         ..Default::default()
