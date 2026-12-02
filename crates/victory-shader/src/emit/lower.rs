@@ -134,6 +134,9 @@ struct LowerIndex {
     def_site: HashMap<Value, (usize, usize)>,
     /// Precomputed first resource use `(use_site, first)` per scalar load `Site`.
     load_use: HashMap<Site, (Site, u8)>,
+    /// Per scalar load `Site`: each resource descriptor that reads it, in order, as
+    /// `(use_site, first)` of its first leaf from that load.
+    resource_uses: HashMap<Site, Vec<(Site, u8)>>,
     /// Scalar load sites feeding any `Role::Sampler` descriptor.
     sampler_loads: HashSet<Site>,
     /// Whole-wave sections by block and start index.
@@ -173,6 +176,7 @@ impl LowerIndex {
         }
         let mut load_use: HashMap<Site, (Site, u8)> = HashMap::new();
         let mut smem_load_use: HashMap<Site, (Site, u8)> = HashMap::new();
+        let mut resource_uses: HashMap<Site, Vec<(Site, u8)>> = HashMap::new();
         let mut sampler_loads: HashSet<Site> = HashSet::new();
         for d in &x.res.descriptors {
             match d.role {
@@ -185,9 +189,14 @@ impl LowerIndex {
                     } else {
                         &mut load_use
                     };
+                    let mut listed: Vec<Site> = Vec::new();
                     for l in d.source.leaves() {
                         if let Source::Loaded { load, first } = *l {
                             dst.entry(load).or_insert((d.site, first));
+                            if !listed.contains(&load) {
+                                listed.push(load);
+                                resource_uses.entry(load).or_default().push((d.site, first));
+                            }
                         }
                     }
                 }
@@ -241,6 +250,7 @@ impl LowerIndex {
             inst_uses,
             def_site,
             load_use,
+            resource_uses,
             sampler_loads,
             sections,
             section_out,
@@ -10184,18 +10194,8 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let idx = self.idx;
+        let uses = |of: Site| idx.resource_uses.get(&of).into_iter().flatten().copied();
         let by_scalar_load =
             |u: &(Site, u8)| matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. });
         let mine = move |u: &(Site, u8)| part.is_none_or(|f| u.1 == f);
