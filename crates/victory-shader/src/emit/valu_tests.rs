@@ -2879,3 +2879,41 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+/// `v_readfirstlane_b32` under a guard (`s_and_saveexec` with no branch) in
+/// 32 threads, the console's first lane at or above `s0`: the same lane
+/// read, some in EXEC or none (then the wave's first lane, as the console
+/// leaves it), whichever lane a host lane reads where none is in EXEC
+/// ([`super::uniform_first_lane`]). Every thread stores what it read; the
+/// translations differ, so the switch is seen to reach the read.
+#[test]
+fn a_guarded_first_lane_read_reads_the_same_lane_with_a_lane_every_lane_agrees_on() {
+    let body = [
+        0x4A0A_00FF, // v_add_nc_u32 v5, 100, v0
+        100,
+        0x7D86_0000,              // v_cmp_le_u32 vcc, s0, v0 (threads at or above s0)
+        0xBE8C_3C6A,              // s_and_saveexec_b32 s12, vcc_lo
+        vop1(0x002, 13, vgpr(5)), // v_readfirstlane_b32 s13, v5
+        0xBEFE_030C,              // s_mov_b32 exec_lo, s12
+        vop1(0x001, 0, sgpr(13)), // v_mov_b32 v0, s13
+    ];
+    let build = |on: bool| {
+        super::UNIFORM_FIRST_LANE_HERE.set(Some(on));
+        let shader = build_cs(&body, 32, 0);
+        super::UNIFORM_FIRST_LANE_HERE.set(None);
+        shader
+    };
+    let (off, on) = (build(false), build(true));
+    assert_ne!(off.dxil, on.dxil, "the switch reaches the read");
+    let inputs = [[0, 0, 0, 0], [5, 0, 0, 0], [31, 0, 0, 0], [40, 0, 0, 0]];
+    let want = [100, 105, 131, 100];
+    for (name, shader) in [("off", &off), ("on", &on)] {
+        run_cases(shader, &inputs, |backend, i, inp, got| {
+            assert_eq!(
+                got, want[i],
+                "{backend}, switch {name}, first lane at or above {}",
+                inp[0]
+            );
+        });
+    }
+}

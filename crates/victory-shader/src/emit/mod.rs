@@ -239,6 +239,36 @@ thread_local! {
     static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`uniform_first_lane`], for its thread only.
+    pub(crate) static UNIFORM_FIRST_LANE_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a console first-lane read under a guard (`v_readfirstlane_b32`
+/// where only some host lanes stand for console lanes in EXEC) reads a lane
+/// every host lane agrees on when no lane is in EXEC, so that the host
+/// compiler sees the value as the same in every lane, as it is
+/// (`VICTORY_UNIFORM_FIRST_LANE=1`). Off, such a lane reads its own lane:
+/// the read is thrown away either way (the wave's first lane is the
+/// answer), but a lane number of each lane's own makes the read, and all
+/// that is computed from it, a value of each lane's own to the host
+/// compiler. The ray-tracing walkers (`CS_RTShadowTrace*`,
+/// `CS_RaytraceShadows_*`) read every node, instance and stack entry by an
+/// address that came so: each such read became a per-lane directory lookup
+/// and a loop over the lanes' views (one per dword of an `s_load_dwordx4`).
+/// Off by default; changes the translations: the shader cache keys on it
+/// only when on, so that translations made without it stay valid.
+pub fn uniform_first_lane() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UNIFORM_FIRST_LANE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_FIRST_LANE").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

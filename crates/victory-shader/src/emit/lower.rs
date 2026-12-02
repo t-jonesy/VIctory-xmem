@@ -7549,11 +7549,19 @@ impl<'a> Lower<'a> {
         let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
         let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
         let lane = self.s.m.select(c, in_lo, flo, fhi);
-        // no lane in EXEC: read this lane (one that is here); the read is not used
-        let me = self
-            .s
-            .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-        let lane = self.s.m.select(c, any, lane, me);
+        // No lane in EXEC: the read is not used (the wave's first lane is
+        // the answer). With `uniform_first_lane` it reads the lane the
+        // search gave (31: FirstbitLo of none is -1), the same in every lane,
+        // so the host compiler keeps the value scalar; else this lane (one
+        // that is here).
+        let lane = if super::uniform_first_lane() {
+            lane
+        } else {
+            let me = self
+                .s
+                .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            self.s.m.select(c, any, lane, me)
+        };
         let at = self.read_lane(x, lane);
         (self.s.m.select(c, any, at, first), any)
     }
