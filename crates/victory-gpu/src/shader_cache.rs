@@ -111,6 +111,14 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // Textures found at the places their records carry
+        // (`VICTORY_RECORD_PLACES`): only when on, so that the translations
+        // made without it stay valid.
+        let carried = victory_shader::emit::records_carry_places();
+        if carried != 0 {
+            bytes.extend_from_slice(b"record places carried\0");
+            bytes.extend_from_slice(&carried.to_le_bytes());
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

@@ -73,6 +73,10 @@ pub(crate) struct Lowered {
     /// could not run the module.
     #[cfg(test)]
     pub stores: Result<Vec<(u32, u8, u32)>, String>,
+    /// Views' slots found at places hashed from their keys, and at places
+    /// their records carry.
+    #[cfg(test)]
+    pub record_places: (u32, u32),
 }
 
 pub(crate) struct Parts<'a> {
@@ -607,6 +611,12 @@ struct Lower<'a> {
     records_table: Option<V>,
     records_places: Option<V>,
     record_slots: HashMap<(usize, V), V>,
+    /// Slots found at places hashed from the key, and at places the record
+    /// carries ([`Self::record_slot`]).
+    #[cfg(test)]
+    record_places_hashed: u32,
+    #[cfg(test)]
+    record_places_carried: u32,
     record_loads: HashMap<(usize, V), [V; 4]>,
     record_ranges: HashMap<(usize, V), [V; 4]>,
     root_views: HashMap<(usize, u8, bool), V>,
@@ -2649,6 +2659,10 @@ impl<'a> Lower<'a> {
             records_table: None,
             records_places: None,
             record_slots: HashMap::new(),
+            #[cfg(test)]
+            record_places_hashed: 0,
+            #[cfg(test)]
+            record_places_carried: 0,
             record_loads: HashMap::new(),
             record_ranges: HashMap::new(),
             root_views: HashMap::new(),
@@ -3473,6 +3487,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             stores: self.s.m.eval_stores(),
+            #[cfg(test)]
+            record_places: (self.record_places_hashed, self.record_places_carried),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -12053,7 +12069,11 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn record_slot(&mut self, locator: V) -> V {
+    /// The heap slot the host gave the view of the record at `locator`: the
+    /// one the table of the views' slots holds for its key at one of the
+    /// key's two places. With `carried`, the places are read from the record
+    /// ([`super::shader::records_carry_places`]), else hashed from the key.
+    fn record_slot(&mut self, locator: V, carried: bool) -> V {
         use super::shader::{RECORD_PLACE_MIX, RECORD_PLACE_SHIFT, RECORD_SLOTS, RECORD_TAG};
         let key = (self.cur, locator);
         if let Some(&slot) = self.record_slots.get(&key) {
@@ -12063,32 +12083,46 @@ impl<'a> Lower<'a> {
         let places = self.records_places_handle();
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let [ma, mb, mc, md, me, mf] = RECORD_PLACE_MIX.map(|v| k(self, v));
-        let (k15, k16, k4, shift, zero) = (
-            k(self, 15),
-            k(self, 16),
-            k(self, 4),
-            k(self, RECORD_PLACE_SHIFT),
-            k(self, 0),
-        );
-        let x = self.s.m.bin(c, Bin::Mul, first, ma);
-        let t = self.s.m.bin(c, Bin::Mul, second, mb);
-        let x = self.s.m.bin(c, Bin::Xor, x, t);
-        let t = self.s.m.bin(c, Bin::LShr, x, k15);
-        let x = self.s.m.bin(c, Bin::Xor, x, t);
-        let x = self.s.m.bin(c, Bin::Mul, x, mc);
-        let t = self.s.m.bin(c, Bin::LShr, first, k16);
-        let y = self.s.m.bin(c, Bin::Xor, first, t);
-        let y = self.s.m.bin(c, Bin::Mul, y, md);
-        let t = self.s.m.bin(c, Bin::Mul, second, me);
-        let y = self.s.m.bin(c, Bin::Add, y, t);
-        let t = self.s.m.bin(c, Bin::LShr, y, k15);
-        let y = self.s.m.bin(c, Bin::Xor, y, t);
-        let y = self.s.m.bin(c, Bin::Mul, y, mf);
+        let zero = k(self, 0);
+        let ats = if carried {
+            #[cfg(test)]
+            {
+                self.record_places_carried += 1;
+            }
+            self.carried_places(locator)
+        } else {
+            #[cfg(test)]
+            {
+                self.record_places_hashed += 1;
+            }
+            let [ma, mb, mc, md, me, mf] = RECORD_PLACE_MIX.map(|v| k(self, v));
+            let (k15, k16, k4, shift) = (
+                k(self, 15),
+                k(self, 16),
+                k(self, 4),
+                k(self, RECORD_PLACE_SHIFT),
+            );
+            let x = self.s.m.bin(c, Bin::Mul, first, ma);
+            let t = self.s.m.bin(c, Bin::Mul, second, mb);
+            let x = self.s.m.bin(c, Bin::Xor, x, t);
+            let t = self.s.m.bin(c, Bin::LShr, x, k15);
+            let x = self.s.m.bin(c, Bin::Xor, x, t);
+            let x = self.s.m.bin(c, Bin::Mul, x, mc);
+            let t = self.s.m.bin(c, Bin::LShr, first, k16);
+            let y = self.s.m.bin(c, Bin::Xor, first, t);
+            let y = self.s.m.bin(c, Bin::Mul, y, md);
+            let t = self.s.m.bin(c, Bin::Mul, second, me);
+            let y = self.s.m.bin(c, Bin::Add, y, t);
+            let t = self.s.m.bin(c, Bin::LShr, y, k15);
+            let y = self.s.m.bin(c, Bin::Xor, y, t);
+            let y = self.s.m.bin(c, Bin::Mul, y, mf);
+            [x, y].map(|hash| {
+                let place = self.s.m.bin(c, Bin::LShr, hash, shift);
+                self.s.m.bin(c, Bin::Shl, place, k4)
+            })
+        };
         let mut slot = zero;
-        for hash in [x, y] {
-            let place = self.s.m.bin(c, Bin::LShr, hash, shift);
-            let at = self.s.m.bin(c, Bin::Shl, place, k4);
+        for at in ats {
             let [held_first, held_second, held, _] = self.raw_words(places, at);
             let same = self.s.m.cmp(c, pred::EQ, held_first, first);
             let found = self.s.m.select(c, same, held, zero);
@@ -12105,6 +12139,38 @@ impl<'a> Lower<'a> {
         slot
     }
 
+    /// The byte offsets of the two places of the key of the record at
+    /// `locator` in the table of the views' slots, as the host wrote them
+    /// into the record ([`super::shader::record_place_offsets`] at
+    /// [`super::shader::RECORD_PLACES_AT`]), kept inside the table on
+    /// 16 bytes (a record no host wrote finds no slot there).
+    fn carried_places(&mut self, locator: V) -> [V; 2] {
+        use super::shader::{RECORD_PLACES, RECORD_PLACES_AT};
+        let c = self.cur;
+        let h = self.records_handle();
+        let k = self.s.m.i32(RECORD_PLACES_AT);
+        let at = self.s.m.bin(c, Bin::Add, locator, k);
+        let (u, mask, al) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i8(3),
+            self.s.m.i32(4),
+        );
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, u, mask, al],
+        );
+        let inside = self.s.m.i32((RECORD_PLACES * 16 - 1) & !15);
+        [0, 1].map(|n| {
+            let x = self.s.m.extract(c, r, n);
+            let x = self.as_int(x);
+            self.s.m.bin(c, Bin::And, x, inside)
+        })
+    }
+
     fn record_handle(&mut self, locator: V, nonuniform: bool, props: (u32, u32)) -> Result<V, Why> {
         match props.0 & 0xFF {
             11 => {
@@ -12112,9 +12178,16 @@ impl<'a> Lower<'a> {
                 Ok(self.address_handle(lo, hi, Some(len), nonuniform, props.0 & 0xF000))
             }
             13 => Err("a constant buffer view read as one"),
-            _ => {
+            kind => {
                 let c = self.cur;
-                let slot = self.record_slot(locator);
+                // Textures (DXIL resource kinds 1 to 9): descriptors of eight
+                // dwords, copied whole with the places their record carries.
+                let carried = match super::shader::records_carry_places() {
+                    0 => false,
+                    1 => (1..=9).contains(&kind),
+                    _ => true,
+                };
+                let slot = self.record_slot(locator, carried);
                 let twins = super::shader::record_twins();
                 if twins != 0 && props.0 & 0xFF == 10 && props.1 == 0x405 {
                     let plane = self.s.m.i32(twins);
@@ -20172,6 +20245,98 @@ mod tests {
             slot: 0,
         });
         (layout, used)
+    }
+
+    /// A texture read through its record in the title's heap (records on) finds its slot at
+    /// the places hashed from its key; with `VICTORY_RECORD_PLACES` at the places its record
+    /// carries, hashing nothing. The raw buffer beside it is no texture: found by its range.
+    #[test]
+    fn a_texture_finds_its_slot_at_the_places_its_record_carries() {
+        use super::super::shader::{CARRY_PLACES_HERE, RECORDS_CHUNKS, RECORDS_HERE};
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:2D
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        let lowered = |level: u32| {
+            RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+            CARRY_PLACES_HERE.set(Some(level));
+            let (layout, used) = texture_and_uav_tables();
+            let l = lower_wave(WORDS, layout, used, false);
+            RECORDS_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            l.expect("translates")
+        };
+        let hashed = lowered(0);
+        assert_eq!(hashed.record_places, (1, 0));
+        for level in [1, 2] {
+            let carried = lowered(level);
+            assert_eq!(carried.record_places, (0, 1), "level {level}");
+            assert!(
+                carried.dxil.len() < hashed.dxil.len(),
+                "no hash at level {level}: {} bytes, not fewer than {}",
+                carried.dxil.len(),
+                hashed.dxil.len()
+            );
+        }
+    }
+
+    /// A typed buffer read through its record keeps hashing its key's places at
+    /// `VICTORY_RECORD_PLACES=1` (textures only) and reads the places its record carries
+    /// at `2`.
+    #[test]
+    fn a_typed_buffer_carries_its_places_only_when_asked() {
+        use super::super::shader::{CARRY_PLACES_HERE, RECORDS_CHUNKS, RECORDS_HERE};
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF4080201, 0xFA000000, // s_load_dwordx4 s[8:11], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xE0002000, 0x80020200, // buffer_load_format_x v2, v0, s[8:11], 0 idxen
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        let lowered = |level: u32| {
+            RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+            CARRY_PLACES_HERE.set(Some(level));
+            let (layout, mut used) = texture_and_uav_tables();
+            used[0].dwords = 4;
+            let l = lower_wave(WORDS, layout, used, false);
+            RECORDS_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            l.expect("translates")
+        };
+        assert_eq!(lowered(0).record_places, (1, 0));
+        assert_eq!(lowered(1).record_places, (1, 0));
+        assert_eq!(lowered(2).record_places, (0, 1));
+    }
+
+    /// The places the host writes into a record are the ones a shader hashes from its key
+    /// (shifted to bytes, inside the table), so either finds the same slot.
+    #[test]
+    fn record_place_offsets_are_the_hashed_places() {
+        use super::super::shader::{RECORD_PLACES, record_place_offsets, record_places};
+        for (first, second) in [
+            (0, 0),
+            (1, 0),
+            (12_345, 7),
+            (1 << 20, 3),
+            (0xDEAD_BEEF, 0x1234_5678),
+            (u32::MAX, u32::MAX),
+        ] {
+            let at = record_place_offsets(first, second);
+            for (at, place) in at.into_iter().zip(record_places(first, second)) {
+                assert_eq!(at, place << 4, "key ({first}, {second})");
+                assert_eq!(at % 16, 0);
+                assert!(at < RECORD_PLACES * 16);
+            }
+        }
     }
 
     #[test]

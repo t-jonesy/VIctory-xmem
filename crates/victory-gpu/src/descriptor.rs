@@ -1100,6 +1100,9 @@ fn record(handle: u64, view: View) {
             generation,
             crate::records::describe(&view, i, generation),
         ];
+        // The places of its key first: a shader that reads them
+        // (`VICTORY_RECORD_PLACES`) never meets the new key beside old places.
+        put_record_places(handle, i, generation);
         put_record(handle, words);
         mirror(handle);
         return;
@@ -1115,6 +1118,17 @@ fn record(handle: u64, view: View) {
 #[cfg(windows)]
 pub(crate) fn put_record(handle: u64, words: [u32; 4]) {
     unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
+}
+
+/// Words 4 and 5 of the view record at `handle` (a 32-byte slot): where the
+/// table of the views' slots holds its key `(i, generation)`
+/// ([`victory_shader::emit::record_place_offsets`]). A function of the key:
+/// every copy of the record (the title copies descriptors whole) stays right.
+#[cfg(windows)]
+pub(crate) fn put_record_places(handle: u64, i: u32, generation: u32) {
+    let places = victory_shader::emit::record_place_offsets(i, generation);
+    let at = handle + u64::from(victory_shader::emit::RECORD_PLACES_AT);
+    unsafe { (at as *mut [u32; 2]).write_unaligned(places) };
 }
 
 #[cfg(windows)]

@@ -65,6 +65,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_MENU=1` | In-game settings menu on `F1` (off by default): Up/Down select, Left/Right change, Del clear. It edits the settings in this table and saves the ones you change at once to `local/menu.conf` (read after `run.conf`; values that come from `run.conf` are shown but never copied there), and they apply at the next start (the menu's "Save and restart game" row restarts for you, "Quit game" closes it). Every setting, with its description and default, is listed in `run.conf.default`: add a switch there and it appears in the menu |
 | `VICTORY_AUTO_START=1` | For testing: presses A every 2 s from 5 s after launch, with or without focus, until the title draws a world (at least 1000 draws a frame; `=<n>` for another threshold), so a run gets past the start screen on its own. Gives up after 10 minutes |
 | `VICTORY_IN_PLACE_ALONE=dispatch` | Clamp in-place indirect dispatches (`all`: every kind) alone, outside any batch, against pop-in from records written later in the frame. Off by default: it cost about a third of the frame rate in testing (22 vs 15 fps) with nothing visibly missing |
+| `VICTORY_RECORD_PLACES=1` | Shaders find a texture's view at the places its record in the title's heap carries instead of hashing its key every wave (`2`: typed buffers too). Off by default; changes the translations, so shaders are prepared again once (`./run.sh shaders` and a warm) |
 | `MUTE=1` | No sound |
 
 The residency log includes the duration of the last pass and the number of

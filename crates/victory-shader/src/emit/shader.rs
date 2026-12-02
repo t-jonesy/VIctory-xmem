@@ -148,6 +148,57 @@ pub fn record_places(first: u32, second: u32) -> [u32; 2] {
     [x >> RECORD_PLACE_SHIFT, y >> RECORD_PLACE_SHIFT]
 }
 
+/// Where in a view's record (32 bytes in the title's heap) the host writes
+/// [`record_place_offsets`] of its key: words 4 and 5, beside the tag, the
+/// key and the slot the host gave it (words 0 to 3).
+pub const RECORD_PLACES_AT: u32 = 16;
+
+/// The byte offsets, in the table of the views' slots (16 bytes a place),
+/// of the two places [`record_places`] gives the key `(first, second)`. A
+/// function of the key alone: right in every copy of the record, however
+/// old, where the slot in word 3 may have been given away since. The host
+/// writes them into every view's record ([`RECORD_PLACES_AT`]); shaders
+/// translated with [`records_carry_places`] read them there instead of
+/// hashing the key again.
+pub fn record_place_offsets(first: u32, second: u32) -> [u32; 2] {
+    record_places(first, second).map(|place| (place % RECORD_PLACES) << 4)
+}
+
+/// `VICTORY_RECORD_PLACES`: which views read through their records find
+/// their slots at the places the record carries ([`RECORD_PLACES_AT`]), not
+/// at places hashed from the key again (some 16 scalar instructions less for
+/// each one a program resolves, every wave).
+/// - unset or `0`: none.
+/// - `1`: textures. The same slot either way where the record was written
+///   by the host or copied whole, as a console texture descriptor (eight
+///   dwords) always is.
+/// - `2`: every view found by its slot, typed buffers too (whose console
+///   descriptors are four dwords: a title copying only those would leave the
+///   places of the record that was there before, and the view read nothing).
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn records_carry_places() -> u32 {
+    #[cfg(test)]
+    if let Some(level) = CARRY_PLACES_HERE.get() {
+        return level;
+    }
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        match crate::envs::var("VICTORY_RECORD_PLACES").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`records`] and [`records_carry_places`].
+    pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CARRY_PLACES_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TWINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -164,6 +215,10 @@ pub fn set_records(first: u32) {
 }
 
 pub fn records() -> u32 {
+    #[cfg(test)]
+    if let Some(first) = RECORDS_HERE.get() {
+        return first;
+    }
     RECORDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// [`RootType::Other`] user words the host fills with the console address
