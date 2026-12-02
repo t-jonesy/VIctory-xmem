@@ -2247,10 +2247,14 @@ fn block_fates(
 /// After crbns/victory-tapin's `drain_moves` (r30-r35), reimplemented on this tree's sweep.
 fn pool_move_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_some_and(|v| v == "1"))
+    crate::live::POOL_MOVE
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_some_and(|v| v == "1")))
 }
 
 fn pool_move_bytes() -> u64 {
+    if let Some(mb) = crate::live::POOL_MOVE_MB.get() {
+        return (mb.clamp(8, 4096) as u64) << 20;
+    }
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
         std::env::var("VICTORY_POOL_MOVE_MB")
