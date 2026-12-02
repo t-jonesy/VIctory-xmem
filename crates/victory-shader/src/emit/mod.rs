@@ -132,12 +132,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, quad_guard_on, set_host_bvh,
-    set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, card_reads, card_reads_asked, host_bvh, host_settings, quad_guard_on,
+    set_card_reads, set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
-    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
-    node_probe, node_probe_matches, node_probe_writer,
+    CARD_LOAD_CASES, CARD_LOAD_RESULT, NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES,
+    NODE_PROBE_RESULT, bvh64_base_words, card_load_probe, card_load_probe_matches, node_probe,
+    node_probe_matches, node_probe_writer,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -148,7 +149,7 @@ pub use shader::{
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_RT_FLAGS, RT_FLAGS_SLOTS, RT_FLAGS_WORDS, rt_flags_slot,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_MEMORY_CARD, USER_RECORDS,
+    OP_CARD_LOAD, USER_MEMORY_CARD, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,

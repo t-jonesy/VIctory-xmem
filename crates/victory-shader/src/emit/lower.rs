@@ -2136,14 +2136,15 @@ thread_local! {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start,
 /// what it writes for the console's own hardware, and whether the card runs
-/// the ray-tracing node test.
+/// the ray-tracing node test (bit 0) and reads title memory by address at
+/// its own addresses (bit 1, [`card_reads`]).
 pub fn host_settings() -> [u32; 5] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_bvh()),
+        u32::from(host_bvh()) | u32::from(card_reads()) << 1,
     ]
 }
 
@@ -2160,6 +2161,45 @@ pub fn set_host_bvh(on: bool) {
 /// ([`set_host_bvh`]).
 pub fn host_bvh() -> bool {
     HOST_BVH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static CARD_READS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`card_reads`], for its thread only.
+    pub(super) static CARD_READS_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether reads of title memory by address (`global_load_*`, `s_load_*` by
+/// address) in the programs that walk the structures (run the node test; not
+/// the structure builder's) are written as
+/// loads at the card's own addresses of title memory
+/// ([`super::shader::OP_CARD_LOAD`] over [`super::shader::USER_MEMORY_CARD`],
+/// where the card's node test reads the nodes), not as a look in the
+/// directory of host copies and a loop over the lanes' views. Asked for with
+/// `VICTORY_BVH_CARD_READS=1`; the host turns it on ([`set_card_reads`]) only
+/// with the node test on the card and a driver whose probe reads back what
+/// it wrote. A read past what the card holds gives zeros, as a page without
+/// a copy does through the directory, but notes no fault.
+pub fn card_reads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CARD_READS_HERE.get() {
+        return on;
+    }
+    CARD_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `VICTORY_BVH_CARD_READS=1` asks for [`card_reads`].
+pub fn card_reads_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_CARD_READS").is_some_and(|v| v == "1"))
+}
+
+/// Tells the translator to make [`card_reads`].
+pub fn set_card_reads(on: bool) {
+    CARD_READS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4903,6 +4943,13 @@ impl<'a> Lower<'a> {
     /// `scalar`: the address is the console's SGPRs (`s_load_*`), the same in
     /// every lane of the console wave: one turn, the first lane's.
     fn memory_read(&mut self, lo: V, hi: V, guard: Option<V>, n: u8, scalar: bool) -> Vec<V> {
+        if self.card_reads_here()
+            && !crate::spill::is_spilled(self.x.native)
+            && !self.ray_probe
+            && !self.loop_probe
+        {
+            return self.card_read(lo, hi, guard, n, scalar);
+        }
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         // One dword a lane: the host compiler's loop over the lanes' views
@@ -5049,6 +5096,72 @@ impl<'a> Lower<'a> {
                 self.s.m.set_phi(p, incoming);
                 p
             })
+            .collect()
+    }
+
+    /// Whether this program's reads by address are [`Self::card_read`]s:
+    /// with [`super::card_reads`], in a program that runs the node test (a
+    /// walker). Those already ask for the card's words, so the host puts the
+    /// same barrier in front of them as before; a program that only reads
+    /// title memory by address would get one of its own. (A test's choice,
+    /// [`CARD_READS_HERE`], is for every program.)
+    fn card_reads_here(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = CARD_READS_HERE.get() {
+            return on;
+        }
+        super::card_reads() && !self.x.res.bvh.is_empty()
+    }
+
+    /// [`Self::memory_read`] with [`super::card_reads`]: `n` dwords at the
+    /// card's own address of title address `lo`, `hi` (40 bits), from
+    /// [`super::shader::USER_MEMORY_CARD`] as the card's node test takes it.
+    /// No branch and no loop: a lane that does not run (`guard`) or whose
+    /// dwords are not all where the card holds title memory reads the card's
+    /// first held byte and gets zeros. `scalar`: the first lane's address
+    /// for all, so that the host compiler sees one address (a scalar load).
+    fn card_read(&mut self, lo: V, hi: V, guard: Option<V>, n: u8, scalar: bool) -> Vec<V> {
+        use super::shader::USER_MEMORY_CARD;
+        let (i32t, i64t) = (self.s.t.i32, self.s.m.int(64));
+        let c = self.cur;
+        let (lo, hi) = if scalar && !self.s.pixel {
+            self.s.flags |= flags::WAVE_OPS;
+            let first = |l: &mut Self, x: V| {
+                l.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x])
+            };
+            (first(self, lo), first(self, hi))
+        } else {
+            (lo, hi)
+        };
+        let card: [V; 4] =
+            std::array::from_fn(|k| self.host_word(RootType::Other(USER_MEMORY_CARD), 0, k as u32));
+        let c = self.cur;
+        let top = self.s.m.i32(0xff);
+        let hi = self.s.m.bin(c, Bin::And, hi, top);
+        let address = self.join64(lo, hi);
+        let k6 = self.s.m.int_const(i64t, 6);
+        let first = self.s.m.cast(c, Cast::ZExt, card[2], i64t);
+        let first = self.s.m.bin(c, Bin::Shl, first, k6);
+        let held = self.s.m.cast(c, Cast::ZExt, card[3], i64t);
+        let held = self.s.m.bin(c, Bin::Shl, held, k6);
+        let from = self.s.m.bin(c, Bin::Sub, address, first);
+        let size = self.s.m.int_const(i64t, 4 * i64::from(n));
+        let end = self.s.m.bin(c, Bin::Add, from, size);
+        let starts = self.s.m.cmp(c, pred::IULT, from, held);
+        let ends = self.s.m.cmp(c, pred::IULE, end, held);
+        let mut there = self.s.m.bin(c, Bin::And, starts, ends);
+        if let Some(g) = guard {
+            there = self.s.m.bin(c, Bin::And, there, g);
+        }
+        let zero64 = self.s.m.int_const(i64t, 0);
+        let from = self.s.m.select(c, there, from, zero64);
+        let base = super::node_probe::card_base(&mut self.s, c, [card[0], card[1]], first);
+        let va = self.s.m.bin(c, Bin::Add, base, from);
+        let read = super::node_probe::card_load(&mut self.s, c, va, n);
+        self.s.flags |= flags::INT64;
+        let zero = self.s.m.i32(0);
+        (0..usize::from(n))
+            .map(|k| self.s.m.select(c, there, read[k], zero))
             .collect()
     }
 

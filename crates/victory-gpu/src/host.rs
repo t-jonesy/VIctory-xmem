@@ -1192,6 +1192,17 @@ fn create() -> windows::core::Result<Host> {
             on = card_tests,
             "the ray-tracing node test by the card's own instruction"
         );
+        // `VICTORY_BVH_CARD_READS=1`: the walkers' reads of title memory by
+        // address at the card's own addresses too, where the node test reads
+        // the nodes, with a driver that has the operation for it.
+        if victory_shader::emit::card_reads_asked() {
+            let card_reads = card_tests && node_test::card_reads_apart();
+            victory_shader::emit::set_card_reads(card_reads);
+            tracing::info!(
+                on = card_reads,
+                "reads of title memory by address at the card's own addresses"
+            );
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
