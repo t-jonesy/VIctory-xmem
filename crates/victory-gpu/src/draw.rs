@@ -468,9 +468,9 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: RootSlots,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: RootSlots,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     scanned: std::collections::HashMap<
@@ -483,7 +483,11 @@ pub(crate) struct State {
         (u64, usize, bool),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
-    root_side: std::collections::HashMap<u64, u64>,
+    root_side: std::collections::HashMap<
+        u64,
+        u64,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
     counts: [u32; 6],
     settled: (u64, usize, u32),
     vertex_stamp: u32,
@@ -577,6 +581,13 @@ pub(crate) fn take_dropped() -> u64 {
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+/// Root views' one-view tables by (title heap, title address): ours to key.
+type RootSlots = std::collections::HashMap<
+    (usize, u64),
+    RootSlot,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
