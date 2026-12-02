@@ -470,6 +470,12 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
         ranges.push(bytes);
         pos += n;
     }
+    // Every one was there at the end of an earlier repair, and the catalogue
+    // and the translator are the same: not looked for one by one again.
+    let present = crate::shader_cache::Present::of(&build, &ranges);
+    if present.as_ref().is_some_and(|p| p.recorded()) {
+        return Ok(());
+    }
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -497,8 +503,12 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
             w.join()
                 .map_err(|_| std::io::Error::other("shader worker stopped"))??;
         }
-        Ok(())
-    })
+        Ok::<_, std::io::Error>(())
+    })?;
+    if let Some(present) = present {
+        present.record();
+    }
+    Ok(())
 }
 
 pub fn prepare_start() -> std::io::Result<()> {
