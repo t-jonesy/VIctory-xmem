@@ -192,11 +192,70 @@ pub fn records_carry_places() -> u32 {
     })
 }
 
+/// Where in a buffer view's record the host writes the view's range when
+/// [`records_carry_ranges`] is on: words 4 to 7, in place of the places of
+/// its key (the table of the views' slots holds no key of a view a program
+/// reads as raw bytes, and typed buffers then hash their places).
+/// [`record_range_words`] gives them.
+pub const RECORD_RANGE_AT: u32 = 16;
+/// Word 7 of a record that carries its range: its word 2 (the key's second
+/// half) with these bits flipped, so that no record carrying anything else
+/// there (zeros, places, or a key copied as it is) passes for one.
+pub const RECORD_RANGE_MARK: u32 = u32::from_le_bytes(*b"vRNG");
+/// Where in word 3 of a record that carries its range (beside the host's
+/// slot hint, bits 0 to 19, and its flags, bits 30 and 31) bits 32 to 39
+/// of the view's first byte are.
+pub const RECORD_RANGE_HIGH: u32 = 20;
+
+/// What the host writes into the record of key `(first, second)` of a view
+/// of `len` bytes from title address `start` on, when
+/// [`records_carry_ranges`] is on: words 4 to 7 (at [`RECORD_RANGE_AT`]) and
+/// the bits it ors into word 3. The words are the range the program would
+/// find in the host's table for the record: the start's low 32 bits and the
+/// length, then the key itself, by which a program tells them from what a
+/// record left there before holds (a title that copied only words 0 to 3, a
+/// console buffer descriptor's four dwords). A function of the key and its
+/// view alone, so every whole copy of the record stays right.
+pub fn record_range_words(first: u32, second: u32, start: u64, len: u32) -> ([u32; 4], u32) {
+    (
+        [start as u32, len, first, second ^ RECORD_RANGE_MARK],
+        ((start >> 32) as u32 & 0xFF) << RECORD_RANGE_HIGH,
+    )
+}
+
+/// `VICTORY_RECORD_RANGES`: whether programs read the buffers they read as
+/// raw bytes through their records without the host's table of ranges:
+/// constant buffer views by the address and size their records name,
+/// other buffer views by the range the host wrote into their records
+/// ([`record_range_words`]). Spares every such buffer a dependent load (the
+/// table's row, between the record's and the view's) and some 15 scalar
+/// instructions. A record whose words 4 to 7 do not hold its own range
+/// (copied by halves, which a title never did that we know of) reads as an
+/// empty view. Typed buffers then hash their key's places at any
+/// [`records_carry_places`] level: a buffer's record carries its range
+/// where the places would be.
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn records_carry_ranges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CARRY_RANGES_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var("VICTORY_RECORD_RANGES")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
 #[cfg(test)]
 thread_local! {
-    /// For a test's thread alone: [`records`] and [`records_carry_places`].
+    /// For a test's thread alone: [`records`], [`records_carry_places`] and
+    /// [`records_carry_ranges`].
     pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_PLACES_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

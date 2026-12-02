@@ -77,6 +77,10 @@ pub(crate) struct Lowered {
     /// their records carry.
     #[cfg(test)]
     pub record_places: (u32, u32),
+    /// Buffers read as raw bytes through their records: by the host's table
+    /// of ranges, and by what their records carry.
+    #[cfg(test)]
+    pub record_ranges: (u32, u32),
 }
 
 pub(crate) struct Parts<'a> {
@@ -619,6 +623,13 @@ struct Lower<'a> {
     record_places_carried: u32,
     record_loads: HashMap<(usize, V), [V; 4]>,
     record_ranges: HashMap<(usize, V), [V; 4]>,
+    record_carried: HashMap<(usize, V), [V; 3]>,
+    /// Ranges found in the host's table ([`Self::record_range`]) and in the
+    /// records ([`Self::record_carried`]).
+    #[cfg(test)]
+    record_ranges_tabled: u32,
+    #[cfg(test)]
+    record_ranges_carried: u32,
     root_views: HashMap<(usize, u8, bool), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
@@ -2665,6 +2676,11 @@ impl<'a> Lower<'a> {
             record_places_carried: 0,
             record_loads: HashMap::new(),
             record_ranges: HashMap::new(),
+            record_carried: HashMap::new(),
+            #[cfg(test)]
+            record_ranges_tabled: 0,
+            #[cfg(test)]
+            record_ranges_carried: 0,
             root_views: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
@@ -3489,6 +3505,8 @@ impl<'a> Lower<'a> {
             stores: self.s.m.eval_stores(),
             #[cfg(test)]
             record_places: (self.record_places_hashed, self.record_places_carried),
+            #[cfg(test)]
+            record_ranges: (self.record_ranges_tabled, self.record_ranges_carried),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -11997,6 +12015,10 @@ impl<'a> Lower<'a> {
         if let Some(&range) = self.record_ranges.get(&key) {
             return range;
         }
+        #[cfg(test)]
+        {
+            self.record_ranges_tabled += 1;
+        }
         let [tag, first, second, _] = self.record_load(locator);
         let table = self.records_table_handle();
         let c = self.cur;
@@ -12048,6 +12070,76 @@ impl<'a> Lower<'a> {
         let len = self.s.m.select(c, valid, len, zero);
         let range = [lo, hi, len, word];
         self.record_ranges.insert(key, range);
+        range
+    }
+
+    /// The title address (low 32 bits, then the rest) and the length in
+    /// bytes of the buffer view of the record at `locator`, without the
+    /// host's table ([`super::shader::records_carry_ranges`]): a constant
+    /// buffer view's from its record's own words, which name it whole; any
+    /// other view's from the range its record carries
+    /// ([`super::shader::record_range_words`]), read with the record. A
+    /// record that names no view or carries no range of its own (words 4 to
+    /// 7 of another record) gives no bytes. Branch-free, and no load waits
+    /// for another but the record's.
+    fn record_carried(&mut self, locator: V) -> [V; 3] {
+        use super::shader::{RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_TAG};
+        let key = (self.cur, locator);
+        if let Some(&range) = self.record_carried.get(&key) {
+            return range;
+        }
+        #[cfg(test)]
+        {
+            self.record_ranges_carried += 1;
+        }
+        let [tag, first, second, word] = self.record_load(locator);
+        let h = self.records_handle();
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let at = k(self, RECORD_RANGE_AT);
+        let at = self.s.m.bin(c, Bin::Add, locator, at);
+        let [start, carried_len, held_first, held_second] = self.raw_words(h, at);
+        // A constant buffer view (kind 1): the address and the size code
+        // its record names (`constant_words` on the host).
+        let (k30, k15, k8, low15, low14, small, zero) = (
+            k(self, 30),
+            k(self, 15),
+            k(self, 8),
+            k(self, 0x7FFF),
+            k(self, 0x3FFF),
+            k(self, 0x4000),
+            k(self, 0),
+        );
+        let kind = self.s.m.bin(c, Bin::LShr, second, k30);
+        let one = k(self, 1);
+        let constant = self.s.m.cmp(c, pred::EQ, kind, one);
+        let code = self.s.m.bin(c, Bin::LShr, second, k15);
+        let code = self.s.m.bin(c, Bin::And, code, low15);
+        let plain = self.s.m.cmp(c, pred::IULT, code, small);
+        let units = self.s.m.bin(c, Bin::And, code, low14);
+        let wide = self.s.m.bin(c, Bin::Shl, units, k8);
+        let constant_len = self.s.m.select(c, plain, code, wide);
+        // Any other: the range carried in words 4 to 7, if they are this
+        // record's (its key, the second half marked).
+        let mark = k(self, RECORD_RANGE_MARK);
+        let a = self.s.m.bin(c, Bin::Xor, held_first, first);
+        let b = self.s.m.bin(c, Bin::Xor, held_second, second);
+        let b = self.s.m.bin(c, Bin::Xor, b, mark);
+        let ab = self.s.m.bin(c, Bin::Or, a, b);
+        let own = self.s.m.cmp(c, pred::EQ, ab, zero);
+        let high = k(self, RECORD_RANGE_HIGH);
+        let carried_hi = self.s.m.bin(c, Bin::LShr, word, high);
+        // (`address_view` takes bits 32 to 39 of `hi`.)
+        let lo = self.s.m.select(c, constant, first, start);
+        let hi = self.s.m.select(c, constant, second, carried_hi);
+        let len = self.s.m.select(c, constant, constant_len, carried_len);
+        let named = self.s.m.bin(c, Bin::Or, constant, own);
+        let expected = k(self, RECORD_TAG);
+        let tagged = self.s.m.cmp(c, pred::EQ, tag, expected);
+        let valid = self.s.m.bin(c, Bin::And, tagged, named);
+        let len = self.s.m.select(c, valid, len, zero);
+        let range = [lo, hi, len];
+        self.record_carried.insert(key, range);
         range
     }
 
@@ -12173,6 +12265,10 @@ impl<'a> Lower<'a> {
 
     fn record_handle(&mut self, locator: V, nonuniform: bool, props: (u32, u32)) -> Result<V, Why> {
         match props.0 & 0xFF {
+            11 if super::shader::records_carry_ranges() => {
+                let [lo, hi, len] = self.record_carried(locator);
+                Ok(self.address_handle(lo, hi, Some(len), nonuniform, props.0 & 0xF000))
+            }
             11 => {
                 let [lo, hi, len, _] = self.record_range(locator);
                 Ok(self.address_handle(lo, hi, Some(len), nonuniform, props.0 & 0xF000))
@@ -12182,10 +12278,13 @@ impl<'a> Lower<'a> {
                 let c = self.cur;
                 // Textures (DXIL resource kinds 1 to 9): descriptors of eight
                 // dwords, copied whole with the places their record carries.
+                // (A buffer's record carries its range there instead when
+                // `records_carry_ranges` is on.)
+                let texture = (1..=9).contains(&kind);
                 let carried = match super::shader::records_carry_places() {
                     0 => false,
-                    1 => (1..=9).contains(&kind),
-                    _ => true,
+                    1 => texture,
+                    _ => texture || !super::shader::records_carry_ranges(),
                 };
                 let slot = self.record_slot(locator, carried);
                 let twins = super::shader::record_twins();
@@ -20315,6 +20414,143 @@ mod tests {
         assert_eq!(lowered(0).record_places, (1, 0));
         assert_eq!(lowered(1).record_places, (1, 0));
         assert_eq!(lowered(2).record_places, (0, 1));
+    }
+
+    /// Lowers `words` with records on, `VICTORY_RECORD_PLACES` at `places` and
+    /// `VICTORY_RECORD_RANGES` `ranges`, over `used` and the tables of [`texture_tables`].
+    fn lowered_with_records(
+        words: &[u32],
+        used: Vec<UsedResource>,
+        places: u32,
+        ranges: bool,
+    ) -> Lowered {
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_CHUNKS, RECORDS_HERE,
+        };
+        RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+        CARRY_PLACES_HERE.set(Some(places));
+        CARRY_RANGES_HERE.set(Some(ranges));
+        let (layout, _) = texture_tables();
+        let l = lower_wave(words, layout, used, false);
+        RECORDS_HERE.set(None);
+        CARRY_PLACES_HERE.set(None);
+        CARRY_RANGES_HERE.set(None);
+        l.expect("translates")
+    }
+
+    /// A raw buffer read through its record finds its range in the host's table; with
+    /// `VICTORY_RECORD_RANGES` in its record, the table left alone. A texture beside it
+    /// finds its slot as before.
+    #[test]
+    fn a_raw_buffer_reads_the_range_its_record_carries() {
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:2D
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        for places in [0, 1, 2] {
+            let (_, used) = texture_and_uav_tables();
+            let tabled = lowered_with_records(WORDS, used, places, false);
+            assert_eq!(tabled.record_ranges, (1, 0), "places {places}");
+            let (_, used) = texture_and_uav_tables();
+            let carried = lowered_with_records(WORDS, used, places, true);
+            assert_eq!(carried.record_ranges, (0, 1), "places {places}");
+            assert_eq!(
+                carried.record_places, tabled.record_places,
+                "places {places}"
+            );
+        }
+    }
+
+    /// A constant buffer read through its record (scalar loads, as raw bytes) likewise.
+    #[test]
+    fn a_constant_buffer_reads_its_range_from_its_record() {
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF4080201, 0xFA000000, // s_load_dwordx4 s[8:11], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF4280504, 0xFA000000, // s_buffer_load_dwordx4 s[20:23], s[8:11], 0x0
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0x7E040214, // v_mov_b32 v2, s20
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        let used = || {
+            let (_, mut used) = texture_and_uav_tables();
+            used[0].kind = ResourceType::Cbv;
+            used[0].dwords = 4;
+            used.remove(1);
+            used
+        };
+        // The constants and the store's view.
+        assert_eq!(
+            lowered_with_records(WORDS, used(), 0, false).record_ranges,
+            (2, 0)
+        );
+        assert_eq!(
+            lowered_with_records(WORDS, used(), 0, true).record_ranges,
+            (0, 2)
+        );
+    }
+
+    /// A typed buffer hashes its key's places at any `VICTORY_RECORD_PLACES` level with
+    /// `VICTORY_RECORD_RANGES`: its record carries its range where the places would be.
+    #[test]
+    fn a_typed_buffer_hashes_its_places_when_records_carry_ranges() {
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF4080201, 0xFA000000, // s_load_dwordx4 s[8:11], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xE0002000, 0x80020200, // buffer_load_format_x v2, v0, s[8:11], 0 idxen
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        let used = || {
+            let (_, mut used) = texture_and_uav_tables();
+            used[0].dwords = 4;
+            used
+        };
+        assert_eq!(
+            lowered_with_records(WORDS, used(), 2, false).record_places,
+            (0, 1)
+        );
+        assert_eq!(
+            lowered_with_records(WORDS, used(), 2, true).record_places,
+            (1, 0)
+        );
+    }
+
+    /// What the host writes into a buffer's record for programs to read its range: the
+    /// range, then the key (the second half marked); bits 32 to 39 of the start in word 3,
+    /// clear of the slot hint and the host's flags.
+    #[test]
+    fn record_range_words_hold_the_range_and_the_key() {
+        use super::super::shader::{
+            RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, record_range_words,
+        };
+        assert_eq!(RECORD_RANGE_AT, 16);
+        for (first, second, start, len) in [
+            (0, 0, 0, 0),
+            (0x2100_0000, 2 << 30 | 5 << 8 | 0x32, 0x32_2100_000C, 0x100),
+            (7, 3, 0xFF_FFFF_FFF0, u32::MAX),
+            (u32::MAX, u32::MAX, u64::MAX, 1),
+        ] {
+            let (tail, high) = record_range_words(first, second, start, len);
+            assert_eq!(tail, [start as u32, len, first, second ^ RECORD_RANGE_MARK]);
+            assert_eq!(high >> RECORD_RANGE_HIGH, (start >> 32) as u32 & 0xFF);
+            assert_eq!(high & RECORD_SLOTS, 0, "clear of the slot hint");
+            assert_eq!(high >> 30, 0, "clear of the flags");
+            assert_ne!(tail[3], second, "a key copied as it is is no range");
+        }
     }
 
     /// The places the host writes into a record are the ones a shader hashes from its key

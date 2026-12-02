@@ -66,6 +66,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_AUTO_START=1` | For testing: presses A every 2 s from 5 s after launch, with or without focus, until the title draws a world (at least 1000 draws a frame; `=<n>` for another threshold), so a run gets past the start screen on its own. Gives up after 10 minutes |
 | `VICTORY_IN_PLACE_ALONE=dispatch` | Clamp in-place indirect dispatches (`all`: every kind) alone, outside any batch, against pop-in from records written later in the frame. Off by default: it cost about a third of the frame rate in testing (22 vs 15 fps) with nothing visibly missing |
 | `VICTORY_RECORD_PLACES=1` | Shaders find a texture's view at the places its record in the title's heap carries instead of hashing its key every wave (`2`: typed buffers too). Off by default; changes the translations, so shaders are prepared again once (`./run.sh shaders` and a warm) |
+| `VICTORY_RECORD_RANGES=1` | Shaders read a buffer they read as raw bytes (constant buffers among them) by its record in the title's heap alone: a constant buffer by the address and size its record names, any other buffer by the range the host writes into its record, instead of looking it up in the host's table (one load less in the chain before the data, some 15 scalar instructions less per buffer). Typed buffers then hash their places at any `VICTORY_RECORD_PLACES` level. Off by default; changes the translations, so shaders are prepared again once |
 | `MUTE=1` | No sound |
 
 The residency log includes the duration of the last pass and the number of
