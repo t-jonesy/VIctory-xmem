@@ -1234,6 +1234,11 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            // A drawn target of a kind copied back goes to title memory as
+            // one a shader writes through unordered access does
+            // ([`crate::texback`]): the phone camera's photo is drawn, and
+            // the title's CPU encodes it from memory (it stored zeros).
+            list.render_target_written(record.resource);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
