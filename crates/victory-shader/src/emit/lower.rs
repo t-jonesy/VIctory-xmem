@@ -6351,13 +6351,15 @@ impl<'a> Lower<'a> {
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
-            let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
-                    let (a, b) = (self.unary(6, a), self.unary(6, b));
-                    self.binary(36, a, b)
-                }
+            // Also where one factor is known finite (testing that one alone
+            // would do): the host compiler (Mesa's NIR) takes this form, and
+            // only this one, for its single `v_mul_dx9_zero_f32`; the test of
+            // the finite factor stayed a compare and a select after the
+            // multiply (some 330 of them in the title's ped skinning program,
+            // 2,126 legacy multiplies). Its zero is +0 as the console's.
+            let asked = {
+                let (a, b) = (self.unary(6, a), self.unary(6, b));
+                self.binary(36, a, b)
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
