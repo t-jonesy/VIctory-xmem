@@ -4859,6 +4859,9 @@ impl<'a> Lower<'a> {
         self.memory_view(lo, hi, guard, store, true, 1)
     }
 
+    /// [`Self::memory`] with the view's uniformity (`nonuniform`: the slot
+    /// may differ by lane) and the number of fault notes a missing page
+    /// leaves.
     fn memory_view(
         &mut self,
         lo: V,
@@ -4866,6 +4869,196 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
         store: bool,
         nonuniform: bool,
+        notes: usize,
+    ) -> (V, V) {
+        let (slot, byte) = self.memory_slot(lo, hi, guard, store, notes);
+        let h = self.memory_handle(slot, nonuniform);
+        (h, byte)
+    }
+
+    /// The raw view at heap slot `slot` of a host copy of title memory
+    /// ([`Self::memory_slot`]); `nonuniform`: the slot may differ by lane.
+    fn memory_handle(&mut self, slot: V, nonuniform: bool) -> V {
+        // The builder's threads read what others of the dispatch wrote (a
+        // refit climbs from children to parents): globally coherent.
+        let coherent = if crate::spill::is_spilled(self.x.native) {
+            0x4000
+        } else {
+            0
+        };
+        self.s
+            .heap_handle(self.cur, slot, nonuniform, (11 | 0x1000 | coherent, 0))
+    }
+
+    /// `n` dwords (1 to 4) of title memory at `lo`, `hi` ([`Self::memory`]),
+    /// for lanes that run (`guard`; others read zeros). With
+    /// [`super::uniform_memory`] the lanes take turns by the view they read
+    /// in a loop made here, each turn one view the same in every lane of
+    /// the turn, read once for all `n` dwords: the host compiler's own loop
+    /// over the lanes' views around each dword (a non-uniform view) is
+    /// gone, and where every lane reads one view (the common case: one
+    /// structure's nodes, one instance table) the loop turns once. Not in
+    /// pixel programs, whose helper lanes the host's wave operations leave
+    /// out (they would never have a turn). Goes on in another block.
+    /// `scalar`: the address is the console's SGPRs (`s_load_*`), the same in
+    /// every lane of the console wave: one turn, the first lane's.
+    fn memory_read(&mut self, lo: V, hi: V, guard: Option<V>, n: u8, scalar: bool) -> Vec<V> {
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        // One dword a lane: the host compiler's loop over the lanes' views
+        // is one loop too, and shorter than a loop made here.
+        if !super::uniform_memory() || self.s.pixel || (n == 1 && !scalar) {
+            let (h, byte) = self.memory(lo, hi, guard, false);
+            let c = self.cur;
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            return (0..n)
+                .map(|k| {
+                    let x = self.s.m.extract(c, r, u32::from(k));
+                    self.as_int(x)
+                })
+                .collect();
+        }
+        let (slot, byte) = self.memory_slot(lo, hi, guard, false, 1);
+        self.s.flags |= flags::WAVE_OPS;
+        let head = self.cur;
+        if scalar {
+            let [slot, byte] = [slot, byte].map(|x| {
+                self.s.op(
+                    head,
+                    "waveReadLaneFirst.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    118,
+                    &[x],
+                )
+            });
+            let h = self.memory_handle(slot, false);
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                head,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            return (0..n)
+                .map(|k| {
+                    let x = self.s.m.extract(head, r, u32::from(k));
+                    self.as_int(x)
+                })
+                .collect();
+        }
+        let i1t = self.s.t.i1;
+        let [turn, pick, hit, latch, exit] = [(); 5].map(|_| self.s.m.new_block());
+        let gate = self.active_guard(guard);
+        match gate {
+            Some(g) => self.s.m.terminate(head, Term::CondBr(g, turn, exit)),
+            None => self.s.m.terminate(head, Term::Br(turn)),
+        }
+        // Every lane stays in the loop until none is left to serve, and a
+        // lane keeps what it read in a value the loop carries: a read made
+        // only on the way out of the loop would leave it, where the view's
+        // slot is no longer the same in every lane.
+        let count = self.s.m.phi(turn, i32t);
+        let served = self.s.m.phi(turn, i1t);
+        let kept: Vec<V> = (0..n).map(|_| self.s.m.phi(turn, i32t)).collect();
+        self.s.m.terminate(turn, Term::CondBr(served, latch, pick));
+        // A turn: the first waiting lane's view, read by the lanes that read it.
+        let first = self.s.op(
+            pick,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[slot],
+        );
+        let mine = self.s.m.cmp(pick, pred::EQ, slot, first);
+        self.s.m.terminate(pick, Term::CondBr(mine, hit, latch));
+        self.cur = hit;
+        let h = self.memory_handle(first, false);
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            hit,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let read: Vec<V> = (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(hit, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect();
+        self.s.m.terminate(hit, Term::Br(latch));
+        let yes = self.s.m.bool(true);
+        let now = self.s.m.phi(latch, i1t);
+        self.s
+            .m
+            .set_phi(now, vec![(yes, hit), (served, pick), (served, turn)]);
+        let carried: Vec<V> = (0..n as usize)
+            .map(|k| {
+                let p = self.s.m.phi(latch, i32t);
+                self.s
+                    .m
+                    .set_phi(p, vec![(read[k], hit), (kept[k], pick), (kept[k], turn)]);
+                p
+            })
+            .collect();
+        // Each turn serves at least the first waiting lane; the limit only
+        // keeps a broken card from hanging.
+        let one = self.s.m.i32(1);
+        let counted = self.s.m.bin(latch, Bin::Add, count, one);
+        let limit = self.s.m.i32(256);
+        let more = self.s.m.cmp(latch, pred::IULT, counted, limit);
+        let waiting = self.s.m.bin(latch, Bin::Xor, now, yes);
+        let any = self
+            .s
+            .op(latch, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[waiting]);
+        let again = self.s.m.bin(latch, Bin::And, any, more);
+        self.s.m.terminate(latch, Term::CondBr(again, turn, exit));
+        let (zero, no) = (self.s.m.i32(0), self.s.m.bool(false));
+        self.s
+            .m
+            .set_phi(count, vec![(zero, head), (counted, latch)]);
+        self.s.m.set_phi(served, vec![(no, head), (now, latch)]);
+        for k in 0..n as usize {
+            self.s
+                .m
+                .set_phi(kept[k], vec![(zero, head), (carried[k], latch)]);
+        }
+        self.cur = exit;
+        carried
+            .into_iter()
+            .map(|x| {
+                let p = self.s.m.phi(exit, i32t);
+                let mut incoming = vec![(x, latch)];
+                if gate.is_some() {
+                    incoming.push((zero, head));
+                }
+                self.s.m.set_phi(p, incoming);
+                p
+            })
+            .collect()
+    }
+
+    /// [`Self::memory`] up to the view: its heap slot and the byte in it.
+    fn memory_slot(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        store: bool,
         notes: usize,
     ) -> (V, V) {
         use super::shader::{
@@ -4962,20 +5155,10 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) {
-            0x4000
-        } else {
-            0
-        };
-        let h = self
-            .s
-            .heap_handle(c, slot, nonuniform, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (slot, byte)
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -5246,20 +5429,8 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let read = self.memory_read(lo, hi, guard, n, false);
+            for (k, x) in (0..n).zip(read) {
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
             return Ok(());
@@ -5428,7 +5599,7 @@ impl<'a> Lower<'a> {
             || !self.s.m.uniform_user_address(lo, user)
             || !self.s.m.uniform_user_address(hi, user);
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -5439,24 +5610,33 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
-        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let read = if super::uniform_memory() && !self.s.pixel {
+                self.memory_read(lo, hi, None, n, true)
+            } else {
+                let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
+                let c = self.cur;
+                let res = self.s.t.res_ret;
+                let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+                let mask = self.s.m.i8((1u8 << n) - 1);
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                (0..n)
+                    .map(|k| {
+                        let x = self.s.m.extract(c, r, u32::from(k));
+                        self.as_int(x)
+                    })
+                    .collect()
+            };
+            for (k, x) in (0..n).zip(read) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
         }
