@@ -4142,6 +4142,15 @@ impl<'a> Lower<'a> {
         self.s.user_word(index)
     }
 
+    /// The blocks with a join or an instruction that reads `v`, in order.
+    fn blocks_reading(&self, v: Value) -> Vec<usize> {
+        let uses = [self.idx.phi_uses.get(&v), self.idx.inst_uses.get(&v)];
+        let mut blocks: Vec<usize> = uses.into_iter().flatten().flatten().map(|u| u.0).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks
+    }
+
     /// Whether some instruction reads `v` as a number (or may, through a
     /// join), rather than in a descriptor operand.
     /// How an image descriptor's dword 1 that the translation synthesizes is read, if
@@ -4158,16 +4167,20 @@ impl<'a> Lower<'a> {
         let mut todo = vec![(v, true)];
         let mut seen = HashSet::new();
         let mut nulls = Vec::new();
-        if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+        let why = crate::envs::var_os("VICTORY_WHY_D1").is_some();
+        if why {
             eprintln!("WHY-D1-START {v:?}");
         }
         while let Some((v, direct)) = todo.pop() {
             if !seen.insert((v, direct)) {
                 continue;
             }
-            for (bi, b) in self.x.p.blocks.iter().enumerate() {
+            // Only the blocks with a join or an instruction that reads `v` (the index's
+            // use lists), in program order: the others have nothing to follow.
+            for bi in self.blocks_reading(v) {
+                let b = &self.x.p.blocks[bi];
                 // A join passes each incoming value through whole: followed too.
-                if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+                if why {
                     for p in b.phis.iter().filter(|p| p.args.contains(&v)) {
                         let from: Vec<usize> = p
                             .args
@@ -4202,7 +4215,7 @@ impl<'a> Lower<'a> {
                                 self.edge_unread_through(p.value, bi, q)
                                     || self.path_never_reads(p.value, bi, q)
                             });
-                    if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+                    if why {
                         eprintln!(
                             "WHY-D1-EDGE {:?} unread {unread} phi_uses {} back {:?}",
                             p.value,
@@ -4346,7 +4359,7 @@ impl<'a> Lower<'a> {
                         todo.extend(i.writes.iter().map(|w| (w.1, false)));
                         continue;
                     }
-                    if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+                    if why {
                         eprintln!(
                             "WHY-D1 {:#x} {n} at {at:?} {:?} (value {v:?} direct {direct})",
                             i.machine.offset, i.fields
