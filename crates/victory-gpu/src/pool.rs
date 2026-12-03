@@ -262,34 +262,37 @@ impl<B: Clone> Pool<B> {
         }
     }
 
-    /// A piece of `len` bytes and the memory it lies in, and whether that
-    /// part was ever used before; `make` makes a block when none has room.
-    #[allow(dead_code)]
+    /// [`Pool::take_piece`] by the clock alone ([`Ripe::ALL`]), growing.
+    #[cfg(test)]
     fn take(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         make: impl FnMut() -> Option<B>,
-    ) -> Option<(Piece, B, bool)> {
+    ) -> (Option<(Piece, B, bool)>, Vec<B>) {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
 
-    /// The same from a block that is ripe, if one has room; `make` makes one
-    /// ahead too, when few are empty.
-    #[allow(dead_code)]
+    /// [`Pool::take_piece`] from a block that is ripe, growing: `make` makes
+    /// one ahead too, when few are empty.
+    #[cfg(test)]
     fn take_ripe(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         ripe: Ripe,
-        mut make: impl FnMut() -> Option<B>,
-    ) -> Option<(Piece, B, bool)> {
-        let mut dropped = Vec::new();
-        self.take_piece(len, align, now, ripe, true, &mut dropped, &mut make)
+        make: impl FnMut() -> Option<B>,
+    ) -> (Option<(Piece, B, bool)>, Vec<B>) {
+        self.take_piece(len, align, now, ripe, true, make)
     }
 
+    /// A piece of `len` bytes and the memory it lies in, and whether that
+    /// part was ever used before; `make` makes a block when none has room
+    /// and `grow` says so. With them the blocks that went empty past the
+    /// spares ([`Pool::rested`]): the caller's to retire, never dropped
+    /// where they stand.
     fn take_piece(
         &mut self,
         len: u64,
@@ -297,34 +300,18 @@ impl<B: Clone> Pool<B> {
         now: u64,
         ripe: Ripe,
         grow: bool,
-        dropped: &mut Vec<B>,
         mut make: impl FnMut() -> Option<B>,
-    ) -> Option<(Piece, B, bool)> {
+    ) -> (Option<(Piece, B, bool)>, Vec<B>) {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
-            return None;
+            return (None, Vec::new());
         }
-        dropped.extend(self.rested(now));
+        let dropped = self.rested(now);
         let ready = |block: &Block<B>| ripe.is(block) && (grow || block.made <= ripe.finished);
-        let mut found = self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
-            let block = block.as_mut().filter(|b| !b.draining && ready(b))?;
-            Some((i, block.free.take(len, align)?))
-        });
+        let mut found = self.kept(len, align, ready);
         if found.is_none() {
-            let mut draining: Vec<(std::cmp::Reverse<u64>, usize)> = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| {
-                    let b = b.as_ref().filter(|b| b.draining && ready(b))?;
-                    Some((std::cmp::Reverse(b.out.saturating_sub(b.leaving)), i))
-                })
-                .collect();
-            draining.sort_unstable();
-            found = draining
-                .into_iter()
-                .find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = self.emptying(len, align, ready);
         }
         if grow && found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
@@ -341,15 +328,24 @@ impl<B: Clone> Pool<B> {
         }
         let (i, start) = match found {
             Some(found) => found,
-            None if !grow => return None,
+            None if !grow => return (None, dropped),
             None => {
-                let memory = self.grow(now, &mut make)?;
+                let Some(memory) = self.grow(now, &mut make) else {
+                    return (None, dropped);
+                };
                 let i = self.add(memory, ripe.started);
-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
+                let Some(start) = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align))
+                else {
+                    return (None, dropped);
+                };
+                (i, start)
             }
         };
         if grow && ripe.ahead > 0 {
-            if !ripe.is(self.blocks[i].as_ref()?) {
+            if self.blocks[i]
+                .as_ref()
+                .is_some_and(|block| !ripe.is(block))
+            {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
                     tracing::info!(
@@ -369,7 +365,9 @@ impl<B: Clone> Pool<B> {
                 self.add(memory, ripe.started);
             }
         }
-        let block = self.blocks[i].as_mut()?;
+        let Some(block) = self.blocks[i].as_mut() else {
+            return (None, dropped);
+        };
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.out += len;
@@ -377,15 +375,55 @@ impl<B: Clone> Pool<B> {
         if std::mem::take(&mut block.draining) {
             self.refilled += 1;
         }
-        Some((
-            Piece {
-                block: i,
-                start,
-                len,
-            },
-            memory,
-            again,
-        ))
+        (
+            Some((
+                Piece {
+                    block: i,
+                    start,
+                    len,
+                },
+                memory,
+                again,
+            )),
+            dropped,
+        )
+    }
+
+    /// A place for `len` bytes in a block `ready` says may be cut, of those
+    /// not being emptied: the lowest that has room.
+    fn kept(
+        &mut self,
+        len: u64,
+        align: u64,
+        ready: impl Fn(&Block<B>) -> bool,
+    ) -> Option<(usize, u64)> {
+        self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
+            let block = block.as_mut().filter(|b| !b.draining && ready(b))?;
+            Some((i, block.free.take(len, align)?))
+        })
+    }
+
+    /// The same of the blocks being emptied, the one with the least staying
+    /// in it first: for want of a block that stays.
+    fn emptying(
+        &mut self,
+        len: u64,
+        align: u64,
+        ready: impl Fn(&Block<B>) -> bool,
+    ) -> Option<(usize, u64)> {
+        let mut draining: Vec<(std::cmp::Reverse<u64>, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let b = b.as_ref().filter(|b| b.draining && ready(b))?;
+                Some((std::cmp::Reverse(b.out.saturating_sub(b.leaving)), i))
+            })
+            .collect();
+        draining.sort_unstable();
+        draining
+            .into_iter()
+            .find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)))
     }
 
     /// A piece of `len` bytes for what is moved out of a block being
@@ -1014,10 +1052,9 @@ pub(crate) fn structure(
 ) -> Option<(StructurePiece, ID3D12Resource, u64)> {
     let set = lived as usize;
     let len = bytes.max(1).next_multiple_of(STRUCTURE_GRAIN);
-    let mut dropped = Vec::new();
     let mut made = 0;
     let mut make = make;
-    let taken = lock(&STRUCTURES[set]).take_piece(len, STRUCTURE_GRAIN, now(), Ripe::ALL, true, &mut dropped, || {
+    let (taken, dropped) = lock(&STRUCTURES[set]).take_piece(len, STRUCTURE_GRAIN, now(), Ripe::ALL, true, || {
         let block = make();
         made += u64::from(block.is_some());
         block
@@ -1096,8 +1133,7 @@ pub(crate) fn staging(
 ) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let mut dropped = Vec::new();
-    let taken = lock(&STAGING).take_piece(bytes, 512, now(), Ripe::ALL, true, &mut dropped, || {
+    let (taken, dropped) = lock(&STAGING).take_piece(bytes, 512, now(), Ripe::ALL, true, || {
         let (buffer, data) = host.texture_staging(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
@@ -1486,14 +1522,12 @@ pub(crate) unsafe fn texture_with_growth(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    let mut dropped = Vec::new();
-    let taken = lock(&TEXTURES).take_piece(
+    let (taken, dropped) = lock(&TEXTURES).take_piece(
         info.SizeInBytes,
         info.Alignment.max(1),
         now(),
         Ripe::now(),
         grow,
-        &mut dropped,
         || {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: BLOCK,
@@ -1586,10 +1620,10 @@ mod tests {
             None
         };
         for size in [704008, 179720, 179720, 24080, 48648, 524288, 89616, 351760] {
-            assert!(pool.take(size, 512, 12, refuse).is_none());
+            assert!(pool.take(size, 512, 12, refuse).0.is_none());
         }
         assert_eq!(calls.get(), 1);
-        assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+        assert!(pool.take(24080, 512, 1012, || Some(1)).0.is_some());
     }
 
     #[test]
@@ -1635,7 +1669,7 @@ mod tests {
     #[test]
     fn resting_pieces_are_counted_until_they_have_rested() {
         let mut pool: Pool<u32> = Pool::new(SPARE);
-        let (p, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
+        let (p, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).0.unwrap();
         assert_eq!(pool.resting_bytes, 0);
         pool.give(p, 0);
         assert_eq!(pool.resting_bytes, BLOCK / 4);
@@ -1656,19 +1690,19 @@ mod tests {
             made.set(made.get() + 1);
             Some(made.get())
         };
-        let (a, _, _) = pool.take(BLOCK / 2, 4096, 7, make).unwrap();
-        let (b, _, _) = pool.take(BLOCK / 2, 4096, 7, make).unwrap();
+        let (a, _, _) = pool.take(BLOCK / 2, 4096, 7, make).0.unwrap();
+        let (b, _, _) = pool.take(BLOCK / 2, 4096, 7, make).0.unwrap();
         assert_eq!((a.block, b.block, made.get()), (0, 0, 1));
         // The block is full: with `a` resting, the same bytes need another.
         assert!(pool.give_now(a, 7).is_empty());
         assert_eq!(pool.resting_bytes, 0);
         assert_eq!(pool.free(), (BLOCK / 2, BLOCK / 2));
-        let (c, memory, again) = pool.take(BLOCK / 2, 4096, 7, make).unwrap();
+        let (c, memory, again) = pool.take(BLOCK / 2, 4096, 7, make).0.unwrap();
         assert_eq!((c.block, c.start, memory, again), (a.block, a.start, 1, true));
         assert_eq!(made.get(), 1, "no new block for bytes just given back");
         // A second block, then both emptied: one is kept, the other comes
         // back to be let go, at once.
-        let (d, _, _) = pool.take(BLOCK / 2, 4096, 7, make).unwrap();
+        let (d, _, _) = pool.take(BLOCK / 2, 4096, 7, make).0.unwrap();
         assert_eq!((d.block, made.get(), pool.blocks()), (1, 2, 2));
         assert!(pool.give_now(b, 8).is_empty());
         assert!(pool.give_now(c, 8).is_empty(), "the one empty block is kept");
@@ -1681,11 +1715,11 @@ mod tests {
     #[test]
     fn a_piece_given_back_with_a_rest_is_not_room_at_once() {
         let mut pool: Pool<u32> = Pool::new(1);
-        let (a, _, _) = pool.take(BLOCK / 2, 4096, 7, || Some(1)).unwrap();
-        pool.take(BLOCK / 2, 4096, 7, || Some(1)).unwrap();
+        let (a, _, _) = pool.take(BLOCK / 2, 4096, 7, || Some(1)).0.unwrap();
+        pool.take(BLOCK / 2, 4096, 7, || Some(1)).0.unwrap();
         pool.give(a, 7);
         assert_eq!(pool.free(), (0, 0));
-        let (c, memory, _) = pool.take(BLOCK / 2, 4096, 7, || Some(2)).unwrap();
+        let (c, memory, _) = pool.take(BLOCK / 2, 4096, 7, || Some(2)).0.unwrap();
         assert_eq!((c.block, memory), (1, 2));
     }
 
@@ -1719,7 +1753,7 @@ mod tests {
 
         // In a pool: eight blocks made full, then each half emptied.
         let mut pool: Pool<u32> = Pool::new(1);
-        let pieces: Vec<Piece> = (0..16).map(|_| pool.take(BLOCK / 2, 4096, 0, || Some(1)).unwrap().0).collect();
+        let pieces: Vec<Piece> = (0..16).map(|_| pool.take(BLOCK / 2, 4096, 0, || Some(1)).0.unwrap().0).collect();
         assert_eq!(pool.blocks(), 8);
         for piece in pieces.iter().step_by(2) {
             assert!(pool.give_now(*piece, 0).is_empty());
@@ -1742,7 +1776,7 @@ mod tests {
             made.set(made.get() + 1);
             Some(made.get())
         };
-        let mut take = |len: u64| pool.take(len, 4096, 0, make).unwrap().0;
+        let mut take = |len: u64| pool.take(len, 4096, 0, make).0.unwrap().0;
         let (_a, b) = (take(BLOCK / 2), take(BLOCK / 2));
         let (c, f) = (take(BLOCK / 2), take(BLOCK / 4));
         let e = take(BLOCK / 2);
@@ -1773,15 +1807,15 @@ mod tests {
             made.set(made.get() + 1);
             Some(made.get())
         };
-        let (a, _, _) = pool.take(BLOCK / 2, 4096, 0, make).unwrap();
-        pool.take(BLOCK / 2, 4096, 0, make).unwrap();
-        pool.take(BLOCK / 2, 4096, 0, make).unwrap();
+        let (a, _, _) = pool.take(BLOCK / 2, 4096, 0, make).0.unwrap();
+        pool.take(BLOCK / 2, 4096, 0, make).0.unwrap();
+        pool.take(BLOCK / 2, 4096, 0, make).0.unwrap();
         pool.give_now(a, 0);
         // Both half full; block 0, the first looked at, is marked.
         pool.blocks[0].as_mut().unwrap().draining = true;
-        let (p, _, _) = pool.take(BLOCK / 2, 4096, 0, make).unwrap();
+        let (p, _, _) = pool.take(BLOCK / 2, 4096, 0, make).0.unwrap();
         assert_eq!((p.block, pool.refilled), (1, 0));
-        let (q, _, _) = pool.take(BLOCK / 2, 4096, 0, make).unwrap();
+        let (q, _, _) = pool.take(BLOCK / 2, 4096, 0, make).0.unwrap();
         assert_eq!((q.block, pool.refilled, made.get()), (0, 1, 2), "rather than a third block");
         assert!(!pool.blocks[0].as_ref().unwrap().draining);
     }
@@ -1797,7 +1831,7 @@ mod tests {
             made.set(made.get() + 1);
             Some(made.get())
         };
-        let mut take = |len: u64| pool.take(len, 4096, 0, make).unwrap().0;
+        let mut take = |len: u64| pool.take(len, 4096, 0, make).0.unwrap().0;
         let (a, b, c, d) = (take(BLOCK / 2), take(BLOCK / 2), take(BLOCK / 2), take(BLOCK / 2));
         let e = take(BLOCK / 2);
         assert_eq!((b.block, c.block, d.block, e.block), (0, 1, 1, 2));
@@ -1829,7 +1863,7 @@ mod tests {
         let mut one: Pool<u32> = Pool::new(1);
         let mut short = Vec::new();
         for i in 0..24 {
-            let (p, _, _) = one.take(PIECE, 4096, 0, make).unwrap();
+            let (p, _, _) = one.take(PIECE, 4096, 0, make).0.unwrap();
             if i % 2 == 0 {
                 short.push(p);
             }
@@ -1845,7 +1879,7 @@ mod tests {
         let mut short = Vec::new();
         let mut blocks = [Vec::new(), Vec::new()];
         for i in 0..24 {
-            let (p, memory, _) = pools[i % 2].take(PIECE, 4096, 0, make).unwrap();
+            let (p, memory, _) = pools[i % 2].take(PIECE, 4096, 0, make).0.unwrap();
             blocks[i % 2].push(memory);
             if i % 2 == 0 {
                 short.push(p);
@@ -1883,7 +1917,10 @@ mod tests {
         };
         let mut taken: Vec<Piece> = Vec::new();
         for i in 0..500u64 {
-            let (p, _, again) = pool.take(65536 * (1 + i % 7), 65536, 0, make).unwrap();
+            let (p, _, again) = pool
+                .take(65536 * (1 + i % 7), 65536, 0, make)
+                .0
+                .unwrap();
             assert!(!again);
             assert!(taken.iter().all(|q| q.block != p.block
                 || p.start + p.len <= q.start
@@ -1895,9 +1932,15 @@ mod tests {
         // Given back at 10: not used again before 10 + REST.
         let first = taken[0];
         pool.give(first, 10);
-        let (p, _, _) = pool.take(first.len, 65536, 10 + REST - 1, make).unwrap();
+        let (p, _, _) = pool
+            .take(first.len, 65536, 10 + REST - 1, make)
+            .0
+            .unwrap();
         assert_ne!((p.block, p.start), (first.block, first.start));
-        let (q, _, again) = pool.take(first.len, 65536, 10 + REST, make).unwrap();
+        let (q, _, again) = pool
+            .take(first.len, 65536, 10 + REST, make)
+            .0
+            .unwrap();
         assert_eq!((q.block, q.start, again), (first.block, first.start, true));
         // Everything back: the empty blocks past the spare ones go.
         for p in taken.drain(1..).chain([p, q]) {
@@ -1906,9 +1949,34 @@ mod tests {
         pool.rested(20 + REST);
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
-        assert!(pool.take(BLOCK, 65536, 30, make).is_none());
+        assert!(pool.take(BLOCK, 65536, 30, make).0.is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
-        assert!(none.take(65536, 65536, 0, || None).is_none());
+        assert!(none.take(65536, 65536, 0, || None).0.is_none());
+    }
+
+    /// What a pool lets go is given back to the caller, to retire
+    /// (`host::retire`): never dropped where it stands.
+    #[test]
+    fn what_went_empty_is_given_back_to_the_caller() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let mut taken = Vec::new();
+        for _ in 0..12 {
+            taken.push(pool.take(BLOCK / 4, 1, 0, make).0.unwrap().0);
+        }
+        assert_eq!((pool.blocks(), made.get()), (3, 3));
+        for p in taken {
+            pool.give(p, 10);
+        }
+        assert!(pool.rested(10 + REST - 1).is_empty());
+        assert_eq!(pool.blocks(), 3);
+        let (_, gone) = pool.take(BLOCK / 4, 1, 10 + REST, make);
+        assert_eq!(gone, vec![3]);
+        assert_eq!((pool.blocks(), made.get()), (SPARE, 3));
     }
 
     /// A texture placed in a heap holds no reference to it that its count
