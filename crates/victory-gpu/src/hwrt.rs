@@ -1278,6 +1278,121 @@ fn demote_pick(mut idle: Vec<(u64, u64, u64)>, budget: u64) -> Vec<u64> {
         .collect()
 }
 
+/// How many blocks of the long-lived the pieces `of` (each one's kind of
+/// block and its block's place there) lie in.
+fn blocks_holding(of: impl Iterator<Item = (crate::pool::Lived, usize)>) -> usize {
+    of.filter(|p| p.0 == crate::pool::Lived::Long).map(|p| p.1).collect::<std::collections::HashSet<usize>>().len()
+}
+
+/// `VICTORY_HW_RT_PACK=1`: sparse blocks of long-lived structures are
+/// emptied, what stays in them moved into fuller ones, so that they are
+/// given back to the card; updatable structures, which are never moved,
+/// are cut from blocks of their own. Off by default.
+fn pack_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_PACK").is_some_and(|v| v == "1"))
+}
+
+/// How often the blocks are looked through (ms).
+const PACK_SCAN_MS: u64 = 250;
+/// The bytes and the structures moved at one card point at most (one
+/// structure at least): the copies run on the card before the frame's
+/// lists.
+const PACK_BYTES: u64 = 8 << 20;
+const PACK_MOST: usize = 32;
+/// The bytes left free in the blocks that stay, beyond what is to be moved
+/// into them, for the structures made meanwhile (`crate::pool::drain_pick`).
+const PACK_RESERVE: u64 = 128 << 20;
+/// A structure is moved only this long after it was made (ms): one that
+/// soon goes is not worth a copy, and a copy or refit tapped before a
+/// compaction put it in its place still finds that one's source as the
+/// ledger's alias ([`Placed::alias`], which names one structure back).
+const PACK_SETTLED_MS: u64 = 10_000;
+/// And not again before this long after it was moved (ms), for the same
+/// alias and against going to and fro.
+const PACK_AGAIN_MS: u64 = 60_000;
+/// Fewer long-lived blocks than this are left alone.
+const PACK_BLOCKS: u64 = 4;
+
+/// Moves, since the start: 0 structures moved, 1 their bytes, 2 tries that
+/// found no room in the blocks that stay, 3 microseconds of the card
+/// points' looking and recording, 4 the longest, 5 the most moved at one.
+static PACK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// What the last look found in the blocks being emptied and did not move
+/// ([`HwRtManager::pack`]), count and bytes: by [`Move`] (its place less
+/// one), then those over the card point's bytes or count.
+static PACK_LEFT: Mutex<[(u64, u64); MOVE_LEFT]> = Mutex::new([(0, 0); MOVE_LEFT]);
+const MOVE_LEFT: usize = 7;
+
+/// When the blocks were last looked through ([`now_ms`]).
+static PACK_SCANNED: AtomicU64 = AtomicU64::new(0);
+
+/// What is decided of a structure in a block being emptied, at a card
+/// point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Move {
+    Go = 0,
+    /// A write of its address was tapped and is not in the card's order
+    /// yet: it would write the structure moved from.
+    Postpone = 1,
+    /// The ledger holds another structure there than the tap, or none.
+    NotThere = 2,
+    /// Written with `ALLOW_UPDATE`: never moved.
+    Updatable = 3,
+    /// A compaction waits at its address ([`Ticket`]): that moves it, and
+    /// a move would cancel it.
+    Ticket = 4,
+    /// Made less than [`PACK_SETTLED_MS`] ago.
+    Young = 5,
+    /// Moved less than [`PACK_AGAIN_MS`] ago.
+    Moved = 6,
+}
+
+/// Whether the structure `serial` the tap holds at an address, last written
+/// there by call `last_seq`, is moved at this card point (`now`): `placed`,
+/// what the ledger holds there; `ticket`, whether a compaction waits there;
+/// `born` and `moved`, when it was made and last moved (0: never).
+fn move_verdict<T>(
+    serial: u64,
+    last_seq: u64,
+    placed: Option<&Placed<T>>,
+    ticket: bool,
+    born: u64,
+    moved: u64,
+    now: u64,
+) -> Move {
+    let Some(p) = placed.filter(|p| p.blas && p.serial == serial) else {
+        return Move::NotThere;
+    };
+    if p.flags & FLAG_ALLOW_UPDATE != 0 {
+        return Move::Updatable;
+    }
+    if p.seq != last_seq {
+        return Move::Postpone;
+    }
+    if ticket {
+        return Move::Ticket;
+    }
+    if moved != 0 && now.saturating_sub(moved) < PACK_AGAIN_MS {
+        return Move::Moved;
+    }
+    if now.saturating_sub(born) < PACK_SETTLED_MS {
+        return Move::Young;
+    }
+    Move::Go
+}
+
+/// The structures moved at one card point: `due`, each one's key, bytes and
+/// the bytes its block holds; the keys of those of the emptiest blocks
+/// first (a block nearly empty is given back soonest), `budget` bytes and
+/// `most` structures at most, one at least.
+fn pack_pick(due: Vec<(u64, u64, u64)>, budget: u64, most: usize) -> Vec<u64> {
+    let mut picked = demote_pick(due, budget);
+    picked.truncate(most.max(1));
+    picked
+}
+
 /// The remap table ([`REMAP_HLSL`]) of `cap` (a power of two) slots: `live`
 /// (console BLAS, host BLAS) by linear probing. The places in `live` of the
 /// BLASes it names (all but those that did not fit, counted).
@@ -1755,10 +1870,17 @@ static LEASED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// and among the others it would leave a hole in a block that then never
 /// empties. A rehydrated one goes the same way (of 1,422 made in a six
 /// minute run, 1 was alive at its end). `None`: a TLAS, which has a buffer
-/// of its own.
+/// of its own. An updatable one is cut from blocks of updatable ones alone
+/// when sparse blocks are emptied ([`pack_on`]): it is never moved.
 fn lived(origin: Origin) -> Option<crate::pool::Lived> {
+    lived_when(origin, pack_on())
+}
+
+/// [`lived`], with sparse blocks emptied (`pack`) or not.
+fn lived_when(origin: Origin, pack: bool) -> Option<crate::pool::Lived> {
     match origin {
         Origin::Built | Origin::Rehydrated => Some(crate::pool::Lived::Short),
+        Origin::Updatable if pack => Some(crate::pool::Lived::Updatable),
         Origin::Updatable | Origin::Copied | Origin::Compacted => Some(crate::pool::Lived::Long),
         Origin::Tlas => None,
     }
@@ -1986,6 +2108,12 @@ struct HostAs {
     /// A BLAS: why its last updatable build as translated kept no inputs
     /// ([`Uncaptured`]; for the report only).
     uncaptured: AtomicU8,
+    /// When it was made, or put in another's place by a compaction; of one
+    /// moved, the one it was moved from's ([`now_ms`]; [`move_verdict`]).
+    born: AtomicU64,
+    /// A BLAS: when what it holds was moved here from a block being
+    /// emptied ([`HwRtManager::pack`]; 0: never).
+    moved: AtomicU64,
 }
 
 impl HostAs {
@@ -2188,6 +2316,8 @@ fn made_blas(device: &ID3D12Device, size: u64, origin: Origin) -> windows::core:
         demotions: AtomicU64::new(0),
         asleep: AtomicBool::new(false),
         uncaptured: AtomicU8::new(Uncaptured::NotBuilt as u8),
+        born: AtomicU64::new(now_ms()),
+        moved: AtomicU64::new(0),
     }))
 }
 
@@ -2209,7 +2339,41 @@ fn blas_identity(content: u64) -> Arc<HostAs> {
         demotions: AtomicU64::new(0),
         asleep: AtomicBool::new(false),
         uncaptured: AtomicU8::new(Uncaptured::NotBuilt as u8),
+        born: AtomicU64::new(now_ms()),
+        moved: AtomicU64::new(0),
     })
+}
+
+/// The BLAS `old`'s structure of `size` bytes is moved into, out of a block
+/// being emptied ([`HwRtManager::pack`]): a piece as large in a block that
+/// stays (`crate::pool::structure_packed`), of `old`'s origin, and `old`'s
+/// content, so that the tap takes it for the writes it took `old` for
+/// ([`holds`]). `None`: no block that stays has room (none is made for it).
+fn moved_blas(old: &HostAs, size: u64) -> Option<Arc<HostAs>> {
+    let origin = old.origin();
+    let (piece, buffer, gpu_va) = crate::pool::structure_packed(size)?;
+    let mem = HostMem { kept: Kept { buffer, piece: Some(Arc::new(piece)) }, gpu_va, size };
+    STATS[14].fetch_add(size, Ordering::Relaxed);
+    STATS[19].fetch_add(mem.waste(), Ordering::Relaxed);
+    ALIVE.add(origin, size);
+    Some(Arc::new(HostAs {
+        kind: AsKind::Blas,
+        origin: AtomicU8::new(origin as u8),
+        serial: next_serial(),
+        content: old.content,
+        writes: Mutex::new(Writes::default()),
+        mem: OnceLock::from(mem),
+        refs: Mutex::new(None),
+        built: Mutex::new(None),
+        updated: AtomicU64::new(0),
+        updates: AtomicU64::new(0),
+        read: AtomicU64::new(0),
+        demotions: AtomicU64::new(0),
+        asleep: AtomicBool::new(false),
+        uncaptured: AtomicU8::new(old.uncaptured.load(Ordering::Relaxed)),
+        born: AtomicU64::new(old.born.load(Ordering::Relaxed)),
+        moved: AtomicU64::new(0),
+    }))
 }
 
 /// Whether `host` takes a request of `kind` needing `need` bytes: a TLAS
@@ -3381,7 +3545,9 @@ pub(crate) fn report_line(frames: f64) {
         s(19) >> 20,
     );
     {
-        let [short, long] = crate::pool::structures().map(|set| structure_blocks_words(&set));
+        // (The blocks of updatable ones alone are on the line of the
+        // sparse blocks emptied: there are none without that switch.)
+        let [short, long, _] = crate::pool::structures().map(|set| structure_blocks_words(&set));
         tracing::info!(
             "hardware RT blocks of structures (VICTORY_HW_RT_ARENA, {}), of those built and not updatable, which \
              soon go: {short}; of the other bottom-level ones: {long}",
@@ -3578,6 +3744,66 @@ pub(crate) fn report_line(frames: f64) {
             l(1 + Uncaptured::InPlace as usize),
             l(1 + Uncaptured::Boxes as usize),
             l(1 + Uncaptured::NotBuilt as usize),
+        );
+    }
+    {
+        let p = |i: usize| PACK[i].load(Ordering::Relaxed);
+        let left = *PACK_LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        let l = |v: Move| format!("{} ({} MB)", left[v as usize - 1].0, left[v as usize - 1].1 >> 20);
+        let over = left[MOVE_LEFT - 1];
+        let blocks = crate::pool::structure_pack();
+        // The long-lived blocks an updatable structure of the map lies in
+        // (with the switch they have blocks of their own).
+        let with_updatable = {
+            let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
+            blocks_holding(map.values().filter(|e| e.host.origin() == Origin::Updatable).filter_map(|e| {
+                let piece = e.host.mem()?.kept.piece.as_ref()?;
+                Some((piece.lived(), piece.block()))
+            }))
+        };
+        tracing::info!(
+            "hardware RT sparse blocks of long-lived structures emptied (VICTORY_HW_RT_PACK, {}; since the start): \
+             blocks marked to be emptied {} ({} now), of them empty since {} by themselves and {} after moves, blocks \
+             given back to the card then {} and {} ({} MB), marked blocks a structure was cut from again for want of \
+             room {}; structures moved {} ({} MB), tries that found no room in the blocks that stay {}; card points' \
+             looking and recording {} ms (longest {} us), the most moved at one {}; in marked blocks and not moved at \
+             the last look: waiting for a write tapped and not on the card yet {}, not in the ledger as tapped {}, \
+             updatable {}, with a compaction waiting {}, made less than {} s ago {}, moved less than {} s ago {}, \
+             over the card point's {} MB or {} structures {} ({} MB); moved ones' old places not free yet {} MB (the \
+             most {} MB); long-lived blocks by the tenth of them structures hold, emptiest first [{}]; long-lived \
+             blocks an updatable structure lies in {}; blocks of updatable ones alone: {}",
+            if pack_on() { "on" } else { "off" },
+            blocks.marked,
+            blocks.draining,
+            blocks.emptied[0],
+            blocks.emptied[1],
+            blocks.back[0],
+            blocks.back[1],
+            (blocks.back[0] + blocks.back[1]) * (crate::pool::BLOCK >> 20),
+            blocks.refilled,
+            p(0),
+            p(1) >> 20,
+            p(2),
+            p(3) / 1000,
+            p(4),
+            p(5),
+            l(Move::Postpone),
+            l(Move::NotThere),
+            l(Move::Updatable),
+            l(Move::Ticket),
+            PACK_SETTLED_MS / 1000,
+            l(Move::Young),
+            PACK_AGAIN_MS / 1000,
+            l(Move::Moved),
+            PACK_BYTES >> 20,
+            PACK_MOST,
+            over.0,
+            over.1 >> 20,
+            blocks.moved_held[0] >> 20,
+            blocks.moved_held[1] >> 20,
+            blocks.tenths.map(|n| n.to_string()).join(" "),
+            with_updatable,
+            structure_blocks_words(&crate::pool::structures()[crate::pool::Lived::Updatable as usize]),
         );
     }
     tracing::info!(
@@ -3824,6 +4050,8 @@ fn host_tlas(device: &ID3D12Device, size: u64) -> windows::core::Result<Arc<Host
         demotions: AtomicU64::new(0),
         asleep: AtomicBool::new(false),
         uncaptured: AtomicU8::new(Uncaptured::NotBuilt as u8),
+        born: AtomicU64::new(now_ms()),
+        moved: AtomicU64::new(0),
     }))
 }
 
@@ -4911,6 +5139,136 @@ impl HwRtManager {
         retire(inputs);
         retire(old);
         Some(old_size)
+    }
+
+    /// Sparse blocks of long-lived structures emptied at a card point
+    /// ([`interlude`], under its locks; `now`): the emptiest are marked
+    /// (`crate::pool::structures_mark`: nothing new is cut from them while
+    /// the others have room), and of the structures of the tap's map in
+    /// the marked ones, those the ledger holds as the tap does, not
+    /// updatable, with no compaction waiting (`tickets`) and settled
+    /// ([`move_verdict`]) are moved into the blocks that stay, those of
+    /// the emptiest blocks first, [`PACK_BYTES`] and [`PACK_MOST`] of them
+    /// at most ([`pack_pick`]). What stays is told for the report
+    /// ([`PACK_LEFT`]). How many were recorded into `l`.
+    fn pack(
+        &self,
+        l: &ID3D12GraphicsCommandList4,
+        tickets: &HashMap<u64, Arc<Ticket>>,
+        registry: &mut HashMap<u64, TapEntry>,
+        ledger: &mut Ledger<Arc<HostAs>>,
+        now: u64,
+    ) -> usize {
+        let started = std::time::Instant::now();
+        PACK_SCANNED.store(now, Ordering::Relaxed);
+        let marked = crate::pool::structures_mark(PACK_RESERVE);
+        let mut left = [(0u64, 0u64); MOVE_LEFT];
+        let mut due = Vec::new();
+        if !marked.is_empty() {
+            for (&va, e) in registry.iter() {
+                let host = &e.host;
+                let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas) else { continue };
+                let Some(piece) = mem.kept.piece.as_ref().filter(|p| p.lived() == crate::pool::Lived::Long) else {
+                    continue;
+                };
+                let Some(&(_, held)) = marked.iter().find(|m| m.0 == piece.block()) else { continue };
+                // (Updatable as the tap knows its last build, or as the
+                // ledger holds it.)
+                let verdict = if e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0) {
+                    Move::Updatable
+                } else {
+                    move_verdict(
+                        host.serial,
+                        e.last_seq,
+                        ledger.map.get(&va),
+                        tickets.contains_key(&va),
+                        host.born.load(Ordering::Relaxed),
+                        host.moved.load(Ordering::Relaxed),
+                        now,
+                    )
+                };
+                if verdict == Move::Go {
+                    due.push((va, mem.size, held));
+                } else {
+                    left[verdict as usize - 1].0 += 1;
+                    left[verdict as usize - 1].1 += mem.size;
+                }
+            }
+        }
+        let (all, all_bytes) = (due.len() as u64, due.iter().map(|d| d.1).sum::<u64>());
+        let (mut done, mut done_bytes) = (0u64, 0u64);
+        for va in pack_pick(due, PACK_BYTES, PACK_MOST) {
+            match self.move_one(l, registry, ledger, va, now) {
+                Some(bytes) => {
+                    done += 1;
+                    done_bytes += bytes;
+                }
+                None => {
+                    PACK[2].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        left[MOVE_LEFT - 1] = (all - done, all_bytes - done_bytes);
+        *PACK_LEFT.lock().unwrap_or_else(|e| e.into_inner()) = left;
+        let us = started.elapsed().as_micros() as u64;
+        PACK[3].fetch_add(us, Ordering::Relaxed);
+        PACK[4].fetch_max(us, Ordering::Relaxed);
+        PACK[5].fetch_max(done, Ordering::Relaxed);
+        done as usize
+    }
+
+    /// The structure at `va`, one not updatable in a block being emptied,
+    /// copied (a clone) into a structure of its own in a block that stays,
+    /// recorded into `l`; that one put in its place in the ledger (the one
+    /// moved from its alias: what a copy tapped before read) and in the
+    /// tap's map, with its content, flags, layout and history. The one
+    /// moved from is let go past this submission. Its bytes; `None` when no
+    /// block that stays has room (nothing recorded or changed).
+    fn move_one(
+        &self,
+        l: &ID3D12GraphicsCommandList4,
+        registry: &mut HashMap<u64, TapEntry>,
+        ledger: &mut Ledger<Arc<HostAs>>,
+        va: u64,
+        now: u64,
+    ) -> Option<u64> {
+        let p = ledger.map.get(&va)?.clone();
+        let old = p.host.clone();
+        let (from_va, size) = old.mem().map(|m| (m.gpu_va, m.size))?;
+        let new = moved_blas(&old, size)?;
+        let to_va = new.mem()?.gpu_va;
+        // SAFETY: an open list; the structure moved from (retired past this
+        // submission) and the one moved into (named by the ledger from
+        // here) live, the second as large as the first.
+        unsafe {
+            l.ResourceBarrier(&[uav_barrier()]);
+            l.CopyRaytracingAccelerationStructure(
+                to_va,
+                from_va,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+            );
+            l.ResourceBarrier(&[uav_barrier()]);
+        }
+        let placed = Placed { serial: new.serial, host: new.clone(), ..p };
+        let event = Event::Compacted { va, from: old.serial, placed };
+        if !ledger.event(&event) {
+            // (Decided against this map under its lock: never.)
+            say_wrong_source(ledger, &event);
+        }
+        *new.built.lock().unwrap_or_else(|e| e.into_inner()) =
+            old.built.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        new.carry(&old);
+        new.moved.store(now, Ordering::Relaxed);
+        if let Some(e) = registry.get_mut(&va) {
+            e.host = new;
+        }
+        if let Some(piece) = old.mem().and_then(|m| m.kept.piece.as_ref()) {
+            crate::pool::structure_moved(piece);
+        }
+        PACK[0].fetch_add(1, Ordering::Relaxed);
+        PACK[1].fetch_add(size, Ordering::Relaxed);
+        retire(old);
+        Some(size)
     }
 
     /// A copy's step: the destination holds what the source held here; a
@@ -6690,6 +7048,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 pub(crate) fn interlude_due() -> bool {
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
+            || pack_due(now_ms())
             || mgr
                 .compactions
                 .lock()
@@ -6706,6 +7065,15 @@ fn demote_due(now: u64) -> bool {
     demote_on()
         && now.saturating_sub(DEMOTE_SCANNED.load(Ordering::Relaxed)) >= DEMOTE_SCAN_MS
         && ALIVE.read()[Origin::Updatable as usize].0 > 0
+}
+
+/// Whether the blocks of long-lived structures are looked through at a card
+/// point at `now` ([`HwRtManager::pack`]): switched on, [`PACK_BLOCKS`] of
+/// them alive at least, and [`PACK_SCAN_MS`] since the last look.
+fn pack_due(now: u64) -> bool {
+    pack_on()
+        && now.saturating_sub(PACK_SCANNED.load(Ordering::Relaxed)) >= PACK_SCAN_MS
+        && crate::pool::long_structure_blocks() >= PACK_BLOCKS
 }
 
 /// The compactions decided at a card point: `crate::host`'s submission,
@@ -6766,6 +7134,8 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
                 *c.built.lock().unwrap_or_else(|e| e.into_inner()) =
                     t.clone.built.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 c.carry(&t.clone);
+                // (In its place from here: [`PACK_SETTLED_MS`].)
+                c.born.store(now_ms(), Ordering::Relaxed);
                 if let Some(e) = registry.get_mut(&va) {
                     e.host = c.clone();
                 }
@@ -6814,6 +7184,10 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
     let now = now_ms();
     if demote_due(now) {
         recorded += mgr.demote(&l, &mut tickets, &mut registry, &mut ledger, now);
+    }
+    // Then what stays in sparse blocks, moved into fuller ones.
+    if pack_due(now) {
+        recorded += mgr.pack(&l, &tickets, &mut registry, &mut ledger, now);
     }
     recorded
 }
@@ -8030,6 +8404,165 @@ mod tests {
         assert_eq!(new.used(), 500);
         new.read.store(900, Ordering::Relaxed);
         assert_eq!(new.used(), 900, "read by a refit into another address");
+    }
+
+    // --- Sparse blocks emptied: what stays in them moved (`VICTORY_HW_RT_PACK`) ---
+
+    const SETTLED: i32 = REHYDRATE_FLAGS | FLAG_ALLOW_COMPACT;
+
+    /// `VA`'s structure 5 (host 500), not updatable, written by call 2, its
+    /// step run.
+    fn settled() -> Ledger<u64> {
+        let mut ledger: Ledger<u64> = Ledger::new();
+        ledger.apply(2, &[built(VA, 5, 500, SETTLED)]);
+        ledger
+    }
+
+    /// The card point's swap of `VA`'s structure `from` for `serial`, host
+    /// `host`, as [`HwRtManager::move_one`] puts it.
+    fn moved(ledger: &mut Ledger<u64>, from: u64, serial: u64, host: u64) -> bool {
+        let old = ledger.map[&VA].clone();
+        ledger.event(&Event::Compacted { va: VA, from, placed: Placed { serial, host, ..old } })
+    }
+
+    /// A structure is moved only when the ledger holds the very structure
+    /// the tap does, not updatable, with every write tapped there in the
+    /// card's order, no compaction waiting, made 10 s ago and not moved in
+    /// the last 60 s.
+    #[test]
+    fn a_structure_is_moved_only_as_the_tap_and_the_card_agree_and_once_it_is_settled() {
+        let ledger = settled();
+        let placed = ledger.map.get(&VA);
+        let now = 500_000;
+        let old = now - PACK_SETTLED_MS;
+        assert_eq!(move_verdict(5, 2, placed, false, old, 0, now), Move::Go);
+        assert_eq!(move_verdict(5, 3, placed, false, old, 0, now), Move::Postpone, "a write tapped at call 3");
+        assert_eq!(move_verdict(6, 2, placed, false, old, 0, now), Move::NotThere, "the tap holds another");
+        assert_eq!(move_verdict::<u64>(5, 2, None, false, old, 0, now), Move::NotThere);
+        assert_eq!(move_verdict(5, 2, placed, true, old, 0, now), Move::Ticket);
+        assert_eq!(move_verdict(5, 2, placed, false, old + 1, 0, now), Move::Young);
+        assert_eq!(move_verdict(5, 2, placed, false, old, now - PACK_AGAIN_MS + 1, now), Move::Moved);
+        assert_eq!(move_verdict(5, 2, placed, false, old, now - PACK_AGAIN_MS, now), Move::Go);
+
+        let updatable = Placed::new(5, 500u64, true, UPDATABLE, layout());
+        assert_eq!(move_verdict(5, 0, Some(&updatable), false, old, 0, now), Move::Updatable);
+        let tlas = Placed::new(5, 500u64, false, SETTLED, layout());
+        assert_eq!(move_verdict(5, 0, Some(&tlas), false, old, 0, now), Move::NotThere);
+    }
+
+    /// The swap puts the structure moved into in the ledger with all the
+    /// one moved from was written with: the remap names it from the card
+    /// point on, and a later write, copy or compaction decision finds the
+    /// flags, layout and call it would have found.
+    #[test]
+    fn a_structure_moved_into_takes_the_others_place_at_its_card_point_as_it_was_written() {
+        let mut ledger = settled();
+        let before = ledger.version;
+        assert!(moved(&mut ledger, 5, 9, 900));
+        assert_eq!(named(&ledger, VA), Some(900));
+        assert!(ledger.version > before, "the remap table is made again");
+        let p = &ledger.map[&VA];
+        assert_eq!((p.serial, p.flags, p.seq), (9, SETTLED, 2));
+        assert!(p.keys == layout());
+        assert_eq!((p.alias, p.alias_flags), (Some(5), SETTLED));
+        assert_eq!((ledger.out_of_order, ledger.wrong_source), (0, 0));
+
+        // Of another structure than the ledger holds there: refused, and
+        // nothing changes.
+        assert!(!moved(&mut ledger, 5, 10, 1000));
+        assert_eq!((named(&ledger, VA), ledger.wrong_source), (Some(900), 1));
+
+        // As lists: a TLAS before the card point and one after.
+        let build = [Step::Blas { seq: 1, va: VA, serial: 5, host: 500 }];
+        let tlas = [Step::Tlas { seq: 2, va: 0x9000, serial: 3 }];
+        let point = [Step::Interlude { va: VA, from: 5, serial: 9, host: 900 }];
+        let later = [Step::Tlas { seq: 3, va: 0x9000, serial: 3 }];
+        let seen = in_card_order(&[&build, &tlas, &point, &later], &[]);
+        assert_eq!((seen[&2][&VA], seen[&3][&VA]), (500, 900));
+    }
+
+    /// Why a structure with a compaction waiting is not moved: the move
+    /// would cancel it, and the structure would stay as large as built.
+    #[test]
+    fn a_move_would_cancel_the_compaction_waiting_at_its_address() {
+        let mut ledger = settled();
+        let armed = arm_generation(ledger.map.get(&VA), 5).expect("armed");
+        let t = TicketView {
+            serial: 5,
+            seq: 2,
+            armed,
+            clone_size: 64 << 10,
+            size: 20 << 10,
+            has_compacted: true,
+            done: true,
+        };
+        assert_eq!(verdict(Some((true, 2)), ledger.map.get(&VA), &t), Verdict::Compact);
+        assert_eq!(move_verdict(5, 2, ledger.map.get(&VA), true, 1, 0, 500_000), Move::Ticket);
+        assert!(moved(&mut ledger, 5, 9, 900));
+        assert_eq!(verdict(Some((false, 2)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
+    }
+
+    /// A copy tapped before the move read the structure moved from (its
+    /// list keeps it): right, and not counted. The ledger names one
+    /// structure back only: after a second move such a copy would be
+    /// counted, which is why none is moved again for 60 s.
+    #[test]
+    fn copies_tapped_before_a_move_read_the_one_moved_from_but_not_two_moves_back() {
+        let mut ledger = settled();
+        assert!(moved(&mut ledger, 5, 9, 900));
+        let copied = |va, serial, src_serial| Event::Copied { va, serial, host: 2000, blas: true, src: VA, src_serial };
+        assert!(ledger.event(&copied(0x6000, 20, 5)), "the one moved from, through the alias");
+        assert_eq!(ledger.map[&0x6000].flags, SETTLED);
+        assert!(ledger.event(&copied(0x7000, 21, 9)));
+        assert_eq!(ledger.wrong_source, 0);
+
+        let at = 500_000;
+        let again = at + PACK_AGAIN_MS - 1;
+        assert_eq!(move_verdict(9, 2, ledger.map.get(&VA), false, 1, at, again), Move::Moved);
+        assert!(moved(&mut ledger, 9, 12, 1200));
+        assert!(!ledger.event(&copied(0x8000, 22, 5)));
+        assert_eq!(ledger.wrong_source, 1);
+    }
+
+    /// The structures of the emptiest blocks go first, within the card
+    /// point's bytes and count, one at least.
+    #[test]
+    fn the_emptiest_blocks_structures_are_moved_first_within_the_card_points_bytes_and_count() {
+        // (key, bytes, the bytes its block holds)
+        let due = vec![(0xA, 4, 900), (0xB, 4, 100), (0xC, 4, 100), (0xD, 4, 500)];
+        assert_eq!(pack_pick(due.clone(), 100, 32), vec![0xB, 0xC, 0xD, 0xA]);
+        assert_eq!(pack_pick(due.clone(), 9, 32), vec![0xB, 0xC]);
+        assert_eq!(pack_pick(due.clone(), 100, 3), vec![0xB, 0xC, 0xD]);
+        assert_eq!(pack_pick(due.clone(), 1, 32), vec![0xB], "one at least");
+        assert_eq!(pack_pick(due, 100, 0), vec![0xB], "one at least");
+        assert_eq!(pack_pick(Vec::new(), 100, 32), Vec::<u64>::new());
+    }
+
+    /// With sparse blocks emptied, updatable structures, which are never
+    /// moved, are cut from blocks of their own; without, from the
+    /// long-lived ones' as before. The others are cut as before either way.
+    #[test]
+    fn updatable_structures_have_blocks_of_their_own_only_when_sparse_blocks_are_emptied() {
+        use crate::pool::Lived;
+        assert_eq!(lived_when(Origin::Updatable, true), Some(Lived::Updatable));
+        assert_eq!(lived_when(Origin::Updatable, false), Some(Lived::Long));
+        for pack in [false, true] {
+            assert_eq!(lived_when(Origin::Built, pack), Some(Lived::Short));
+            assert_eq!(lived_when(Origin::Rehydrated, pack), Some(Lived::Short));
+            assert_eq!(lived_when(Origin::Copied, pack), Some(Lived::Long));
+            assert_eq!(lived_when(Origin::Compacted, pack), Some(Lived::Long));
+            assert_eq!(lived_when(Origin::Tlas, pack), None);
+        }
+    }
+
+    /// The report's count of long-lived blocks an updatable structure lies
+    /// in: each block once, those of other kinds not at all.
+    #[test]
+    fn the_long_lived_blocks_holding_pieces_are_counted_once_each() {
+        use crate::pool::Lived;
+        let pieces = [(Lived::Long, 3), (Lived::Long, 3), (Lived::Updatable, 4), (Lived::Long, 0), (Lived::Short, 7)];
+        assert_eq!(blocks_holding(pieces.into_iter()), 2);
+        assert_eq!(blocks_holding(std::iter::empty()), 0);
     }
 
     /// Only structures that allow compaction and no update are compacted,
