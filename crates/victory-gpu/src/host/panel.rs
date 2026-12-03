@@ -414,7 +414,7 @@ impl MenuKeys {
                 _ => edited = false,
             }
             if edited && pressed & 0b1100 == 0 {
-                if m.settings[m.selected].name == "VICTORY_PANEL" {
+                if m.settings.get(m.selected).is_some_and(|s| s.name == "VICTORY_PANEL") {
                     set_mode(mode_named(m.effective(m.selected).0));
                 }
                 if let Some(path) = menu_file() {
