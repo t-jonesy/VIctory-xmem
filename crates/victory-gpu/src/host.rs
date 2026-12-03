@@ -7882,13 +7882,16 @@ impl Meter {
                         .map(|c| c.load(Ordering::Relaxed));
                 let [same, parts, tails] =
                     [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
+                let [held, held_away] =
+                    [0, 1].map(|i| crate::descriptor::host::QUEUE_HELD[i].load(Ordering::Relaxed));
                 tracing::info!(
                     full_upload_rechecks = rechecks,
                     max_overdue_frames = overdue,
                     peak_overdue_frames =
                         crate::draw::HEAP_TEXTURES_OVERDUE_PEAK.swap(0, Ordering::Relaxed),
                     "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
-                         {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
+                         {away} waiting for their memory, {held} held back for want of room on the card ({held_away} of them among \
+                         those waiting for their memory), {partly} uploaded in part; since the start: {} slots found uploaded already by \
                          the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
@@ -8003,6 +8006,7 @@ impl Meter {
                 card[1] as f64 / frames,
             );
             tracing::info!("{}", send::report());
+            tracing::info!("{}", crate::pool::texture_blocks_report());
             {
                 // Alive is known only of the upload buffers whose holders
                 // count them; the others are counted when made alone.

@@ -841,11 +841,13 @@ const LEASE_SPARE: u64 = 256 << 20;
 struct LeasePool<T> {
     free: Vec<(u64, T)>,
     free_bytes: u64,
+    /// The least `free_bytes` was lately (info only).
+    low: LowWater,
 }
 
 impl<T> LeasePool<T> {
     const fn new() -> Self {
-        Self { free: Vec::new(), free_bytes: 0 }
+        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new() }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -858,6 +860,7 @@ impl<T> LeasePool<T> {
         let i = self.free.iter().rposition(|(b, _)| *b == bucket)?;
         let (b, piece) = self.free.swap_remove(i);
         self.free_bytes -= b;
+        self.low.see(now_ms(), self.free_bytes);
         Some(piece)
     }
 
@@ -869,14 +872,100 @@ impl<T> LeasePool<T> {
         }
         self.free_bytes += bucket;
         self.free.push((bucket, piece));
+        self.low.see(now_ms(), self.free_bytes);
         None
     }
+
+    /// For the report: how many spare pieces there are of each size, the
+    /// smallest size first.
+    fn by_bucket(&self) -> Vec<(u64, u64)> {
+        let mut sizes = std::collections::BTreeMap::new();
+        for (bucket, _) in &self.free {
+            *sizes.entry(*bucket).or_insert(0u64) += 1;
+        }
+        sizes.into_iter().collect()
+    }
+}
+
+/// The halves of the time [`LowWater`] looks back over (ms): its least is
+/// that of the last 5 to 10 s.
+const LOW_HALF_MS: u64 = 5_000;
+
+/// The least an amount was over the half of [`LOW_HALF_MS`] now running
+/// and the one before it: of spare memory, the bytes nobody took in that
+/// time (info only).
+struct LowWater {
+    /// When the running half began.
+    started: u64,
+    /// The least in the half before, and in the running one.
+    low: [u64; 2],
+    /// The amount as last seen: it stood so until the next.
+    last: u64,
+}
+
+impl LowWater {
+    /// Of an amount that starts at 0.
+    const fn new() -> Self {
+        Self { started: 0, low: [0; 2], last: 0 }
+    }
+
+    /// The amount is `value` from `now` on.
+    fn see(&mut self, now: u64, value: u64) {
+        let halves = now.saturating_sub(self.started) / LOW_HALF_MS;
+        if halves > 0 {
+            // (Until now it stood at `last`: all of a half that has since
+            // gone by, and the start of the running one.)
+            self.low = [if halves > 1 { self.last } else { self.low[1] }, self.last];
+            self.started += halves * LOW_HALF_MS;
+        }
+        self.low[1] = self.low[1].min(value);
+        self.last = value;
+    }
+
+    /// The least it was lately, at `now`.
+    fn read(&mut self, now: u64) -> u64 {
+        self.see(now, self.last);
+        self.low[0].min(self.low[1])
+    }
+}
+
+/// The blocks of structures of one kind (`crate::pool::Lived`) for the
+/// report. (Resting: 0 by the pool's making, a structure's piece being free
+/// the moment it comes back; said so that a run shows it.)
+fn structure_blocks_words(set: &crate::pool::StructureBlocks) -> String {
+    format!(
+        "{} alive ({} MB), structures hold {} MB of them, {} MB given back and resting, {} MB free (the largest free \
+         range {} KB), blocks made {}, given back {}",
+        set.blocks,
+        (set.blocks * crate::pool::BLOCK) >> 20,
+        set.held >> 20,
+        set.resting >> 20,
+        set.free >> 20,
+        set.largest >> 10,
+        set.made,
+        set.back,
+    )
+}
+
+/// A size of pieces for the report: `4 MiB`, `64 KiB`.
+fn size_words(bytes: u64) -> String {
+    if bytes >= 1 << 20 { format!("{} MiB", bytes >> 20) } else { format!("{} KiB", bytes >> 10) }
+}
+
+/// [`LeasePool::by_bucket`] for the report: `64 KiB: 3, 4 MiB: 12`.
+fn by_bucket_words(sizes: &[(u64, u64)]) -> String {
+    if sizes.is_empty() {
+        return "none".into();
+    }
+    sizes.iter().map(|&(bucket, n)| format!("{}: {n}", size_words(bucket))).collect::<Vec<_>>().join(", ")
 }
 
 /// A piece of [`LeasePool`] that a list holds until it is reset.
 struct Lease {
     buffer: Option<ID3D12Resource>,
     bucket: u64,
+    /// The bytes it was asked for ([`LEASED`]).
+    asked: u64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -885,6 +974,9 @@ unsafe impl Send for Lease {}
 impl Drop for Lease {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
+        LEASED[0].fetch_sub(1, Ordering::Relaxed);
+        LEASED[1].fetch_sub(self.bucket, Ordering::Relaxed);
+        LEASED[2].fetch_sub(self.asked, Ordering::Relaxed);
         let over = match manager() {
             Some(mgr) => mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer),
             None => Some(buffer),
@@ -901,7 +993,7 @@ impl Drop for Lease {
 #[derive(Default)]
 struct BlasRefs {
     #[allow(dead_code)]
-    held: Vec<ID3D12Resource>,
+    held: Vec<Kept>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1305,10 +1397,10 @@ struct ReadyBlas {
     dest_as: Arc<HostAs>,
     /// The buffers made for it ([`HwRtManager::mem_of`]): the
     /// destination's, and a refit's source's.
-    dest_buf: ID3D12Resource,
+    dest_buf: Kept,
     dest_gpu_va: u64,
     src_as: Option<Arc<HostAs>>,
-    src_buf: Option<ID3D12Resource>,
+    src_buf: Option<Kept>,
     source_gpu_va: u64,
     scratch_off: u64,
     /// What the ledger learns of it ([`Event`]): the console addresses, the
@@ -1335,9 +1427,73 @@ struct BatchOut {
 /// the tap, or at the first translation that needs a BLAS's
 /// ([`HwRtManager::mem_of`]).
 struct HostMem {
-    buffer: ID3D12Resource,
+    kept: Kept,
     gpu_va: u64,
     size: u64,
+}
+
+impl HostMem {
+    /// The bytes it takes of the card beyond `size`: a piece's rounding, or
+    /// a buffer's 64 KiB placement.
+    fn waste(&self) -> u64 {
+        match &self.kept.piece {
+            Some(piece) => piece.bytes() - self.size,
+            None => placement_waste(self.size),
+        }
+    }
+}
+
+/// What keeps a host structure's bytes its own on the card: the buffer its
+/// address lies in and, for a structure cut from a block of them
+/// (`crate::pool::structure`), its piece of that block. Whoever records a
+/// use of the structure holds a clone until the card is past it (a list
+/// until its reset, a table of structures until it is retired): the block's
+/// buffer alone keeps no piece from being given to another structure.
+#[derive(Clone)]
+struct Kept {
+    buffer: ID3D12Resource,
+    piece: Option<Arc<crate::pool::StructurePiece>>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; a piece is plain numbers.
+unsafe impl Send for Kept {}
+// SAFETY: as above.
+unsafe impl Sync for Kept {}
+
+impl Kept {
+    /// The buffer of a structure that has one of its own (every TLAS):
+    /// holding it is holding the structure's bytes.
+    fn own(&self) -> &ID3D12Resource {
+        debug_assert!(self.piece.is_none(), "a structure in a block is kept by its piece");
+        &self.buffer
+    }
+}
+
+/// `VICTORY_HW_RT_ARENA=0`: every bottom-level structure in a buffer of its
+/// own, as before; else they are cut from blocks (`crate::pool::structure`).
+fn arena_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_ARENA").is_none_or(|v| v != "0"))
+}
+
+/// Pieces of build memory lists hold now ([`Lease`]): their count, their
+/// bytes and the bytes they were asked for, which their sizes (powers of
+/// two) are rounded up from (the report's; what is alive of it at one time
+/// was on no line).
+static LEASED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The blocks a structure of `origin` is cut from (`crate::pool::structure`):
+/// one built and not updatable soon goes, compacted into another or freed,
+/// and among the others it would leave a hole in a block that then never
+/// empties. A rehydrated one goes the same way (of 1,422 made in a six
+/// minute run, 1 was alive at its end). `None`: a TLAS, which has a buffer
+/// of its own.
+fn lived(origin: Origin) -> Option<crate::pool::Lived> {
+    match origin {
+        Origin::Built | Origin::Rehydrated => Some(crate::pool::Lived::Short),
+        Origin::Updatable | Origin::Copied | Origin::Compacted => Some(crate::pool::Lived::Long),
+        Origin::Tlas => None,
+    }
 }
 
 /// The writes the tap planned into a BLAS before its buffer was made: how
@@ -1603,8 +1759,10 @@ fn by_updates(hosts: impl Iterator<Item = (u64, u64)>) -> [(u64, u64); 4] {
 /// ([`interlude`]: 3 count, 4 microseconds, 5 the longest), updates built in
 /// full that made their structure updatable (6) and that left it
 /// compactable (7), and title builds whose console size is known (8), their
-/// console bytes (9) and the host's at the tap bound (10).
-static COST: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// console bytes (9) and the host's at the tap bound (10); buffers made for
+/// build memory ([`HwRtManager::lease`]: 11 count, 12 microseconds, 13 the
+/// longest).
+static COST: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// Adds a duration to `COST[i]` (count), `[i + 1]` (sum) and `[i + 2]`
 /// (longest).
@@ -1686,9 +1844,15 @@ impl Drop for HostAs {
         if let Some(mem) = self.mem.take() {
             ALIVE.sub(Origin::of(&self.origin), mem.size);
             STATS[14].fetch_sub(mem.size, Ordering::Relaxed);
-            STATS[19].fetch_sub(placement_waste(mem.size), Ordering::Relaxed);
-            // Past the submissions in flight that may use it.
-            retire_resource(mem.buffer);
+            STATS[19].fetch_sub(mem.waste(), Ordering::Relaxed);
+            // Past the submissions in flight that may use it (a piece of a
+            // block is free for another structure the moment the last
+            // holder of it lets go: this one, or a list or a table of
+            // structures that names it still).
+            match mem.kept {
+                Kept { buffer, piece: None } => retire_resource(buffer),
+                kept => retire(kept),
+            }
         }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             retire(refs);
@@ -1703,7 +1867,8 @@ fn next_serial() -> u64 {
 }
 
 /// The bytes a buffer of `size` loses to a 64 KiB placement (vkd3d-proton's
-/// for buffers): what suballocating the structures would save (info only).
+/// for buffers): what a structure in a buffer of its own costs beyond its
+/// size (info only).
 fn placement_waste(size: u64) -> u64 {
     size.next_multiple_of(64 << 10) - size
 }
@@ -2838,7 +3003,7 @@ pub(crate) fn report_line(frames: f64) {
         "hardware RT compaction: copies clone {} / compact {}; armed {}, compacted {} ({} MB -> {} MB), cancelled \
          (rewritten {}, freed {}), superseded {}, waiting for a write tapped after them {}, not armed (source not \
          as tapped in the card's order) {}, skipped (TLAS {}, updatable {}, no compaction flag {}); structure \
-         memory lost to 64 KiB placement {} MB",
+         memory lost to placement (a piece's rounding in a block, 64 KiB for a buffer of its own) {} MB",
         c(0),
         c(1),
         c(2),
@@ -2855,6 +3020,37 @@ pub(crate) fn report_line(frames: f64) {
         c(12),
         s(19) >> 20,
     );
+    {
+        let [short, long] = crate::pool::structures().map(|set| structure_blocks_words(&set));
+        tracing::info!(
+            "hardware RT blocks of structures (VICTORY_HW_RT_ARENA, {}), of those built and not updatable, which \
+             soon go: {short}; of the other bottom-level ones: {long}",
+            if arena_on() { "on" } else { "off" },
+        );
+        let (spare, sizes, low) = {
+            let mut leases = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
+            (leases.free_bytes, leases.by_bucket(), leases.low.read(now_ms()))
+        };
+        let k = |i: usize| COST[i].load(Ordering::Relaxed);
+        tracing::info!(
+            "hardware RT build memory (scratch, instances and sanitised copies): lists hold now {} pieces, {} MB \
+             asked for in {} MB of pieces; buffers made since the start {} ({} MB) in {} ms (longest {} us); spare {} \
+             pieces, {} MB, by size [{}]; of the spare, {} MB was never taken in the last {} to {} s",
+            LEASED[0].load(Ordering::Relaxed),
+            LEASED[2].load(Ordering::Relaxed) >> 20,
+            LEASED[1].load(Ordering::Relaxed) >> 20,
+            k(11),
+            SANITY[5].load(Ordering::Relaxed) >> 20,
+            k(12) / 1000,
+            k(13),
+            sizes.iter().map(|s| s.1).sum::<u64>(),
+            spare >> 20,
+            by_bucket_words(&sizes),
+            low >> 20,
+            LOW_HALF_MS / 1000,
+            LOW_HALF_MS * 2 / 1000,
+        );
+    }
     tracing::info!(
         "hardware RT compaction of builds by the host itself, rehydrates and the title's (counted in the line above \
          too): tickets made {}, compacted {} ({} MB as built -> {} MB)",
@@ -3133,20 +3329,45 @@ fn create_default_buffer(
 /// A host structure's buffer of `size` bytes (counted alive, `STATS[14]`,
 /// and by its structure's `origin`, [`ALIVE`]).
 fn host_mem(device: &ID3D12Device, size: u64, origin: Origin) -> windows::core::Result<HostMem> {
-    let started = std::time::Instant::now();
-    let buffer = create_default_buffer(
-        device,
-        size,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-    )?;
-    cost(0, started);
-    // SAFETY: a live resource.
-    let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+    let structures = |bytes: u64| {
+        let started = std::time::Instant::now();
+        let buffer = create_default_buffer(
+            device,
+            bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        );
+        cost(0, started);
+        buffer
+    };
+    // A bottom-level structure: a piece of a block of them. (A TLAS keeps a
+    // buffer of its own: descriptors show it, and the layer under us keeps
+    // one kind of structure at a place.)
+    let cut = lived(origin)
+        .filter(|_| arena_on())
+        .and_then(|lived| {
+            crate::pool::structure(size, lived, || {
+                let buffer = structures(crate::pool::BLOCK)
+                    .inspect_err(|e| tracing::error!(error = %e, "hwrt: no memory for a block of host BLASes"))
+                    .ok()?;
+                // SAFETY: a live resource.
+                let base = unsafe { buffer.GetGPUVirtualAddress() };
+                Some(crate::pool::Structures(buffer, base))
+            })
+        });
+    let mem = match cut {
+        Some((piece, buffer, gpu_va)) => HostMem { kept: Kept { buffer, piece: Some(Arc::new(piece)) }, gpu_va, size },
+        None => {
+            let buffer = structures(size)?;
+            // SAFETY: a live resource.
+            let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+            HostMem { kept: Kept { buffer, piece: None }, gpu_va, size }
+        }
+    };
     STATS[14].fetch_add(size, Ordering::Relaxed);
-    STATS[19].fetch_add(placement_waste(size), Ordering::Relaxed);
+    STATS[19].fetch_add(mem.waste(), Ordering::Relaxed);
     ALIVE.add(origin, size);
-    Ok(HostMem { buffer, gpu_va, size })
+    Ok(mem)
 }
 
 /// A host TLAS with its buffer of `size` bytes, and the next serial
@@ -3466,7 +3687,7 @@ impl HwRtManager {
                 size = mem.size,
                 "hwrt: a new TLAS address"
             );
-            crate::descriptor::refresh_tlas_views(va, mem.gpu_va, &mem.buffer);
+            crate::descriptor::refresh_tlas_views(va, mem.gpu_va, mem.kept.own());
         } else if kind == AsKind::Blas && was == Some(AsKind::Tlas) {
             tracing::warn!(console = format_args!("{va:#x}"), "hwrt: a BLAS built where a host TLAS was keyed");
         }
@@ -3513,14 +3734,15 @@ impl HwRtManager {
         let buffer = match spare {
             Some(buffer) => buffer,
             None => {
+                let started = std::time::Instant::now();
                 let made = create_default_buffer(
                     &self.device,
                     bucket,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )
-                .inspect_err(|e| tracing::error!(error = %e, bucket, "hwrt: no build memory"))
-                .ok()?;
+                );
+                cost(11, started);
+                let made = made.inspect_err(|e| tracing::error!(error = %e, bucket, "hwrt: no build memory")).ok()?;
                 SANITY[4].fetch_add(1, Ordering::Relaxed);
                 SANITY[5].fetch_add(bucket, Ordering::Relaxed);
                 made
@@ -3528,7 +3750,10 @@ impl HwRtManager {
         };
         // SAFETY: a live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-        list.hold(Box::new(Lease { buffer: Some(buffer.clone()), bucket }));
+        LEASED[0].fetch_add(1, Ordering::Relaxed);
+        LEASED[1].fetch_add(bucket, Ordering::Relaxed);
+        LEASED[2].fetch_add(bytes, Ordering::Relaxed);
+        list.hold(Box::new(Lease { buffer: Some(buffer.clone()), bucket, asked: bytes }));
         Some((buffer, gpu_va))
     }
 
@@ -4081,7 +4306,7 @@ impl HwRtManager {
                     match host.mem() {
                         Some(mem) => {
                             live.push((c_va, mem.gpu_va));
-                            hosts.push(&mem.buffer);
+                            hosts.push(&mem.kept);
                         }
                         None => unmade += 1,
                     }
@@ -4220,9 +4445,9 @@ impl HwRtManager {
             return;
         };
         for r in wave.iter() {
-            list.keep(&r.dest_buf);
+            list.hold(Box::new(r.dest_buf.clone()));
             if let Some(ref src) = r.src_buf {
-                list.keep(src);
+                list.hold(Box::new(src.clone()));
             }
             let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
@@ -4497,7 +4722,7 @@ impl HwRtManager {
             // first translated.
             let src_mem = match &src_as {
                 Some(src) => match self.mem_of(src, Want::Read) {
-                    Some(mem) => Some((mem.buffer.clone(), mem.gpu_va)),
+                    Some(mem) => Some((mem.kept.clone(), mem.gpu_va)),
                     None => {
                         NOT_DONE.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -4527,7 +4752,7 @@ impl HwRtManager {
                 }
                 continue;
             }
-            let (dest_buf, dest_gpu) = (dest_mem.buffer.clone(), dest_mem.gpu_va);
+            let (dest_buf, dest_gpu) = (dest_mem.kept.clone(), dest_mem.gpu_va);
             let (src_buf, source_gpu_va) = match src_mem {
                 Some((buf, va)) => (Some(buf), va),
                 None => (None, 0),
@@ -5012,7 +5237,7 @@ impl HwRtManager {
         // (None: dropped at the tap, said and counted there.)
         let Some(dest_as) = p.dest.clone() else { return };
         // (Made with its identity at the tap.)
-        let Some((dest_buf, dest_gpu, dest_size)) = dest_as.mem().map(|m| (m.buffer.clone(), m.gpu_va, m.size)) else {
+        let Some((dest_buf, dest_gpu, dest_size)) = dest_as.mem().map(|m| (m.kept.own().clone(), m.gpu_va, m.size)) else {
             tlas_dropped(b.dest_va, "its host TLAS has no buffer");
             return;
         };
@@ -5249,8 +5474,8 @@ impl HwRtManager {
             }
             return;
         }
-        list.keep(&dest_mem.buffer);
-        list.keep(&src_mem.buffer);
+        list.hold(Box::new(dest_mem.kept.clone()));
+        list.hold(Box::new(src_mem.kept.clone()));
         // A compaction's size slot (none: the copy stays a clone, counted).
         let slot = if compact && dest.kind == AsKind::Blas {
             let slot = self.size_slot();
@@ -5597,7 +5822,7 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl 
         };
         // (A TLAS's buffer is made with its identity.)
         let given = found.and_then(|(host, built)| {
-            let (buffer, gpu_va) = host.mem().map(|m| (m.buffer.clone(), m.gpu_va))?;
+            let (buffer, gpu_va) = host.mem().map(|m| (m.kept.own().clone(), m.gpu_va))?;
             Some((host.serial, built, buffer, gpu_va))
         });
         if let Some((serial, built, buffer, gpu_va)) = given {
@@ -5629,7 +5854,7 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl 
         STATS[7].fetch_add(1, Ordering::Relaxed);
         EMPTY_VA0.fetch_add(1, Ordering::Relaxed);
     }
-    list.keep(&mgr.empty_tlas.buffer);
+    list.keep(mgr.empty_tlas.kept.own());
     mgr.empty_tlas.gpu_va
 }
 
@@ -5674,10 +5899,10 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
             && entry.host.kind == AsKind::Tlas
             && let Some(mem) = entry.host.mem()
         {
-            return Some((mem.gpu_va, mem.buffer.clone()));
+            return Some((mem.gpu_va, mem.kept.own().clone()));
         }
     }
-    Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
+    Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone()))
 }
 
 /// The title freed or unmapped `[at, at + len)`: the host structures keyed
@@ -6432,6 +6657,78 @@ mod tests {
         assert_eq!(pool.give(big, 2), None);
         assert_eq!(pool.give(big, 3), None);
         assert_eq!(pool.give(b, 4), Some(4), "over the spare bound: let go");
+    }
+
+    #[test]
+    fn spare_pieces_are_counted_by_size_smallest_first() {
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        assert_eq!(by_bucket_words(&pool.by_bucket()), "none");
+        for (i, bytes) in [32u64 << 20, 4 << 20, 1, 4 << 20, 3 << 20].into_iter().enumerate() {
+            assert_eq!(pool.give(LeasePool::<u32>::bucket(bytes), i as u32), None);
+        }
+        assert_eq!(pool.by_bucket(), [(LEASE_MIN, 1), (4 << 20, 3), (32 << 20, 1)]);
+        assert_eq!(by_bucket_words(&pool.by_bucket()), "64 KiB: 1, 4 MiB: 3, 32 MiB: 1");
+        assert!(pool.take(4 << 20).is_some());
+        assert_eq!(by_bucket_words(&pool.by_bucket()), "64 KiB: 1, 4 MiB: 2, 32 MiB: 1");
+    }
+
+    /// The least of the running half and of the one before: a dip leaves
+    /// once two halves have gone by since, and an amount nobody touched
+    /// meanwhile is its own least.
+    #[test]
+    fn the_low_water_is_the_least_of_the_last_two_halves() {
+        const H: u64 = LOW_HALF_MS;
+        let mut low = LowWater::new();
+        // Nothing spare from the start until 100 is given back.
+        low.see(H / 2, 100);
+        assert_eq!(low.read(H / 2 + 1), 0, "it was 0 in this very half");
+        assert_eq!(low.read(H + 1), 0, "and in the half before");
+        assert_eq!(low.read(2 * H + 1), 100, "0 was more than two halves ago");
+        // A dip to 30 and back up to 80.
+        low.see(2 * H + 10, 30);
+        low.see(2 * H + 20, 80);
+        assert_eq!(low.read(2 * H + 30), 30);
+        assert_eq!(low.read(3 * H + 30), 30, "the dip was in the half before");
+        assert_eq!(low.read(4 * H + 30), 80, "the dip is past; 80 stood all the while");
+        // Untouched for a long time, then more: the least is what stood.
+        low.see(40 * H, 500);
+        assert_eq!(low.read(40 * H + 1), 80);
+        assert_eq!(low.read(42 * H), 500);
+    }
+
+    /// Only a structure built and not updatable is cut from the blocks of
+    /// those that soon go; a TLAS from none.
+    #[test]
+    fn structures_are_cut_from_blocks_by_how_long_they_live() {
+        use crate::pool::Lived;
+        assert_eq!(lived(Origin::Built), Some(Lived::Short));
+        assert_eq!(lived(Origin::Rehydrated), Some(Lived::Short));
+        for origin in [Origin::Updatable, Origin::Copied, Origin::Compacted] {
+            assert_eq!(lived(origin), Some(Lived::Long), "{origin:?}");
+        }
+        assert_eq!(lived(Origin::Tlas), None);
+        // What the builds' own flags make of them.
+        assert_eq!(lived(build_origin(false, REHYDRATE_FLAGS)), Some(Lived::Short));
+        assert_eq!(lived(build_origin(true, REHYDRATE_FLAGS)), Some(Lived::Short));
+        assert_eq!(lived(build_origin(false, FLAG_ALLOW_UPDATE)), Some(Lived::Long));
+    }
+
+    #[test]
+    fn the_blocks_of_structures_are_said_with_their_room() {
+        let set = crate::pool::StructureBlocks {
+            blocks: 3,
+            held: 100 << 20,
+            resting: 0,
+            free: 92 << 20,
+            largest: 5 << 20,
+            made: 9,
+            back: 6,
+        };
+        assert_eq!(
+            structure_blocks_words(&set),
+            "3 alive (192 MB), structures hold 100 MB of them, 0 MB given back and resting, 92 MB free (the largest \
+             free range 5120 KB), blocks made 9, given back 6"
+        );
     }
 
     /// Every live BLAS is in the table at its sizing (load at most a half),

@@ -422,6 +422,40 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
+    /// `piece` given back by an owner that kept it until nothing the card
+    /// was told names it any more: free at once, with no [`REST`]. Returns
+    /// the empty blocks past the kept ones, as [`Pool::rested`] does, when
+    /// this emptied its block.
+    fn give_now(&mut self, piece: Piece, now: u64) -> Vec<B> {
+        let Some(block) = self.blocks[piece.block].as_mut() else {
+            return Vec::new();
+        };
+        block.out = block.out.saturating_sub(piece.len);
+        block.free.give(piece.start, piece.len);
+        if block.free.whole(BLOCK) {
+            self.reclaim(now, SPARES.load(Ordering::Relaxed), true)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// For the reports: the bytes free in its blocks' ranges (resting pieces
+    /// are not) and the largest of those ranges.
+    fn free(&self) -> (u64, u64) {
+        let ranges = || self.blocks.iter().flatten().flat_map(|b| b.free.0.values().copied());
+        (ranges().sum(), ranges().max().unwrap_or(0))
+    }
+
+    /// For the reports: its blocks by the tenth of them that pieces hold
+    /// (0 to 10 % first; a full block counts in the last).
+    fn deciles(&self) -> [u64; 10] {
+        let mut out = [0; 10];
+        for block in self.blocks.iter().flatten() {
+            out[(block.out.min(BLOCK) * 10 / BLOCK).min(9) as usize] += 1;
+        }
+        out
+    }
+
     /// Makes the pieces that rested long enough free, and returns empty
     /// blocks past [`SPARES`] so the caller can retire them after unlocking.
     fn rested(&mut self, now: u64) -> Vec<B> {
@@ -574,6 +608,228 @@ pub(crate) fn drains() -> [u64; 5] {
     ]
 }
 
+/// Bytes of the copy footprints ([`footprint`]) of the textures that hold
+/// pieces now, against [`HELD`]: what the pieces' rounding to their
+/// placement costs. Diagnostics builds only (0 otherwise).
+static PAYLOAD: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of all of `texture`'s levels as a copy lays them out (each
+/// level at a multiple of 512, its rows of 256): a little more than its
+/// texels, most so for the smallest levels. One more question to the layer
+/// under us for each texture, so in diagnostics builds only.
+#[cfg(feature = "diagnostics")]
+fn footprint(device: &ID3D12Device, texture: &ID3D12Resource) -> u64 {
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize)
+    };
+    let mut total = 0u64;
+    // SAFETY: plain query of a valid description.
+    unsafe {
+        device.GetCopyableFootprints(
+            &desc,
+            0,
+            u32::from(desc.MipLevels) * layers,
+            0,
+            None,
+            None,
+            None,
+            Some(&raw mut total),
+        )
+    };
+    if total == u64::MAX { 0 } else { total }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn footprint(_device: &ID3D12Device, _texture: &ID3D12Resource) -> u64 {
+    0
+}
+
+/// The words of [`texture_blocks_report`]: `deciles` of the blocks by the
+/// tenth of them that textures hold, `held` and `resting` bytes of pieces,
+/// `free` bytes in ranges and the `largest` of those, and the `payload`
+/// bytes of the textures' copy footprints (`None`: not measured).
+fn texture_blocks_words(
+    deciles: [u64; 10],
+    [held, resting, free, largest]: [u64; 4],
+    payload: Option<u64>,
+) -> String {
+    let blocks: u64 = deciles.iter().sum();
+    let by_fill = deciles.map(|n| n.to_string()).join(" ");
+    let payload = match payload {
+        Some(payload) => format!(
+            "the textures' copy footprints {} MB in those {} MB of pieces ({} MB lost to the pieces' rounding)",
+            payload >> 20,
+            held >> 20,
+            held.saturating_sub(payload) >> 20
+        ),
+        None => "the textures' copy footprints not measured (a diagnostics build measures them)".into(),
+    };
+    format!(
+        "texture blocks {blocks} ({} MB) by the tenth of them textures hold, 0-10 % first: [{by_fill}]; textures hold \
+         {} MB, {} MB given back and resting, {} MB free (the largest free range {} KB); {payload}",
+        blocks * (BLOCK >> 20),
+        held >> 20,
+        resting >> 20,
+        free >> 20,
+        largest >> 10,
+    )
+}
+
+/// For the memory report: how full the blocks of textures are, one by one
+/// (a block is given back only when empty), the largest free range of any
+/// (a texture larger than it needs a new block) and what the pieces lose to
+/// their rounding.
+#[allow(dead_code)]
+pub(crate) fn texture_blocks_report() -> String {
+    let (deciles, resting, (free, largest)) = {
+        let pool = lock(&TEXTURES);
+        (pool.deciles(), pool.resting_bytes, pool.free())
+    };
+    let held = HELD.load(Ordering::Relaxed);
+    let payload = cfg!(feature = "diagnostics").then(|| PAYLOAD.load(Ordering::Relaxed));
+    texture_blocks_words(deciles, [held, resting, free, largest], payload)
+}
+
+/// A block of host ray-tracing structures (`crate::hwrt`): a buffer of
+/// [`BLOCK`] bytes in the structures' state, and its GPU address.
+///
+/// Ours. Each bottom-level structure had a buffer of its own: 73,703 made
+/// in a three-minute drive (6.9 s of it, the longest 73 ms), 7,800 alive
+/// losing 364 MB to the 64 KiB their placement is rounded to
+/// (play-20261203-052917).
+#[derive(Clone)]
+pub(crate) struct Structures(pub(crate) ID3D12Resource, pub(crate) u64);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Structures {}
+
+/// Empty blocks of structures kept.
+const STRUCTURES_KEPT: usize = 1;
+/// A structure's piece starts at a multiple of this and is as many bytes:
+/// the layer under us makes one object for each place in a block a structure
+/// was ever built at and keeps it while the block lives, and at 256 bytes
+/// (what a structure needs) a block has 262,144 places.
+pub(crate) const STRUCTURE_GRAIN: u64 = 4096;
+
+/// Which blocks a structure is cut from, by how long it is expected to
+/// live. A structure that soon goes (one built and then compacted into
+/// another, or freed) left, among those that stay, a hole no block was ever
+/// empty around: 26 blocks held 888 MB of structures at the end of a run,
+/// 431 MB of them free in holes, and none was given back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Lived {
+    Short = 0,
+    Long = 1,
+}
+
+/// The blocks of structures, by [`Lived`]: no block holds pieces of both.
+static STRUCTURES: [Mutex<Pool<Structures>>; 2] =
+    [const { Mutex::new(Pool::new(STRUCTURES_KEPT)) }; 2];
+/// By [`Lived`]: bytes of the pieces structures hold now; blocks made and
+/// given back since the start.
+static STRUCTURES_HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static STRUCTURE_BLOCKS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// A piece of a block of structures: given back when dropped and free at
+/// once, with no [`REST`] (a texture's piece comes back the moment the
+/// title lets its texture go; this one does not). Whoever may still name its
+/// bytes on the card holds it (or an `Arc` of it) until the card is past
+/// them: the structure's owner retires it (`crate::host::retire`), a list
+/// that names it holds it until its reset (`HostList::hold`). The last of
+/// them to let go drops it, as it would the buffer of a structure that has
+/// one of its own.
+pub(crate) struct StructurePiece(Piece, Lived);
+
+impl StructurePiece {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.len
+    }
+}
+
+impl Drop for StructurePiece {
+    fn drop(&mut self) {
+        let set = self.1 as usize;
+        STRUCTURES_HELD[set].fetch_sub(self.0.len, Ordering::Relaxed);
+        let dropped = lock(&STRUCTURES[set]).give_now(self.0, now());
+        let_structures_go(set, dropped);
+    }
+}
+
+/// Blocks of structures with nothing in them, past the kept ones: every
+/// piece of them was given back past the submissions that named it, and the
+/// buffer goes as any other.
+fn let_structures_go(set: usize, dropped: Vec<Structures>) {
+    STRUCTURE_BLOCKS[set][1].fetch_add(dropped.len() as u64, Ordering::Relaxed);
+    for Structures(buffer, _) in dropped {
+        crate::host::retire_resource(buffer);
+    }
+}
+
+/// A piece for a structure of `bytes` (rounded up to [`STRUCTURE_GRAIN`])
+/// in the blocks of those that live as long (`lived`), the block's buffer
+/// and the piece's GPU address; `make` makes a block when none has room.
+/// `None` for one of more than half a block, or when `make` made none: the
+/// structure then has a buffer of its own.
+pub(crate) fn structure(
+    bytes: u64,
+    lived: Lived,
+    make: impl FnMut() -> Option<Structures>,
+) -> Option<(StructurePiece, ID3D12Resource, u64)> {
+    let set = lived as usize;
+    let len = bytes.max(1).next_multiple_of(STRUCTURE_GRAIN);
+    let mut dropped = Vec::new();
+    let mut made = 0;
+    let mut make = make;
+    let taken = lock(&STRUCTURES[set]).take_piece(len, STRUCTURE_GRAIN, now(), Ripe::ALL, true, &mut dropped, || {
+        let block = make();
+        made += u64::from(block.is_some());
+        block
+    });
+    STRUCTURE_BLOCKS[set][0].fetch_add(made, Ordering::Relaxed);
+    let_structures_go(set, dropped);
+    let (piece, Structures(buffer, base), _) = taken?;
+    STRUCTURES_HELD[set].fetch_add(piece.len, Ordering::Relaxed);
+    Some((StructurePiece(piece, lived), buffer, base + piece.start))
+}
+
+/// The blocks of structures of one [`Lived`], for the report.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct StructureBlocks {
+    /// Blocks alive.
+    pub(crate) blocks: u64,
+    /// Bytes structures hold in them.
+    pub(crate) held: u64,
+    /// Bytes of pieces given back that rest: none, a structure's piece is
+    /// free at once ([`Pool::give_now`]). Read from the pool, to show it.
+    pub(crate) resting: u64,
+    /// Bytes free in them, and the largest free range of any.
+    pub(crate) free: u64,
+    pub(crate) largest: u64,
+    /// Blocks made and given back since the start.
+    pub(crate) made: u64,
+    pub(crate) back: u64,
+}
+
+/// For the report: the blocks of structures, by [`Lived`] (short first).
+pub(crate) fn structures() -> [StructureBlocks; 2] {
+    std::array::from_fn(|set| {
+        let pool = lock(&STRUCTURES[set]);
+        let (free, largest) = pool.free();
+        StructureBlocks {
+            blocks: pool.blocks() as u64,
+            held: STRUCTURES_HELD[set].load(Ordering::Relaxed),
+            resting: pool.resting_bytes,
+            free,
+            largest,
+            made: STRUCTURE_BLOCKS[set][0].load(Ordering::Relaxed),
+            back: STRUCTURE_BLOCKS[set][1].load(Ordering::Relaxed),
+        }
+    })
+}
+
 static STAGED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn staged() -> u64 {
@@ -637,6 +893,8 @@ struct Reclaim {
     references: AtomicU32,
     piece: Piece,
     leaving: AtomicBool,
+    /// What it added to [`PAYLOAD`].
+    payload: u64,
 }
 
 struct Methods([*const (); 3]);
@@ -690,6 +948,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            PAYLOAD.fetch_sub(gone.payload, Ordering::Relaxed);
             let now = now();
             let mut pool = lock(&TEXTURES);
             if gone.leaving.load(Ordering::Relaxed)
@@ -892,12 +1151,13 @@ pub(crate) fn leaving(texture: &ID3D12Resource) {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, payload: u64) {
     let made = Box::into_raw(Box::new(Reclaim {
         methods: &RECLAIM.0,
         references: AtomicU32::new(1),
         piece,
         leaving: AtomicBool::new(false),
+        payload,
     }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -1041,7 +1301,11 @@ pub(crate) unsafe fn texture_with_growth(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            // (Never more than its piece: the report's difference is what
+            // the piece's rounding costs.)
+            let payload = footprint(device, &made).min(piece.len);
+            PAYLOAD.fetch_add(payload, Ordering::Relaxed);
+            give_back_with(&made, piece, payload);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1145,6 +1409,110 @@ mod tests {
         assert_eq!(pool.resting_bytes, BLOCK / 4);
         pool.reclaim(REST, SPARE, false);
         assert_eq!(pool.resting_bytes, 0);
+    }
+
+    /// A piece whose owner kept it past the card's last use of it is room
+    /// the moment it comes back: the next taker gets its place at the same
+    /// time, nothing rests, and a block it emptied goes past the kept ones.
+    #[test]
+    fn a_piece_given_back_now_is_used_again_at_once() {
+        let mut pool: Pool<u32> = Pool::new(1);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let (a, _, _) = pool.take(BLOCK / 2, 4096, 7, make).unwrap();
+        let (b, _, _) = pool.take(BLOCK / 2, 4096, 7, make).unwrap();
+        assert_eq!((a.block, b.block, made.get()), (0, 0, 1));
+        // The block is full: with `a` resting, the same bytes need another.
+        assert!(pool.give_now(a, 7).is_empty());
+        assert_eq!(pool.resting_bytes, 0);
+        assert_eq!(pool.free(), (BLOCK / 2, BLOCK / 2));
+        let (c, memory, again) = pool.take(BLOCK / 2, 4096, 7, make).unwrap();
+        assert_eq!((c.block, c.start, memory, again), (a.block, a.start, 1, true));
+        assert_eq!(made.get(), 1, "no new block for bytes just given back");
+        // A second block, then both emptied: one is kept, the other comes
+        // back to be let go, at once.
+        let (d, _, _) = pool.take(BLOCK / 2, 4096, 7, make).unwrap();
+        assert_eq!((d.block, made.get(), pool.blocks()), (1, 2, 2));
+        assert!(pool.give_now(b, 8).is_empty());
+        assert!(pool.give_now(c, 8).is_empty(), "the one empty block is kept");
+        assert_eq!(pool.give_now(d, 8), vec![2]);
+        assert_eq!((pool.blocks(), pool.free()), (1, (BLOCK, BLOCK)));
+    }
+
+    /// The same pieces given back with a rest are not room yet (what a
+    /// structure's piece did before: 343 MB of them lay resting in a run).
+    #[test]
+    fn a_piece_given_back_with_a_rest_is_not_room_at_once() {
+        let mut pool: Pool<u32> = Pool::new(1);
+        let (a, _, _) = pool.take(BLOCK / 2, 4096, 7, || Some(1)).unwrap();
+        pool.take(BLOCK / 2, 4096, 7, || Some(1)).unwrap();
+        pool.give(a, 7);
+        assert_eq!(pool.free(), (0, 0));
+        let (c, memory, _) = pool.take(BLOCK / 2, 4096, 7, || Some(2)).unwrap();
+        assert_eq!((c.block, memory), (1, 2));
+    }
+
+    /// Why structures that soon go have blocks of their own
+    /// (`structure`'s `Lived`): cut from the blocks of those that stay, each
+    /// leaves a hole and no block is ever empty; in their own, their blocks
+    /// come back whole.
+    #[test]
+    fn short_lived_pieces_in_blocks_of_their_own_leave_whole_blocks() {
+        const PIECE: u64 = BLOCK / 8;
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        // Together: a short one, a long one, and so on over three blocks.
+        let mut one: Pool<u32> = Pool::new(1);
+        let mut short = Vec::new();
+        for i in 0..24 {
+            let (p, _, _) = one.take(PIECE, 4096, 0, make).unwrap();
+            if i % 2 == 0 {
+                short.push(p);
+            }
+        }
+        assert_eq!(one.blocks(), 3);
+        let back: usize = short.into_iter().map(|p| one.give_now(p, 1).len()).sum();
+        assert_eq!((back, one.blocks()), (0, 3), "half of every block is holes; none is empty");
+        assert_eq!(one.free(), (12 * PIECE, PIECE));
+        assert_eq!(one.deciles(), [0, 0, 0, 0, 0, 3, 0, 0, 0, 0]);
+        // Apart: the same twenty-four pieces, each kind in its own pool.
+        made.set(0);
+        let mut pools: [Pool<u32>; 2] = [Pool::new(1), Pool::new(1)];
+        let mut short = Vec::new();
+        let mut blocks = [Vec::new(), Vec::new()];
+        for i in 0..24 {
+            let (p, memory, _) = pools[i % 2].take(PIECE, 4096, 0, make).unwrap();
+            blocks[i % 2].push(memory);
+            if i % 2 == 0 {
+                short.push(p);
+            }
+        }
+        assert!(blocks[0].iter().all(|b| !blocks[1].contains(b)), "no block holds both kinds");
+        assert_eq!((pools[0].blocks(), pools[1].blocks()), (2, 2));
+        let back: usize = short.into_iter().map(|p| pools[0].give_now(p, 1).len()).sum();
+        // One of the two is kept empty for the next short-lived ones.
+        assert_eq!((back, pools[0].blocks(), pools[0].free()), (1, 1, (BLOCK, BLOCK)));
+        assert_eq!((pools[1].blocks(), pools[1].free()), (2, (4 * PIECE, 4 * PIECE)));
+        assert_eq!(pools[1].deciles(), [0, 0, 0, 0, 0, 1, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn the_texture_blocks_line_says_fill_room_and_rounding() {
+        let deciles = [1, 0, 0, 0, 0, 2, 0, 0, 0, 4];
+        let bytes = [300 << 20, 20 << 20, 128 << 20, 3 << 20];
+        assert_eq!(
+            texture_blocks_words(deciles, bytes, Some(210 << 20)),
+            "texture blocks 7 (448 MB) by the tenth of them textures hold, 0-10 % first: [1 0 0 0 0 2 0 0 0 4]; \
+             textures hold 300 MB, 20 MB given back and resting, 128 MB free (the largest free range 3072 KB); the \
+             textures' copy footprints 210 MB in those 300 MB of pieces (90 MB lost to the pieces' rounding)"
+        );
+        assert!(texture_blocks_words(deciles, bytes, None).ends_with("(a diagnostics build measures them)"));
     }
 
     #[test]
