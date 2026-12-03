@@ -350,11 +350,43 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
-/// Milliseconds between sweeps while flights are in the air:
-/// `VICTORY_SWEEP_SETTLE_MS`, else 1500. `None` (0): no sweep behind
-/// flights; the sweep then runs only when a submission finds none in the
-/// air, which in GPU-bound play with the present sent ahead may be never
-/// (what the sweep lets go of then stays: watch the memory).
+/// Whether the sweep behind flights runs at an interval
+/// ([`sweep_behind_ms`]), draining the card first unless
+/// `VICTORY_SWEEP_NODRAIN=1` ([`sweep_drains`]): `VICTORY_SWEEP_SETTLE=1`
+/// (upstream #354's switch for the old way) or `VICTORY_SWEEP_SETTLE_MS` set.
+/// Otherwise (upstream #354's default) the sweep runs behind flights at
+/// every submission without a drain, keeping itself to once a second, its
+/// steps a fifth of a second apart; `VICTORY_SWEEP_NODRAIN` changes nothing
+/// there (there is no drain to leave out).
+fn sweep_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SWEEP_SETTLE").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("VICTORY_SWEEP_SETTLE_MS").is_ok_and(|v| !v.trim().is_empty());
+        if on {
+            tracing::info!(
+                ms = sweep_behind_ms().unwrap_or(0),
+                drain = sweep_drains(),
+                "the sweep behind flights at an interval, all steps at once (VICTORY_SWEEP_SETTLE=1 \
+                 or VICTORY_SWEEP_SETTLE_MS; no drain with VICTORY_SWEEP_NODRAIN=1)"
+            );
+        } else {
+            tracing::info!(
+                nodrain_ignored = crate::switch::on("VICTORY_SWEEP_NODRAIN"),
+                "the sweep behind flights at every submission without a drain, steps apart \
+                 (VICTORY_SWEEP_SETTLE unset)"
+            );
+        }
+        on
+    })
+}
+
+/// Milliseconds between sweeps while flights are in the air when the sweep
+/// runs at an interval ([`sweep_settles`]): `VICTORY_SWEEP_SETTLE_MS`, else
+/// 1500. `None` (0): no sweep behind flights; the sweep then runs only when a
+/// submission finds none in the air, which in GPU-bound play with the
+/// present sent ahead may be never (what the sweep lets go of then stays:
+/// watch the memory).
 fn sweep_behind_ms() -> Option<u64> {
     static MS: OnceLock<u64> = OnceLock::new();
     let ms = *MS.get_or_init(|| {
@@ -373,9 +405,10 @@ fn sweep_behind_ms() -> Option<u64> {
     (ms != 0).then_some(ms)
 }
 
-/// Whether the sweep behind flights ([`sweep_behind_ms`]) first waits for
-/// every flight to land (a drain of the card, 27-38 ms with nothing sent
-/// in n64-trace): yes unless `VICTORY_SWEEP_NODRAIN=1`.
+/// Whether the sweep behind flights at an interval ([`sweep_settles`],
+/// [`sweep_behind_ms`]) first waits for every flight to land (a drain of
+/// the card, 27-38 ms with nothing sent in n64-trace): yes unless
+/// `VICTORY_SWEEP_NODRAIN=1`.
 ///
 /// The drain is not needed for what the card runs: the sweep frees no
 /// memory a submission in the air may use. What it lets go of is held by
@@ -4549,12 +4582,25 @@ impl Host {
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if !sweep_settles() {
+            // Behind flights as well (upstream #354): all the sweep lets go
+            // of goes by `retire` (shadow windows, host copies, the pools'
+            // blocks), which waits for every submission begun or in the line
+            // to finish, and a staging buffer goes only when no list holds
+            // it. Nothing it frees can be read by a flight, so no moment with
+            // nothing in the air is needed (`sweep` keeps itself to once a
+            // second).
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if let Some(every) = sweep_behind_ms()
             && now_ms() > SWEPT.load(Ordering::Relaxed) + every
         {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep, unless
-            // `VICTORY_SWEEP_NODRAIN=1` ([`sweep_drains`]).
+            // `VICTORY_SWEEP_SETTLE=1` / `VICTORY_SWEEP_SETTLE_MS`: with the
+            // present sent ahead nothing else brings a moment with nothing in
+            // the air: one is made for the sweep, unless
+            // `VICTORY_SWEEP_NODRAIN=1` ([`sweep_drains`]). The drain: 42 ms
+            // of waiting every 1.5 s at 30 fps with frame generation (dec3
+            // run), 27-38 ms in n64-trace.
             if sweep_drains() {
                 self.settle(WHY_SYNC);
             }
