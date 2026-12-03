@@ -2320,6 +2320,8 @@ impl State {
                             );
                             return false;
                         }
+                        // (`VICTORY_HW_RT_TRACE=1`: logged when it changes.)
+                        crate::hwrt::trace_bind(&stage.shader.hash, u32::from(slot), console_va, gpu);
                         // SAFETY: an open list; `tlas_gpu_va` keeps the host
                         // structure on it.
                         unsafe {
