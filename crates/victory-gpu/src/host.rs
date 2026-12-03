@@ -504,6 +504,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIREMENTS.fetch_add(1, Ordering::Relaxed);
+    range_of(&RANGE_FLOW, RangeKind::Other, RangeWhat::Retired, &object);
     retired().push_back((newest_submission(), Retired::Resource(object)));
 }
 
@@ -535,8 +536,317 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
+        for (_, object) in &done {
+            if let Retired::Resource(object) = object {
+                range_of(&RANGE_FLOW, RangeKind::Other, RangeWhat::Dropped, object);
+            }
+        }
         drop(done);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The card addresses of our buffers, for a page fault's address
+// ---------------------------------------------------------------------------
+//
+// A page fault on the card names an address and nothing else. Kept here,
+// without a line in the log while the title runs: the address range of
+// each buffer of the kinds below when it is made, when it is retired
+// ([`retire_resource`]) and when the retired reference is dropped
+// ([`bury`]), and the last ranges of title memory shown to and hidden from
+// the card ([`range_um`]). When the host device goes they are said
+// ([`removal_ranges`]), one range a line by address, to be searched for the
+// address the kernel named.
+//
+// The address of a buffer here is `ID3D12Resource::GetGPUVirtualAddress`,
+// which the layer under us answers with the buffer's Vulkan device address
+// (vkd3d `resource.c`: `vkd3d_get_buffer_device_address`), which the card's
+// driver takes from the high half of the card's address space
+// (`AMDGPU_VA_RANGE_HIGH`, 0x8000_0000_0000 up, kept in 48 bits): the
+// number a kernel fault line names. Read in their sources, not seen in a
+// run: the lines say addresses in 48 bits.
+//
+// In rings of fixed size written without a lock (a slot is a few stores):
+// one of the buffers made, one of those retired and dropped (many more),
+// one of title memory (more still: only its last moments are there).
+
+/// What a range is, as its maker said; the more particular of two said of
+/// the same buffer stands (the later in this order).
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub(crate) enum RangeKind {
+    /// Known only from its retirement.
+    Other,
+    /// A buffer on a heap the processor writes ([`Host::upload_buffer`]:
+    /// what is sent to the card, lists' own memory, remap tables).
+    Upload,
+    /// `crate::hwrt`'s buffers on the card and on the processor's heaps not
+    /// named below.
+    Card,
+    Cpu,
+    StructureBlock,
+    Structure,
+    Table,
+    Marks,
+    Lease,
+    LeaseInputs,
+    /// Title memory, by its title address ([`range_um`]).
+    Title,
+}
+
+impl RangeKind {
+    const ALL: [RangeKind; 11] = {
+        use RangeKind::*;
+        [Other, Upload, Card, Cpu, StructureBlock, Structure, Table, Marks, Lease, LeaseInputs, Title]
+    };
+
+    fn name(self) -> &'static str {
+        match self {
+            RangeKind::Other => "a buffer not noted when made",
+            RangeKind::Upload => "upload buffer",
+            RangeKind::Card => "hardware RT buffer on the card",
+            RangeKind::Cpu => "hardware RT buffer on a processor's heap",
+            RangeKind::StructureBlock => "block of structures",
+            RangeKind::Structure => "structure's own buffer",
+            RangeKind::Table => "remap table",
+            RangeKind::Marks => "marks",
+            RangeKind::Lease => "build memory",
+            RangeKind::LeaseInputs => "build memory kept for inputs",
+            RangeKind::Title => "title memory",
+        }
+    }
+}
+
+/// What happened to a range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
+enum RangeWhat {
+    Made,
+    Retired,
+    Dropped,
+    Shown,
+    Hidden,
+}
+
+impl RangeWhat {
+    const ALL: [RangeWhat; 5] = [RangeWhat::Made, RangeWhat::Retired, RangeWhat::Dropped, RangeWhat::Shown, RangeWhat::Hidden];
+}
+
+/// One thing that happened to a range: `seq` its place among all of them
+/// (from 1), `us` when ([`now_us`]), `submission` the newest begun then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RangeEvent {
+    seq: u64,
+    base: u64,
+    len: u64,
+    kind: RangeKind,
+    what: RangeWhat,
+    us: u64,
+    submission: u64,
+}
+
+/// The last `N` [`RangeEvent`]s pushed, written without a lock: a slot is
+/// its event's place (0 while it is written), base, length, kind and what,
+/// time and submission.
+struct RangeRing<const N: usize> {
+    pushed: std::sync::atomic::AtomicU64,
+    slots: [[std::sync::atomic::AtomicU64; 6]; N],
+}
+
+impl<const N: usize> RangeRing<N> {
+    const fn new() -> Self {
+        Self {
+            pushed: std::sync::atomic::AtomicU64::new(0),
+            slots: [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; N],
+        }
+    }
+
+    fn push(&self, e: RangeEvent) {
+        let slot = &self.slots[(self.pushed.fetch_add(1, Ordering::Relaxed) % N as u64) as usize];
+        slot[0].store(0, Ordering::Relaxed);
+        slot[1].store(e.base, Ordering::Relaxed);
+        slot[2].store(e.len, Ordering::Relaxed);
+        slot[3].store(e.kind as u64 | (e.what as u64) << 8, Ordering::Relaxed);
+        slot[4].store(e.us, Ordering::Relaxed);
+        slot[5].store(e.submission, Ordering::Relaxed);
+        slot[0].store(e.seq, Ordering::Release);
+    }
+
+    /// The events it holds, oldest first, and how many older ones it lost
+    /// to its size. (One being written while it is read is left out.)
+    fn read(&self) -> (Vec<RangeEvent>, u64) {
+        let mut events = Vec::new();
+        for slot in &self.slots {
+            let seq = slot[0].load(Ordering::Acquire);
+            let word = |i: usize| slot[i].load(Ordering::Relaxed);
+            let (base, len, kinds, us, submission) = (word(1), word(2), word(3), word(4), word(5));
+            let (kind, what) = (RangeKind::ALL.get(kinds as usize & 0xff), RangeWhat::ALL.get(kinds as usize >> 8));
+            if let (Some(&kind), Some(&what)) = (kind, what)
+                && seq != 0
+                && slot[0].load(Ordering::Acquire) == seq
+            {
+                events.push(RangeEvent { seq, base, len, kind, what, us, submission });
+            }
+        }
+        events.sort_unstable_by_key(|e| e.seq);
+        (events, self.pushed.load(Ordering::Relaxed).saturating_sub(N as u64))
+    }
+}
+
+/// The buffers made (few: the oldest alive should still be there), those
+/// retired and dropped, and title memory shown and hidden.
+static RANGE_MADE: RangeRing<8192> = RangeRing::new();
+static RANGE_FLOW: RangeRing<32768> = RangeRing::new();
+static RANGE_UM: RangeRing<4096> = RangeRing::new();
+/// [`RangeEvent::seq`] of the last one.
+static RANGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn range_note<const N: usize>(ring: &RangeRing<N>, kind: RangeKind, what: RangeWhat, base: u64, len: u64) {
+    if base == 0 || len == 0 {
+        return;
+    }
+    let seq = RANGE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    ring.push(RangeEvent { seq, base, len, kind, what, us: now_us(), submission: STARTED.load(Ordering::Relaxed) });
+}
+
+/// [`range_note`] of a buffer, by its address and width (a texture has no
+/// address: nothing noted).
+fn range_of<const N: usize>(ring: &RangeRing<N>, kind: RangeKind, what: RangeWhat, buffer: &ID3D12Resource) {
+    // SAFETY: plain queries of a live resource.
+    let (base, desc) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc()) };
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        range_note(ring, kind, what, base, desc.Width);
+    }
+}
+
+/// `buffer` was made, or is now known to be of `kind`.
+pub(crate) fn range_made(kind: RangeKind, buffer: &ID3D12Resource) {
+    range_of(&RANGE_MADE, kind, RangeWhat::Made, buffer);
+    ledger::made_kind(kind, buffer);
+}
+
+/// Title memory `[at, at + len)` was shown to the card and the title, or
+/// hidden from them (`crate::um`).
+pub(crate) fn range_um(at: usize, len: usize, shown: bool) {
+    let what = if shown { RangeWhat::Shown } else { RangeWhat::Hidden };
+    range_note(&RANGE_UM, RangeKind::Title, what, at as u64, len as u64);
+}
+
+/// The ranges `events` (oldest first) tell of, one a line: those not
+/// dropped, by address, then the last `gone_most` dropped, by address.
+/// How many of each. `now`: [`now_us`].
+fn range_lines(events: &[RangeEvent], now: u64, gone_most: usize) -> (Vec<String>, usize, usize) {
+    #[derive(Clone, Copy)]
+    struct Span {
+        base: u64,
+        len: u64,
+        kind: RangeKind,
+        at: [Option<(u64, u64)>; 3],
+    }
+    let mut alive = std::collections::BTreeMap::<u64, Span>::new();
+    let mut gone = Vec::new();
+    for e in events {
+        let when = Some((e.us, e.submission));
+        let new = Span { base: e.base, len: e.len, kind: e.kind, at: [None; 3] };
+        match e.what {
+            RangeWhat::Made => match alive.get_mut(&e.base) {
+                // (Said again by a maker that knows more of it.)
+                Some(span) if span.len == e.len && span.at[1].is_none() => {
+                    if e.kind > span.kind {
+                        span.kind = e.kind;
+                    }
+                }
+                // (Another: what was not seen dropped where it lies is
+                // gone, two buffers alive never sharing an address.)
+                _ => {
+                    let end = e.base + e.len;
+                    let under: Vec<u64> =
+                        alive.range(..end).rev().take_while(|(_, s)| s.base + s.len > e.base).map(|(&b, _)| b).collect();
+                    gone.extend(under.iter().rev().filter_map(|b| alive.remove(b)));
+                    alive.insert(e.base, Span { at: [when, None, None], ..new });
+                }
+            },
+            RangeWhat::Retired => alive.entry(e.base).or_insert(new).at[1] = when,
+            RangeWhat::Dropped => {
+                let mut span = alive.remove(&e.base).unwrap_or(new);
+                span.at[2] = when;
+                gone.push(span);
+            }
+            RangeWhat::Shown | RangeWhat::Hidden => {}
+        }
+    }
+    let mut last = gone.split_off(gone.len().saturating_sub(gone_most));
+    last.sort_by_key(|span| span.base);
+    let line = |span: &Span| {
+        use std::fmt::Write;
+        // (As the kernel says them: 48 bits.)
+        let at = |va: u64| va & 0xFFFF_FFFF_FFFF;
+        let mut text = format!("{:012x}-{:012x} {}", at(span.base), at(span.base + span.len), span.kind.name());
+        for (what, when) in ["made", "retired", "dropped"].into_iter().zip(span.at) {
+            if let Some((us, submission)) = when {
+                let ms = now.saturating_sub(us) as f64 / 1000.0;
+                let _ = write!(text, "; {what} {ms:.1} ms before (submission {submission})");
+            }
+        }
+        text
+    };
+    let lines = alive.values().map(line).chain(last.iter().map(line)).collect();
+    (lines, alive.len(), last.len())
+}
+
+/// The last moments of title memory, one event a line by title address:
+/// `card` gives a title address's on the card (0: none).
+fn range_um_lines(events: &[RangeEvent], now: u64, card: impl Fn(u64) -> u64) -> Vec<String> {
+    let mut events: Vec<&RangeEvent> = events.iter().collect();
+    events.sort_by_key(|e| (e.base, e.seq));
+    events
+        .into_iter()
+        .map(|e| {
+            let on_card = match card(e.base) & 0xFFFF_FFFF_FFFF {
+                0 => "no place on the card".to_owned(),
+                at => format!("on the card {:012x}-{:012x}", at, at + e.len),
+            };
+            format!(
+                "{:x}-{:x} {on_card} {} {:.1} ms before (submission {})",
+                e.base,
+                e.base + e.len,
+                if e.what == RangeWhat::Shown { "shown" } else { "hidden" },
+                now.saturating_sub(e.us) as f64 / 1000.0,
+                e.submission,
+            )
+        })
+        .collect()
+}
+
+/// How many dropped ranges [`removal_ranges`] says.
+const RANGES_GONE_MOST: usize = 1024;
+
+/// The card addresses of our buffers and the last moments of title memory,
+/// for the log when the host device went.
+fn removal_ranges() -> [String; 2] {
+    let now = now_us();
+    let ((made, made_lost), (flow, flow_lost), (um, um_lost)) = (RANGE_MADE.read(), RANGE_FLOW.read(), RANGE_UM.read());
+    let mut events = made;
+    events.extend(flow);
+    events.sort_unstable_by_key(|e| e.seq);
+    let (lines, alive, gone) = range_lines(&events, now, RANGES_GONE_MOST);
+    let buffers = format!(
+        "card addresses of our buffers when the host device went (a buffer's D3D12 address, in 48 bits as a kernel \
+         fault names it; noted for upload buffers, hardware RT's buffers and what is retired as a resource: textures \
+         and their blocks have no address here), one a line by address: {alive} not dropped, then the last {gone} \
+         dropped (\"dropped\" is our retired reference let go: a list or the layer under us may hold another; one \
+         with no drop said had another made over its addresses); older \
+         events lost to the rings' sizes: {made_lost} of buffers made, {flow_lost} of retirements and drops\n  {}",
+        lines.join("\n  "),
+    );
+    let um_lines = range_um_lines(&um, now, crate::um::card_address);
+    let title = format!(
+        "title memory shown to and hidden from the card and the title, the last {} times ({um_lost} older ones lost \
+         to the ring's size), one a line by title address, with its place on the card as the mirrors stand now\n  {}",
+        um_lines.len(),
+        um_lines.join("\n  "),
+    );
+    [buffers, title]
 }
 
 /// Objects let go ([`retire`]) since the start.
@@ -636,6 +946,9 @@ pub(crate) fn log_removal_context() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         tracing::error!("when the host device went: {}", removal_context());
+        for ranges in removal_ranges() {
+            tracing::error!("{ranges}");
+        }
         if dred_any() {
             let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
             tracing::error!(
@@ -1133,6 +1446,100 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    use super::{RangeEvent, RangeKind, RangeRing, RangeWhat};
+
+    /// The `seq`th thing to happen to a range, at `seq` ms, in submission
+    /// ten times that.
+    fn range_event(seq: u64, what: RangeWhat, kind: RangeKind, base: u64, len: u64) -> RangeEvent {
+        RangeEvent { seq, base, len, kind, what, us: seq * 1_000, submission: seq * 10 }
+    }
+
+    #[test]
+    fn the_ring_of_ranges_holds_the_last_in_their_order_and_tells_how_many_it_lost() {
+        let ring = RangeRing::<4>::new();
+        assert_eq!(ring.read(), (Vec::new(), 0));
+        let events: Vec<RangeEvent> = (1..=6)
+            .map(|seq| {
+                let what = if seq % 2 == 0 { RangeWhat::Dropped } else { RangeWhat::Made };
+                range_event(seq, what, RangeKind::ALL[seq as usize], seq << 20, 0x100 + seq)
+            })
+            .collect();
+        for e in &events[..3] {
+            ring.push(*e);
+        }
+        assert_eq!(ring.read(), (events[..3].to_vec(), 0));
+        for e in &events[3..] {
+            ring.push(*e);
+        }
+        assert_eq!(ring.read(), (events[2..].to_vec(), 2), "the last four, oldest first");
+        // Two threads that overtook each other: by their place, not by slot.
+        ring.push(range_event(8, RangeWhat::Shown, RangeKind::Title, 0x9000, 1));
+        ring.push(range_event(7, RangeWhat::Hidden, RangeKind::Title, 0x8000, 1));
+        let (held, lost) = ring.read();
+        assert_eq!((held.iter().map(|e| e.seq).collect::<Vec<_>>(), lost), (vec![5, 6, 7, 8], 4));
+        assert_eq!((held[2].what, held[2].base, held[3].what), (RangeWhat::Hidden, 0x8000, RangeWhat::Shown));
+    }
+
+    /// The lines of a device gone: each buffer once with all that was seen
+    /// of it, those not dropped by address, then the last dropped.
+    #[test]
+    fn the_ranges_said_are_the_buffers_alive_by_address_then_the_last_dropped() {
+        use RangeKind::*;
+        use RangeWhat::*;
+        let events = [
+            range_event(1, Made, StructureBlock, 0x8000_1000_0000, 64 << 20),
+            // Made as an upload buffer, then said to be a remap table;
+            // retired and dropped.
+            range_event(2, Made, Upload, 0x8000_2000_0000, 0x1_0000),
+            range_event(3, Made, Table, 0x8000_2000_0000, 0x1_0000),
+            range_event(4, Retired, Other, 0x8000_2000_0000, 0x1_0000),
+            range_event(5, Dropped, Other, 0x8000_2000_0000, 0x1_0000),
+            // Never seen made.
+            range_event(6, Retired, Other, 0x8000_3000_0000, 0x1000),
+            // Not seen dropped, and another made over half of it.
+            range_event(7, Made, Upload, 0x8000_4000_0000, 0x2000),
+            range_event(8, Made, Card, 0x8000_4000_1000, 0x1000),
+            // An address with the bits above 48 set: said as the kernel's.
+            range_event(9, Made, Lease, 0xFFFF_8000_5000_0000, 0x100),
+        ];
+        let (lines, alive, gone) = super::range_lines(&events, 10_000, 8);
+        assert_eq!((alive, gone), (4, 2));
+        assert_eq!(
+            lines,
+            [
+                "800010000000-800014000000 block of structures; made 9.0 ms before (submission 10)",
+                "800030000000-800030001000 a buffer not noted when made; retired 4.0 ms before (submission 60)",
+                "800040001000-800040002000 hardware RT buffer on the card; made 2.0 ms before (submission 80)",
+                "800050000000-800050000100 build memory; made 1.0 ms before (submission 90)",
+                "800020000000-800020010000 remap table; made 8.0 ms before (submission 20); retired 6.0 ms before \
+                 (submission 40); dropped 5.0 ms before (submission 50)",
+                "800040000000-800040002000 upload buffer; made 3.0 ms before (submission 70)",
+            ]
+        );
+        // Only so many of the dropped: the last to go.
+        let (lines, alive, gone) = super::range_lines(&events, 10_000, 1);
+        assert_eq!((alive, gone, lines.len()), (4, 1, 5));
+        assert!(lines[4].starts_with("800040000000-800040002000 upload buffer"));
+    }
+
+    #[test]
+    fn title_memory_s_last_moments_are_said_by_title_address_with_their_place_on_the_card() {
+        let events = [
+            range_event(1, RangeWhat::Shown, RangeKind::Title, 0x1_0000_0000, 0x1_0000),
+            range_event(2, RangeWhat::Shown, RangeKind::Title, 0x9000, 0x1000),
+            range_event(3, RangeWhat::Hidden, RangeKind::Title, 0x1_0000_0000, 0x1_0000),
+        ];
+        let card = |at: u64| if at >= 0x1_0000_0000 { 0xFFFF_8000_0000_0000 + (at - 0x1_0000_0000) } else { 0 };
+        assert_eq!(
+            super::range_um_lines(&events, 10_000, card),
+            [
+                "9000-a000 no place on the card shown 8.0 ms before (submission 20)",
+                "100000000-100010000 on the card 800000000000-800000010000 shown 9.0 ms before (submission 10)",
+                "100000000-100010000 on the card 800000000000-800000010000 hidden 7.0 ms before (submission 30)",
+            ]
+        );
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -2249,14 +2656,20 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
 struct Counted {
     /// Not reset since it was made.
     fresh: std::sync::atomic::AtomicBool,
+    /// The list's number in the shared memory ledger ([`ledger`]).
+    id: u64,
 }
 
 impl Counted {
     fn new() -> Counted {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         ALIVE[0].fetch_add(1, Ordering::Relaxed);
         LISTS[3].fetch_add(1, Ordering::Relaxed);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        ledger::list_made(id);
         Counted {
             fresh: std::sync::atomic::AtomicBool::new(true),
+            id,
         }
     }
 
@@ -2277,6 +2690,7 @@ impl Drop for Counted {
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
         LISTS_GONE.fetch_add(1, Ordering::Relaxed);
         self.used();
+        ledger::list_gone(self.id);
     }
 }
 
@@ -3788,6 +4202,7 @@ pub(crate) mod awake;
 pub(crate) mod image_fence;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
+pub(crate) mod ledger;
 pub mod node_test;
 mod panel;
 mod place;
@@ -4725,7 +5140,9 @@ impl Host {
         let mut pooled = Vec::new();
         // Hardware RT compactions decided at this card point: after every
         // list submitted before, before the first list's steps
-        // (`crate::hwrt::interlude`).
+        // (`crate::hwrt::interlude`). Before them, the structures the title
+        // wrote another over go (`VICTORY_HW_RT_REUSE`).
+        crate::hwrt::reuse_step();
         if let Some(interlude) = hwrt_interlude(&mut pooled) {
             lists.push(Some(interlude));
         }
@@ -5346,6 +5763,7 @@ impl HostList {
             (if fresh { Ok(()) } else { allocator.0.Reset() })
                 .and_then(|()| self.list.Reset(&allocator.0, None))
         };
+        ledger::list_reset(self._alive.id, allocator.1);
         drop(allocator);
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -7703,6 +8121,11 @@ impl Host {
                 &mut buffer,
             )
         };
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            ledger::made(ledger::Maker::ReadBack, b);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -7781,6 +8204,14 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "an upload buffer".into());
+        }
+        // (For a page fault's address; with the retirements, being many.)
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            range_of(&RANGE_FLOW, RangeKind::Upload, RangeWhat::Made, b);
+            let maker = if host_stage { ledger::Maker::Staging } else { ledger::Maker::Upload };
+            ledger::made(maker, b);
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -8941,6 +9372,9 @@ impl Host {
             shared[2] >> 20,
             shared[3] >> 20
         );
+        if ledger::on() {
+            tracing::info!("{}", ledger::line(self, shared[1]));
+        }
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading
@@ -8994,6 +9428,11 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a shared buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            ledger::made(ledger::Maker::Shared, b);
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),

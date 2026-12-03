@@ -2787,6 +2787,30 @@ pub(crate) fn census() -> [u64; 10] {
     count
 }
 
+/// For the page residency's census (`crate::um::line`): where the title
+/// memory of each texture the host renders to or writes lies (not
+/// [`fills`]), as (address, bytes). Nothing reads that memory for the
+/// texture: its contents are on the host alone.
+///
+/// Locks: the table of textures alone, let go on return (no host copy's
+/// lock, so no order with one).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn host_written_memory() -> Vec<(usize, usize)> {
+    let all = textures();
+    all.iter()
+        .filter_map(|&at| {
+            // SAFETY: as in `let_go_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            (!fills(&r.desc)).then(|| {
+                (
+                    r.data() as usize,
+                    footprint(&r.desc).map_or(0, |f| f.size) as usize,
+                )
+            })
+        })
+        .collect()
+}
+
 /// Host textures alive (the title's and the twins) and the bytes the host
 /// gives them, for the memory line.
 #[cfg(windows)]
