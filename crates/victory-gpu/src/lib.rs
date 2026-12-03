@@ -55,6 +55,8 @@ mod jobs;
 mod lightprobe;
 pub(crate) mod list;
 #[cfg(windows)]
+pub mod live;
+#[cfg(windows)]
 mod material_demand;
 #[cfg(windows)]
 mod memory;
