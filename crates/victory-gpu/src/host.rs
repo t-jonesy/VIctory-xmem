@@ -321,6 +321,21 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// `VICTORY_SWEEP_SETTLE=1`: with submissions sent ahead, the sweep waits for
+/// a moment with nothing in the air, made by draining the card every 1.5 s
+/// (the old way). Off: it runs behind flights, as all it lets go of is
+/// retired.
+fn sweep_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SWEEP_SETTLE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("the sweep drains the card behind flights (VICTORY_SWEEP_SETTLE=1)");
+        }
+        on
+    })
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -4449,9 +4464,20 @@ impl Host {
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if !sweep_settles() {
+            // Behind flights as well: all the sweep lets go of goes by
+            // `retire` (shadow windows, host copies, the pools' blocks), which
+            // waits for every submission begun or in the line to finish, and
+            // a staging buffer goes only when no list holds it. Nothing it
+            // frees can be read by a flight, so no moment with nothing in
+            // the air is needed (`sweep` keeps itself to once a second).
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
+            // with nothing in the air: one is made for the sweep
+            // (`VICTORY_SWEEP_SETTLE=1`). The card drains: 42 ms of waiting
+            // every 1.5 s at 30 fps with frame generation (dec3 run).
             self.settle(WHY_SYNC);
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
