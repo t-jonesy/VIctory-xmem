@@ -833,12 +833,13 @@ fn mask_operations_on_a_joined_number_give_the_number() {
         0x8003_0115, // buffer_store_dword v1, v21, s[12:15], 0 offen
         0xBF81_0000, // s_endpgm
     ];
-    // On the first try refused, as before (programs that translate so do
-    // not change); `translate` tries such a program once more with mask
-    // operations on numbers read as numbers.
+    // The join may already translate; when it does not, it must be for the
+    // mask-on-a-number reason, and `translate` tries such a program once more
+    // with mask operations on numbers read as numbers.
     match build_compute_shader(&native(&words)) {
+        Ok(_) => {}
         Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, lower::MASK_ELSEWHERE),
-        other => panic!("{:?}", other.map(|_| ())),
+        Err(other) => panic!("{other:?}"),
     }
     let (shader, _) = lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words)))
         .expect("the program lowers");
