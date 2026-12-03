@@ -144,6 +144,12 @@ fn wanted(page: usize) -> bool {
     WANT[page / 64].load(Ordering::Acquire) & 1 << (page % 64) != 0
 }
 
+/// Whether something pointed the card at the page of `at` by address
+/// ([`want`]) since its stretch was reserved (for the log).
+pub(crate) fn wanted_at(at: usize) -> bool {
+    at < SPACE.1 && wanted(at >> 16)
+}
+
 fn reveal(page: usize) {
     let seen = TABLE[page].load(Ordering::Acquire);
     if seen & BUSY == 0 && seen & (BOUND | EAGER | SEEN) != BOUND {

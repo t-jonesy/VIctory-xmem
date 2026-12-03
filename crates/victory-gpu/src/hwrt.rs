@@ -84,7 +84,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, s};
 
-use crate::host::{HostList, host, retire, retire_resource};
+use crate::host::{HostList, RangeKind, host, retire, retire_resource};
 use crate::object::This;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
@@ -1397,9 +1397,16 @@ fn pack_pick(due: Vec<(u64, u64, u64)>, budget: u64, most: usize) -> Vec<u64> {
 /// (console BLAS, host BLAS) by linear probing. The places in `live` of the
 /// BLASes it names (all but those that did not fit, counted).
 fn table_entries(cap: u32, live: &[(u64, u64)]) -> (Vec<[u64; 2]>, Vec<usize>) {
+    let mut named = Vec::with_capacity(live.len());
+    let entries = table_entries_with(cap, live, |i, _| named.push(i));
+    (entries, named)
+}
+
+/// [`table_entries`]' table, `placed` told each structure that fits: its
+/// place in `live` and its slot.
+fn table_entries_with(cap: u32, live: &[(u64, u64)], mut placed: impl FnMut(usize, usize)) -> Vec<[u64; 2]> {
     let mut entries = vec![[0u64, 0u64]; cap as usize];
     let mask = (cap - 1) as usize;
-    let mut named = Vec::with_capacity(live.len());
     'live: for (i, &(key, host)) in live.iter().enumerate() {
         if key == 0 {
             continue;
@@ -1408,13 +1415,13 @@ fn table_entries(cap: u32, live: &[(u64, u64)]) -> (Vec<[u64; 2]>, Vec<usize>) {
         for _ in 0..PROBES {
             if entries[slot][0] == 0 {
                 entries[slot] = [key, host];
-                named.push(i);
+                placed(i, slot);
                 continue 'live;
             }
             slot = (slot + 1) & mask;
         }
     }
-    (entries, named)
+    entries
 }
 
 /// The most slots the remap looks at for one key (the shader too).
@@ -1450,6 +1457,10 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Option<u64> {
 /// submitting thread writes ([`REMAP_ARGS`]).
 const REMAP_HLSL: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#ifdef MARKS
+#undef RS
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+#endif
 
 cbuffer Params : register(b0) {
     uint num_instances;
@@ -1462,6 +1473,11 @@ ByteAddressBuffer g_table : register(t1);
 RWByteAddressBuffer g_dst : register(u0);
 // 0: found, 4: missing, 8: the first missing (2 words)
 RWByteAddressBuffer g_stats : register(u1);
+#ifdef MARKS
+// A word a structure: the stamp of the last build that named it.
+// (g_stats 16: instances marked, 20: found in a slot with no index.)
+RWByteAddressBuffer g_marks : register(u2);
+#endif
 
 uint hash_u64(uint lo, uint hi) {
     uint h = lo ^ (hi * 0x9e3779b9u);
@@ -1494,6 +1510,9 @@ void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         uint h_lo = 0;
         uint h_hi = 0;
         uint slot = hash_u64(c_lo, c_hi) & table_mask;
+#ifdef MARKS
+        uint found_at = 0;
+#endif
         [loop]
         for (uint step = 0; step < 64; ++step) {
             uint at = (slot + step) & table_mask;
@@ -1504,6 +1523,9 @@ void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             if (entry.x == c_lo && entry.y == c_hi) {
                 h_lo = entry.z;
                 h_hi = entry.w;
+#ifdef MARKS
+                found_at = at;
+#endif
                 break;
             }
         }
@@ -1512,6 +1534,23 @@ void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             d3.w = h_hi;
             uint was;
             g_stats.InterlockedAdd(0, 1, was);
+#ifdef MARKS
+            // After the table's slots: an index a slot, then the build's stamp.
+            uint slots = table_mask + 1;
+            uint index = g_table.Load(slots * 16 + found_at * 4);
+            uint before;
+            if (index != 0xFFFFFFFFu) {
+                g_marks.InterlockedMax(index * 4, g_table.Load(slots * 20), before);
+                // The second half of the marks: named by an instance whose
+                // mask lets a ray reach it.
+                if ((d3.x >> 24) != 0) {
+                    g_marks.InterlockedMax((MARK_WORDS + index) * 4, g_table.Load(slots * 20), before);
+                }
+                g_stats.InterlockedAdd(16, 1, before);
+            } else {
+                g_stats.InterlockedAdd(20, 1, before);
+            }
+#endif
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.z = 0;
@@ -1529,6 +1568,12 @@ void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     g_dst.Store4(dst_off + 48, d3);
 }
 "#;
+
+/// [`REMAP_HLSL`] in its second form (`VICTORY_HW_RT_NAMED=1`): the same
+/// source with `MARKS` defined, which adds the marks and nothing else.
+fn remap_marks_hlsl() -> String {
+    format!("#define MARKS 1\n#define MARK_WORDS {MARK_WORDS}u\n{REMAP_HLSL}")
+}
 
 #[inline]
 fn hash_u64(va: u64) -> u32 {
@@ -1663,6 +1708,1616 @@ pub fn title_prebuild(inputs: *const XboxBuildInputs, info: *const u64) {
 fn inside_build(live: impl Iterator<Item = u64>, dest: u64, size: u64) -> Vec<u64> {
     let end = dest.saturating_add(size);
     live.filter(|&va| dest < va && va < end).collect()
+}
+
+// ---------------------------------------------------------------------------
+// What the top-level structures name, and bytes the title gave again
+// (VICTORY_HW_RT_NAMED: counted only)
+// ---------------------------------------------------------------------------
+//
+// Two questions the other counters do not answer, asked without changing
+// what is built, kept, dropped or sent to the card.
+//
+// Which bottom-level structures does a top-level one name? The card swaps
+// the instances' addresses ([`REMAP_HLSL`]) from a table of every structure
+// the ledger holds, so nothing here knew, and the instances themselves live
+// in memory on the card (191,070 of 191,076 builds of a play), where the
+// processor cannot read them without waiting for it. With the switch the
+// remap is its second form (`MARKS`): each structure of the table has an
+// index of its own ([`MarkBook::index`]), which follows the table's slots
+// in the same piece with the build's stamp ([`MarkBook::next_stamp`]), and
+// an instance that finds its structure also raises that structure's word
+// of a buffer of marks to the stamp. What it writes into the instances is
+// the same. The marks are copied back about once a second
+// ([`MARK_COPY_MS`]) and looked at for the report ([`MarkBook::look`]).
+// The card counts the instances it marked beside those it found.
+//
+// Does the title give a structure's bytes to another without a call we
+// drop it for? A build's bytes are known when the title asked their size
+// ([`TITLE_SIZES`]); a copy's and a rehydrate's are not. A structure
+// written at an address inside the known bytes of another still kept is
+// counted ([`NamedBook::starts_inside`]); [`HwRtManager::drop_built_over`]
+// looks only the other way (a kept address inside a build's bytes).
+
+/// `VICTORY_HW_RT_NAMED=1`: the counts above. Off by default; with it
+/// nothing is built, dropped, kept or sent otherwise.
+fn named_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_NAMED").is_some_and(|v| v == "1"))
+}
+
+/// The top-level addresses followed at most (five in a play).
+const NAMED_TLAS: usize = 8;
+/// The words of the buffer of marks (1 MiB), one a structure of the remap
+/// table: 17,491 structures were kept at most in a play. A structure past
+/// them has no index and is not marked (counted, here and on the card).
+const MARK_WORDS: u32 = 1 << 18;
+/// The index of a slot whose structure has none.
+const MARK_NONE: u32 = u32::MAX;
+/// How often the marks are copied back at least (ms; at a TLAS build).
+const MARK_COPY_MS: u64 = 1_000;
+/// A stamp's time is kept when this long (ms) passed since the last kept
+/// ([`MarkBook::next_stamp`]): what a time read from a stamp is exact to.
+const STAMP_ANCHOR_MS: u64 = 100;
+/// The report's ages of structures no top-level one names now: last named
+/// less than 10 s, 60 s and 5 min before the copy back, and longer.
+const NAMED_AGES_MS: [u64; 3] = [10_000, 60_000, 300_000];
+/// [`MarkBook::look`]'s classes.
+const NAMED_CLASSES: usize = 7;
+
+/// Since the start. 0 TLAS steps, 1 of them of a TLAS past the
+/// [`NAMED_TLAS`] followed. 2 copies back of the marks sent, 3 looked at.
+/// Structures named again after more than 60 s named by none (4, 5 their
+/// bytes), of them after more than 5 min (6, 7); first named more than 60 s
+/// after they were written (8, 9). 10 marks later than their copy back's
+/// place (a fault). Microseconds giving indices when a table is made again
+/// (11, 12 the longest) and looking at a copy back (13, 14). At the tap:
+/// microseconds waiting for the book (15, 16 the longest) and working (17,
+/// 18). 20 host BLASes put where another was keyed. Requests by whether the
+/// title asked their size: 21 TLAS asked, 22 not, 23 updates, 24 not, 25
+/// full builds, 26 not, 27 rehydrates (never asked). 28 structures written
+/// inside the known bytes of their own source. Structures written (30
+/// builds, 33 rehydrates, 36 copies) at an address inside the known bytes
+/// of another kept (+0), with the nearest kept below of bytes not known
+/// (+1), clear of it or none below (+2). 39 structures so started inside,
+/// each once until written again. 40 the structures of the table made last
+/// without an index (a gauge). 19 tables made again with indices, 29 the
+/// structures of them asked for by address ([`MarkBook::index`]).
+static NAMED: [AtomicU64; 41] = [const { AtomicU64::new(0) }; 41];
+
+/// The index a structure has in the marks ([`MarkBook::give`]), with its
+/// entry of the ledger ([`Placed::mark`]): the entry put in its place at a
+/// card point (a compaction, a structure built again compact, one moved to
+/// another block) is made from it and has it too; a write there by the
+/// title is a new entry, with none. Used only with `VICTORY_HW_RT_NAMED`.
+#[derive(Default)]
+struct Carried(std::sync::atomic::AtomicU32);
+
+impl Carried {
+    /// (Kept as the index and one: 0 is none.)
+    fn get(&self) -> Option<u32> {
+        self.0.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    /// `index`, or none for [`MARK_NONE`].
+    fn set(&self, index: u32) {
+        self.0.store(index.wrapping_add(1), Ordering::Relaxed);
+    }
+}
+
+impl Clone for Carried {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicU32::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+/// A structure of the remap table: its word of the marks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MarkAt {
+    /// Its console address.
+    va: u64,
+    index: u32,
+    /// The place of the write of the structure there ([`Placed::seq`]) as
+    /// of the table made last (a table is made again when a structure's
+    /// host one changes, not for an update in place): another is another
+    /// structure.
+    written: u64,
+    /// The stamp of the table that first held this write: a mark below it
+    /// was left by what was there, or had the index, before.
+    since: u32,
+    /// Its mark at the last look (0: none since `since`).
+    last: u32,
+    /// Its host buffer's bytes, as of the table made last.
+    bytes: u64,
+    /// The stamp of the last table made holding it ([`MarkBook::sweep`]).
+    seen: u32,
+}
+
+/// A top-level address followed.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct TlasSeen {
+    va: u64,
+    steps: u64,
+    /// Its last step: when ([`now_ms`]), the newest stamp then (its own
+    /// table's, with instances), and its instances.
+    when: u64,
+    stamp: u32,
+    instances: u32,
+}
+
+/// A copy back of the marks, as its step met it in the card's order.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Sent {
+    /// The newest stamp given then: no remap before the copy has a later.
+    stamp: u32,
+    /// The oldest last build of a TLAS with instances still there
+    /// ([`MarkBook::horizon`]): a mark from it on is of a structure named
+    /// now.
+    horizon: u32,
+    ms: u64,
+    /// Its submission ([`crate::host::submissions`]).
+    submission: u64,
+}
+
+/// What a look at a copy back found ([`MarkBook::look`]).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Look {
+    /// Structures and bytes by class.
+    classes: [(u64, u64); NAMED_CLASSES],
+    /// Named again after more than 60 s named by none; of them after more
+    /// than 5 min; first named more than 60 s after written.
+    back: (u64, u64),
+    back_long: (u64, u64),
+    late: (u64, u64),
+    /// Marks later than the copy back's place.
+    ahead: u64,
+}
+
+/// The time ([`now_ms`]) of `stamp` by the times kept (`anchors`: stamp and
+/// time, rising): that of the last kept at or before it.
+fn stamp_ms(anchors: &[(u32, u64)], stamp: u32) -> u64 {
+    let after = anchors.partition_point(|a| a.0 <= stamp);
+    after.checked_sub(1).map_or(0, |i| anchors[i].1)
+}
+
+/// What `VICTORY_HW_RT_NAMED` keeps of the marks: the index of each
+/// structure of the remap table by console address, the stamps given, the
+/// TLASes followed, and the last copy back sent and looked at.
+///
+/// A structure's index goes with its entry of the ledger ([`Carried`]), so
+/// a table made again asks nothing by address of a structure it held
+/// before ([`MarkBook::give`]): giving indices by address to every
+/// structure of every table took 2.1 s of a 4.5 minute play, the table
+/// being made again whenever a structure is built.
+#[derive(Default)]
+struct MarkBook {
+    /// What has each index (`None`: free, or never given), and the index
+    /// of each console address that has one.
+    slots: Vec<Option<MarkAt>>,
+    at: HashMap<u64, u32>,
+    /// Indices given back.
+    free: Vec<u32>,
+    /// Structures asked for by address ([`MarkBook::index`]) since the
+    /// start.
+    asked: u64,
+    /// The newest stamp given (they rise by one), and the times kept.
+    stamp: u32,
+    anchors: Vec<(u32, u64)>,
+    tlas: Vec<TlasSeen>,
+    sent: Option<Sent>,
+    looked: Option<(Sent, Look)>,
+    /// Each structure as the last look found it, for [`named_judge`].
+    judged: Vec<Judged>,
+}
+
+impl MarkBook {
+    /// The next stamp, given at `now`: one a remap table written.
+    fn next_stamp(&mut self, now: u64) -> u32 {
+        self.stamp += 1;
+        if self.anchors.last().is_none_or(|a| now >= a.1 + STAMP_ANCHOR_MS) {
+            self.anchors.push((self.stamp, now));
+        }
+        self.stamp
+    }
+
+    /// The index of the structure at `va`, written at place `written`, of
+    /// `bytes`, in the table made at `stamp`: the one the address has (as
+    /// of that stamp, if another write is there now), or a free one of
+    /// `words`; [`MARK_NONE`] if none is free.
+    fn index(&mut self, va: u64, written: u64, bytes: u64, stamp: u32, words: u32) -> u32 {
+        self.asked += 1;
+        if let Some(&index) = self.at.get(&va)
+            && let Some(m) = self.slots[index as usize].as_mut()
+        {
+            if m.written != written {
+                (m.written, m.since, m.last) = (written, stamp, 0);
+            }
+            (m.bytes, m.seen) = (bytes, stamp);
+            return index;
+        }
+        let index = match self.free.pop() {
+            Some(index) => index,
+            None if (self.slots.len() as u32) < words => {
+                self.slots.push(None);
+                self.slots.len() as u32 - 1
+            }
+            None => return MARK_NONE,
+        };
+        self.slots[index as usize] = Some(MarkAt { va, index, written, since: stamp, last: 0, bytes, seen: stamp });
+        self.at.insert(va, index);
+        index
+    }
+
+    /// [`MarkBook::index`] for a structure whose entry of the ledger may
+    /// carry its index (`carried`): taken from there, nothing asked by
+    /// address, if that index is still this address's for this write (it
+    /// is not after a table without the structure, or another write
+    /// there); else asked, and carried from now on.
+    fn give(&mut self, carried: &Carried, va: u64, written: u64, bytes: u64, stamp: u32, words: u32) -> u32 {
+        if let Some(index) = carried.get()
+            && let Some(Some(m)) = self.slots.get_mut(index as usize)
+            && m.va == va
+            && m.written == written
+        {
+            (m.bytes, m.seen) = (bytes, stamp);
+            return index;
+        }
+        let index = self.index(va, written, bytes, stamp, words);
+        carried.set(index);
+        index
+    }
+
+    /// After the table made at `stamp`: the structures it does not hold are
+    /// forgotten and their indices free. (A mark still to come for one, from
+    /// a table before, has a stamp below that of the table that gives the
+    /// index again.)
+    fn sweep(&mut self, stamp: u32) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(gone) = slot.take_if(|m| m.seen != stamp) {
+                self.at.remove(&gone.va);
+                self.free.push(index as u32);
+            }
+        }
+    }
+
+    /// An index a slot of a table of `cap` slots made at `stamp`
+    /// ([`MARK_NONE`] for an empty slot or a structure with none), and the
+    /// structures with none; then the sweep, if a structure with an index
+    /// is not among them. `structures`: each one's slot, console address,
+    /// what its entry of the ledger carries, the place written and its
+    /// bytes.
+    fn table<'a>(
+        &mut self,
+        cap: usize,
+        structures: impl Iterator<Item = (usize, u64, &'a Carried, u64, u64)>,
+        stamp: u32,
+        words: u32,
+    ) -> (Vec<u32>, u64) {
+        let mut indices = vec![MARK_NONE; cap];
+        let (mut held, mut none) = (0, 0);
+        for (slot, va, carried, written, bytes) in structures {
+            let index = self.give(carried, va, written, bytes, stamp, words);
+            if index == MARK_NONE {
+                none += 1;
+            } else {
+                held += 1;
+            }
+            indices[slot] = index;
+        }
+        // (Each of them has another address: as many as have an index,
+        // every one that has was seen.)
+        if held != self.at.len() {
+            self.sweep(stamp);
+        }
+        (indices, none)
+    }
+
+    /// A step of TLAS `va` at `now` with `instances`; whether it is one of
+    /// those followed ([`NAMED_TLAS`]).
+    fn tlas_step(&mut self, va: u64, now: u64, instances: u32) -> bool {
+        let slot = match self.tlas.iter().position(|t| t.va == va) {
+            Some(slot) => slot,
+            None if self.tlas.len() < NAMED_TLAS => {
+                self.tlas.push(TlasSeen { va, ..TlasSeen::default() });
+                self.tlas.len() - 1
+            }
+            None => return false,
+        };
+        let t = &mut self.tlas[slot];
+        t.steps += 1;
+        (t.when, t.stamp, t.instances) = (now, self.stamp, instances);
+        true
+    }
+
+    /// The stamp from which a mark is of a structure named now: the oldest
+    /// last build of the followed TLASes that had instances and whose
+    /// address `there` says still holds a TLAS (every structure one of
+    /// those builds names has a mark at least that; so has one named only
+    /// by a build between it and another TLAS's last, counted as named now
+    /// too). With none, past the newest stamp: nothing is.
+    fn horizon(&self, there: impl Fn(u64) -> bool) -> u32 {
+        let last = self.tlas.iter().filter(|t| t.instances != 0 && there(t.va)).map(|t| t.stamp).min();
+        last.unwrap_or(self.stamp.saturating_add(1))
+    }
+
+    /// A look at the copy back `sent`, whose word of an index `word` gives:
+    /// each structure by its class, and those whose mark rose since the
+    /// last look by how long they were named by none before.
+    ///
+    /// Classes: 0 named now (a mark from `sent`'s horizon on); named by
+    /// none since and last named 1 under 10 s before the copy back, 2 under
+    /// 60 s, 3 under 5 min, 4 longer ([`NAMED_AGES_MS`]); 5 never since it
+    /// was written (no mark from its `since` on); 6 first in a table made
+    /// after the copy back (not judged).
+    fn look(&mut self, sent: Sent, word: impl Fn(u32) -> u32) -> Look {
+        let mut look = Look::default();
+        let anchors = &self.anchors;
+        let judged = &mut self.judged;
+        judged.clear();
+        let add = |to: &mut (u64, u64), bytes: u64| {
+            to.0 += 1;
+            to.1 += bytes;
+        };
+        for m in self.slots.iter_mut().flatten() {
+            if m.since > sent.stamp {
+                add(&mut look.classes[6], m.bytes);
+                judged.push(Judged { va: m.va, class: 6, bytes: m.bytes, mark_ms: 0 });
+                continue;
+            }
+            let raw = word(m.index);
+            if raw > sent.stamp {
+                look.ahead += 1;
+            }
+            let mark = if raw >= m.since { raw } else { 0 };
+            let class = if mark == 0 {
+                5
+            } else if mark >= sent.horizon {
+                0
+            } else {
+                let age = sent.ms.saturating_sub(stamp_ms(anchors, mark));
+                1 + NAMED_AGES_MS.iter().position(|&limit| age < limit).unwrap_or(NAMED_AGES_MS.len())
+            };
+            add(&mut look.classes[class], m.bytes);
+            let mark_ms = if mark == 0 { 0 } else { stamp_ms(anchors, mark) };
+            judged.push(Judged { va: m.va, class: class as u8, bytes: m.bytes, mark_ms });
+            if mark > m.last {
+                let from = if m.last != 0 { m.last } else { m.since };
+                let away = stamp_ms(anchors, mark).saturating_sub(stamp_ms(anchors, from));
+                if m.last == 0 {
+                    if away > NAMED_AGES_MS[1] {
+                        add(&mut look.late, m.bytes);
+                    }
+                } else if away > NAMED_AGES_MS[1] {
+                    add(&mut look.back, m.bytes);
+                    if away > NAMED_AGES_MS[2] {
+                        add(&mut look.back_long, m.bytes);
+                    }
+                }
+                m.last = mark;
+            }
+        }
+        look
+    }
+
+    /// For each structure of a look at `sent`, in [`MarkBook::judged`]'s
+    /// order: the time of its last mark by an instance a ray can reach (one
+    /// with a mask), as `word` gives the second half of the marks; 0: none
+    /// since it was written, or not judged.
+    fn visible(&self, sent: Sent, word: impl Fn(u32) -> u32) -> Vec<u64> {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|m| {
+                if m.since > sent.stamp {
+                    return 0;
+                }
+                let raw = word(m.index);
+                if raw >= m.since && raw != 0 { stamp_ms(&self.anchors, raw) } else { 0 }
+            })
+            .collect()
+    }
+}
+
+/// The book of the marks, locked. Nothing else is locked while it is held.
+fn mark_book() -> std::sync::MutexGuard<'static, MarkBook> {
+    static BOOK: OnceLock<Mutex<MarkBook>> = OnceLock::new();
+    BOOK.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The card's memory of the marks: the buffer the remap writes
+/// ([`MARK_WORDS`] words, zero when made: no stamp is 0), and the buffer it
+/// is copied back into, mapped for good. Buffers of their own (2 MiB in
+/// all), outside the blocks of structures and the pools of build memory.
+struct Marks {
+    buffer: ID3D12Resource,
+    gpu_va: u64,
+    back: ID3D12Resource,
+    ptr: *const u32,
+    /// When a copy back was last recorded ([`now_ms`]).
+    copied: AtomicU64,
+}
+
+// SAFETY: D3D12 resources and a persistently mapped readback pointer are
+// free-threaded.
+unsafe impl Send for Marks {}
+// SAFETY: as above.
+unsafe impl Sync for Marks {}
+
+impl Marks {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // (Two halves: named by any instance, and by one a ray can reach.)
+        let bytes = u64::from(MARK_WORDS) * 8;
+        let buffer = create_default_buffer(
+            device,
+            bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )?;
+        let back = create_cpu_buffer(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: a readback buffer, mapped for good; a live resource.
+        let gpu_va = unsafe {
+            back.Map(0, None, Some(&mut ptr))?;
+            buffer.GetGPUVirtualAddress()
+        };
+        if ptr.is_null() {
+            return Err(windows::core::Error::empty());
+        }
+        crate::host::range_made(RangeKind::Marks, &buffer);
+        crate::host::range_made(RangeKind::Marks, &back);
+        Ok(Self { buffer, gpu_va, back, ptr: ptr.cast::<u32>() as *const u32, copied: AtomicU64::new(0) })
+    }
+}
+
+/// Where a structure written at an address starts
+/// ([`NamedBook::starts_inside`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Inside {
+    /// Inside the known bytes of the structure kept at this address.
+    Known(u64),
+    /// The nearest structure kept below has bytes not known.
+    Unknown,
+    /// Past the known bytes of the nearest kept below, or none below.
+    Clear,
+}
+
+/// What `VICTORY_HW_RT_NAMED` keeps of the title's bytes: the console
+/// addresses of the BLASes the tap's map keeps, as the title's calls come,
+/// with the bytes the title gave the structure written last at each where
+/// they are known. Kept in step with the map by the tap's own calls
+/// ([`HwRtManager::named_tap`], [`HwRtManager::named_copy`]) and where the
+/// map lets an address go ([`title_memory_freed`],
+/// [`HwRtManager::drop_built_over`]), so the tap asks nothing of the map.
+#[derive(Default)]
+struct NamedBook {
+    /// The addresses whose bytes are known (a build whose size the title
+    /// asked), and those whose bytes are not (a copy, a rehydrate, a build
+    /// whose size was never asked).
+    known: std::collections::BTreeMap<u64, u64>,
+    unknown: std::collections::BTreeSet<u64>,
+    /// The addresses another structure was written inside the known bytes
+    /// of since their own last write.
+    inside: std::collections::HashSet<u64>,
+    /// Every address kept, with what is known of the structure written
+    /// last there ([`Console`]); the most bytes any had (how far below a write
+    /// one it reaches may start); where the next look at rehydrates'
+    /// headers goes on ([`named_heads`]); the counts as of the last look at
+    /// the marks ([`named_judge`]).
+    kept: std::collections::BTreeMap<u64, Console>,
+    widest: u64,
+    cursor: u64,
+    tally: Counted,
+}
+
+impl NamedBook {
+    /// The structure written last at `va` is `k` (after [`NamedBook::wrote`],
+    /// which lets go of the one before).
+    fn keep(&mut self, va: u64, k: Console) {
+        self.widest = self.widest.max(k.extent.bytes);
+        self.kept.insert(va, k);
+    }
+
+    /// The title writes a structure of `extent` at `dest` at `now`, reading
+    /// the one at `source` (0: none): every other structure kept whose bytes
+    /// share a byte with its own is dead from now, whichever of the two
+    /// starts lower, unless judged so before. The call's own source is left
+    /// (a write over what it reads is not to trust). How many it judged
+    /// dead, and whether its source was among those it reached.
+    fn kill(&mut self, dest: u64, extent: Extent, by: Wrote, source: u64, now: u64) -> (u64, bool) {
+        let (mut killed, mut own) = (0, false);
+        let from = dest.saturating_sub(self.widest);
+        for (&va, k) in self.kept.range_mut(from..dest.saturating_add(extent.bytes)) {
+            if va == dest || !shares_a_byte(va, k.extent.bytes, dest, extent.bytes) {
+                continue;
+            }
+            if va == source {
+                own = true;
+            } else if k.dead.is_none() {
+                k.dead = Some(Killed { by, exact: extent.exact && k.extent.exact, ms: now });
+                let killer = if extent.exact { by as u8 + 1 } else { 0 };
+                k.by = By { va: dest, bytes: extent.bytes, killer, victim: k.src() };
+                KILLS[k.src() as usize][killer as usize].fetch_add(1, Ordering::Relaxed);
+                killed += 1;
+            }
+        }
+        (killed, own)
+    }
+
+    /// The bytes of the structure at `va` are `bytes`, learnt after it was
+    /// written (its header, read once the builder's work was through): the
+    /// writes that came meanwhile were judged against its least bytes only,
+    /// so each structure kept that shares a byte with it is judged again,
+    /// the one written later ending the other at the time it was written
+    /// (unless judged before, or one is the other's source). How many are
+    /// judged dead for it.
+    fn learned(&mut self, va: u64, bytes: u64) -> u64 {
+        let Some(me) = self.kept.get_mut(&va) else { return 0 };
+        me.extent = Extent::of(Some(bytes));
+        me.learned = true;
+        let me = *me;
+        self.widest = self.widest.max(me.extent.bytes);
+        let from = va.saturating_sub(self.widest);
+        let (mut killed, mut ended, mut by) = (0, None::<Killed>, By::default());
+        for (&other, k) in self.kept.range_mut(from..va.saturating_add(me.extent.bytes)) {
+            if other == va
+                || other == me.source
+                || k.source == va
+                || k.born == me.born
+                // (Kept from an update alone: when it was written is not known.)
+                || k.born == 0
+                || me.born == 0
+                || !shares_a_byte(other, k.extent.bytes, va, me.extent.bytes)
+            {
+                continue;
+            }
+            let exact = k.extent.exact;
+            if k.born > me.born {
+                // (The earliest write over it is when it ended.)
+                if ended.is_none_or(|e| k.born < e.ms) {
+                    ended = Some(Killed { by: k.origin, exact, ms: k.born });
+                    by = By { va: other, bytes: k.extent.bytes, killer: k.src(), victim: me.src() };
+                }
+            } else if k.dead.is_none() {
+                k.dead = Some(Killed { by: me.origin, exact, ms: me.born });
+                k.by = By { va, bytes: me.extent.bytes, killer: me.src(), victim: k.src() };
+                KILLS[k.src() as usize][me.src() as usize].fetch_add(1, Ordering::Relaxed);
+                killed += 1;
+            }
+        }
+        if let Some(k) = self.kept.get_mut(&va)
+            && k.dead.is_none()
+            && ended.is_some()
+        {
+            k.dead = ended;
+            k.by = by;
+            KILLS[by.victim as usize][by.killer as usize].fetch_add(1, Ordering::Relaxed);
+            killed += 1;
+        }
+        killed
+    }
+
+    /// A call of the title's uses the structure at `va` (updates it in
+    /// place, or reads it for an update or a copy): whether it was judged
+    /// dead and this is the first such use of it.
+    fn used(&mut self, va: u64) -> bool {
+        self.kept.get_mut(&va).is_some_and(|k| {
+            let first = k.dead_at().is_some() && k.said & 4 == 0;
+            if first {
+                k.said |= 4;
+            }
+            first
+        })
+    }
+
+    /// The title wrote a structure at `va` in `extent` bytes (`None`: not
+    /// known): what was noted of the one there before goes.
+    fn wrote(&mut self, va: u64, extent: Option<u64>) {
+        self.forget(va, va.saturating_add(1));
+        match extent {
+            Some(size) => {
+                self.known.insert(va, size);
+            }
+            None => {
+                self.unknown.insert(va);
+            }
+        }
+    }
+
+    /// The title updated the structure at `va` in place: it keeps its
+    /// bytes, and is in use (no longer counted as started inside).
+    fn updated(&mut self, va: u64) {
+        if !self.known.contains_key(&va) {
+            self.unknown.insert(va);
+        }
+        self.inside.remove(&va);
+        if !self.kept.contains_key(&va) {
+            let extent = Extent::of(self.known.get(&va).copied());
+            self.keep(va, Console::new(Wrote::Build, extent, 0));
+        }
+    }
+
+    /// The tap's map lets the addresses of `[lo, hi)` go.
+    fn forget(&mut self, lo: u64, hi: u64) {
+        let gone: Vec<u64> =
+            self.known.range(lo..hi).map(|(&va, _)| va).chain(self.unknown.range(lo..hi).copied()).collect();
+        for va in gone {
+            self.known.remove(&va);
+            self.unknown.remove(&va);
+            self.inside.remove(&va);
+        }
+        let gone: Vec<u64> = self.kept.range(lo..hi).map(|(&va, _)| va).collect();
+        for va in gone {
+            self.kept.remove(&va);
+        }
+    }
+
+    /// Where a structure written at `dest` starts, against the nearest
+    /// address kept below it. Only the nearest is looked at: one farther
+    /// below with more bytes is not found.
+    fn starts_inside(&self, dest: u64) -> Inside {
+        let known = self.known.range(..dest).next_back().map(|(&va, &size)| (va, size));
+        let unknown = self.unknown.range(..dest).next_back().copied();
+        match (known, unknown) {
+            (Some((va, _)), Some(other)) if other > va => Inside::Unknown,
+            (None, Some(_)) => Inside::Unknown,
+            (Some((va, size)), _) if dest < va.saturating_add(size) => Inside::Known(va),
+            _ => Inside::Clear,
+        }
+    }
+
+    /// Another structure was written inside the known bytes of the one at
+    /// `va`: whether for the first time since its own last write.
+    fn started_inside(&mut self, va: u64) -> bool {
+        self.inside.insert(va)
+    }
+}
+
+/// The book of the title's bytes, locked. Nothing else is locked while it
+/// is held, and it is held for a few addresses at a time.
+fn named_book() -> std::sync::MutexGuard<'static, NamedBook> {
+    static BOOK: OnceLock<Mutex<NamedBook>> = OnceLock::new();
+    BOOK.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A tapped call writes a BLAS at `dest` (reading `source`, if not 0):
+/// counted at `NAMED[counters..]` by where it starts ([`Inside`]). The
+/// structure it starts inside of is noted, unless it is the call's own
+/// source (bytes not to trust, counted).
+fn named_dest(book: &mut NamedBook, counters: usize, dest: u64, source: u64) {
+    let place = match book.starts_inside(dest) {
+        Inside::Known(va) => {
+            if va == source {
+                NAMED[28].fetch_add(1, Ordering::Relaxed);
+            } else if book.started_inside(va) {
+                NAMED[39].fetch_add(1, Ordering::Relaxed);
+            }
+            0
+        }
+        Inside::Unknown => 1,
+        Inside::Clear => 2,
+    };
+    NAMED[counters + place].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The time at the tap added to [`NAMED`]: `waited` for the book, and
+/// `worked`.
+fn named_tap_cost(waited: std::time::Duration, worked: std::time::Duration) {
+    let (waited, worked) = (waited.as_micros() as u64, worked.as_micros() as u64);
+    NAMED[15].fetch_add(waited, Ordering::Relaxed);
+    NAMED[16].fetch_max(waited, Ordering::Relaxed);
+    NAMED[17].fetch_add(worked, Ordering::Relaxed);
+    NAMED[18].fetch_max(worked, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Which structures kept are dead on the console (VICTORY_HW_RT_NAMED: counted
+// only)
+// ---------------------------------------------------------------------------
+//
+// The title bounds its structures' memory by giving their bytes to something
+// else, with no call (an old trace of its builder: 680 copy destinations of
+// 220 MB in a span of 113 MB; rehydrated ones lie in streamed assets all
+// over its 24 GB of streaming memory). A structure kept here is dead there
+// when a later write of the title's covers a byte of it ([`NamedBook::kill`],
+// both ways, by the bytes each has on the console: [`Extent`]), or, for a
+// rehydrated one, when title memory no longer has the header it was
+// rehydrated from ([`head_now`]). Each is counted against when a top-level
+// structure last named it ([`tally`]); one judged dead and named after
+// ([`named_after`]) or used again by a call of the title's says the rule is
+// wrong. Nothing is dropped for it.
+
+/// What wrote a structure: a build, a copy, a rehydrate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wrote {
+    Build = 0,
+    Copy = 1,
+    Rehydrate = 2,
+}
+
+/// The bytes a structure has on the console. `exact`: the size the title
+/// asked for a build, the compacted size it was told for a `COMPACT` copy,
+/// the packed header's for a rehydrate; else not known, and `bytes` is what
+/// it has at least ([`EXTENT_FLOOR`]). An overlap found with bytes that are
+/// only the least is one all the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Extent {
+    bytes: u64,
+    exact: bool,
+}
+
+/// The least a structure has: its header's node (the builder's structures
+/// are 64-byte nodes, the header the first).
+const EXTENT_FLOOR: u64 = 64;
+/// A size past this is not one (a slot or a header holding something else).
+const EXTENT_MOST: u64 = 1 << 30;
+
+impl Extent {
+    fn of(size: Option<u64>) -> Self {
+        match size {
+            Some(bytes) => Self { bytes: bytes.max(EXTENT_FLOOR), exact: true },
+            None => Self { bytes: EXTENT_FLOOR, exact: false },
+        }
+    }
+}
+
+/// Whether `[a, a + a_bytes)` and `[b, b + b_bytes)` share a byte.
+fn shares_a_byte(a: u64, a_bytes: u64, b: u64, b_bytes: u64) -> bool {
+    a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
+}
+
+/// The bytes of the structure a packed ("dehydrated") one with these first
+/// eight bytes unpacks into, in place: dword 0 is the version (6) and marks,
+/// dword 1 its 64-byte nodes without the last (`memory::packed_len`, which
+/// also wants the marks of a packed one and bounds what it takes). `None`:
+/// no header of a structure.
+fn packed_extent(header: u64) -> Option<u64> {
+    let (version, nodes) = (header as u32 & 0xFFFF, header >> 32);
+    let len = (nodes + 1) * 64;
+    (version == 6 && nodes > 0 && len <= EXTENT_MOST).then_some(len)
+}
+
+/// Whether what a size slot holds can be the compacted size of a structure
+/// whose source has `source` bytes: not nothing, not past any structure's,
+/// and no more than the source's where those are known (compacting does not
+/// grow one; a slot the title has used again for another structure may hold
+/// anything).
+#[cfg(test)]
+fn copy_size_trusted(size: u64, source: Extent) -> bool {
+    size != 0 && size <= EXTENT_MOST && (!source.exact || size <= source.bytes)
+}
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE`.
+const POSTBUILD_COMPACTED_SIZE: u32 = 0;
+
+/// Where a build's post-build requests have its compacted size written (0:
+/// nowhere).
+fn compacted_slot(postbuild: &[XboxPostbuildDesc]) -> u64 {
+    postbuild.iter().find(|p| p.info_type == POSTBUILD_COMPACTED_SIZE && p.dest_buffer != 0).map_or(0, |p| p.dest_buffer)
+}
+
+/// A rehydrated structure's header in title memory, against the one it was
+/// rehydrated from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Head {
+    /// Not looked at since the rehydrate.
+    #[default]
+    NotChecked = 1,
+    /// The same eight bytes.
+    There = 2,
+    /// A structure's header of the same size with other marks (the builder
+    /// unpacked it in title memory itself): there.
+    Unpacked = 3,
+    /// Anything else: the title gave the bytes to something else.
+    Gone = 4,
+    /// Could not be read at the last look.
+    Unread = 5,
+    /// Never read at the tap, and what the first look found there is no
+    /// structure's header (nothing is made of it).
+    NoHeader = 6,
+    /// A structure's header of another size: counted as gone, apart.
+    Changed = 7,
+}
+
+/// [`Head`] for what title memory has now (`None`: not read) where `was`
+/// was at the rehydrate.
+fn head_now(was: u64, now: Option<u64>) -> Head {
+    match now {
+        None => Head::Unread,
+        Some(now) if now == was => Head::There,
+        Some(now) if now as u32 & 0xFFFF == was as u32 & 0xFFFF && now >> 32 == was >> 32 => Head::Unpacked,
+        Some(now) if packed_extent(now).is_some() => Head::Changed,
+        Some(_) => Head::Gone,
+    }
+}
+
+/// Eight bytes of title memory read where reading changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Peek {
+    Value(u64),
+    /// In memory of the card's or lazily bound: a read would be made
+    /// through the card or bring the page down, so none is made.
+    Refused,
+    /// A page of them is not there.
+    Unreadable,
+}
+
+/// The eight bytes of title memory at `at`, for the counts only, by the
+/// copy that fails instead of faulting ([`crate::safecopy::copy`]). It
+/// changes nothing of a page: one lazily bound is read through its pool's
+/// window, not at its address (so it stays untouched by the processor, as
+/// `crate::um::residency` counts it, and eight bytes are below what that
+/// notes of a read); one on the card is read where the title itself reads
+/// it. (The first form of this refused both, and in a play read none of
+/// 23,395 slots and 23,770 headers.)
+fn peek_title(at: u64) -> Peek {
+    let Ok(a) = usize::try_from(at) else { return Peek::Unreadable };
+    if a == 0 {
+        return Peek::Unreadable;
+    }
+    if !crate::safecopy::on() {
+        return Peek::Refused;
+    }
+    let mut bytes = [0u8; 8];
+    // (What a read costs by the page's kind: lazily bound, the card's, else.)
+    let kind = if crate::um::lazy::touches(a, 8) { 0 } else if crate::um::touches_card(a, 8) { 1 } else { 2 };
+    let began = std::time::Instant::now();
+    // SAFETY: eight bytes of our own for the destination; a source page
+    // that is not there fails the copy; `on` was asked.
+    let read = unsafe { crate::safecopy::copy(bytes.as_mut_ptr(), a as *const u8, 8) };
+    let us = began.elapsed().as_micros() as u64;
+    PEEKS[kind][0].fetch_add(1, Ordering::Relaxed);
+    PEEKS[kind][1].fetch_add(us, Ordering::Relaxed);
+    PEEKS[kind][2].fetch_max(us, Ordering::Relaxed);
+    PEEKS[kind][3].fetch_add(u64::from(us >= 100), Ordering::Relaxed);
+    PEEKS[kind][4].fetch_add(u64::from(!read), Ordering::Relaxed);
+    if read { Peek::Value(u64::from_le_bytes(bytes)) } else { Peek::Unreadable }
+}
+
+/// [`peek_title`]'s reads by the page's kind (0 in a lazily bound cell, 1
+/// the card's, 2 neither): reads, microseconds in all, the longest, those
+/// of 100 us or more, those that failed.
+static PEEKS: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+
+/// The second line of the report: what tells which part of the rule holds.
+/// The structures kept by their header's state and when last named; those
+/// dead by a later write by where the bytes of the two were known from, kept
+/// now and since the start, with the checks' failures in the same cells;
+/// the header's failures; what the reads cost.
+fn dead_detail(t: &Counted) -> String {
+    let both = |by: (u64, u64)| format!("{} ({} MB)", by.0, by.1 >> 20);
+    let state = ["not read yet", "not looked at again", "there", "there unpacked", "gone (no header there)", "not read at the last look", "no header at the first look", "another structure's header there"];
+    let heads: Vec<String> = t
+        .heads
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.iter().any(|c| c.0 != 0))
+        .map(|(i, row)| format!("{} [{}]", state[i], row.iter().map(|&c| both(c)).collect::<Vec<_>>().join(" / ")))
+        .collect();
+    let load = |cells: &[[AtomicU64; 5]; 5], v: usize, k: usize| cells[v][k].load(Ordering::Relaxed);
+    let mut cells = Vec::new();
+    for v in 0..5 {
+        for k in 0..5 {
+            let (kills, named, used) = (load(&KILLS, v, k), load(&WRONG_NAMED, v, k), load(&WRONG_USED, v, k));
+            if kills != 0 || t.cells[v][k].0 != 0 {
+                cells.push(format!(
+                    "its bytes {} / the write's {}: kept now {}, since the start {kills}, of those named after {named}, used again {used}",
+                    SRC[v],
+                    SRC[k],
+                    both(t.cells[v][k])
+                ));
+            }
+        }
+    }
+    let head = |used: usize| {
+        (0..3)
+            .map(|o| {
+                let at = |c: usize| WRONG_HEAD[used][o][c].load(Ordering::Relaxed);
+                format!("{} {} / {}", ["built", "copied", "rehydrated"][o], at(0), at(1))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let peeks = |kind: usize| {
+        let at = |i: usize| PEEKS[kind][i].load(Ordering::Relaxed);
+        format!("{} in {} ms (longest {} us, {} of 100 us or more, {} failed)", at(0), at(1) / 1000, at(2), at(3), at(4))
+    };
+    format!(
+        "hardware RT dead on the console, by cause (VICTORY_HW_RT_NAMED). Kept by their header and when last named \
+         [named now / under 10 s / 10 to 60 s / 60 s to 5 min / longer / never / not judged]: {}. Judged dead by a \
+         later write, by where the bytes were known from: {}. Judged dead by their header alone and then named \
+         after (no header there / another structure's header there): {}; used again by a call: {}. Named after \
+         judged dead only by instances with no mask (no ray reaches them: not a failure), judged by a later write \
+         {}, by their header alone {}. Reads of title memory: in lazily bound cells {}, of the card's {}, others {}",
+        heads.join("; "),
+        if cells.is_empty() { "none".to_owned() } else { cells.join("; ") },
+        head(0),
+        head(1),
+        DEAD[36].load(Ordering::Relaxed),
+        DEAD[37].load(Ordering::Relaxed),
+        peeks(0),
+        peeks(1),
+        peeks(2),
+    )
+}
+
+/// A structure judged dead by a later write over its bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Killed {
+    by: Wrote,
+    /// Found with the bytes of both known (else with one side's least).
+    exact: bool,
+    /// When ([`now_ms`]).
+    ms: u64,
+}
+
+/// The write a structure was judged dead by: where it wrote and in how many
+/// bytes, and where the bytes of the two were known from then
+/// ([`Console::src`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct By {
+    va: u64,
+    bytes: u64,
+    killer: u8,
+    victim: u8,
+}
+
+/// [`Console::src`]'s, named.
+const SRC: [&str; 5] = ["not known", "asked", "slot", "packed header", "header found"];
+
+/// Since the start, by where the bytes of the structure judged dead (first)
+/// and of the write it was judged by (second) were known from: structures
+/// judged dead; of them named by a top-level structure long after; used
+/// again by a call.
+static KILLS: [[AtomicU64; 5]; 5] = [const { [const { AtomicU64::new(0) }; 5] }; 5];
+static WRONG_NAMED: [[AtomicU64; 5]; 5] = [const { [const { AtomicU64::new(0) }; 5] }; 5];
+static WRONG_USED: [[AtomicU64; 5]; 5] = [const { [const { AtomicU64::new(0) }; 5] }; 5];
+/// The same two checks for those judged dead by their header alone, by
+/// origin ([`Wrote`]) and by what was found there: no header of a structure
+/// at all (0), a structure's header of another size (1).
+static WRONG_HEAD: [[[AtomicU64; 2]; 3]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 3] }; 2];
+
+/// What [`NamedBook`] keeps of a bottom-level structure the tap keeps: what
+/// it is on the console.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Console {
+    origin: Wrote,
+    extent: Extent,
+    /// When it was written ([`now_ms`]): another time is another structure.
+    born: u64,
+    /// Where the title has its compacted size written (a build's post-build
+    /// request; 0: none).
+    slot: u64,
+    /// Its first eight bytes in title memory: a rehydrate's packed header as
+    /// read at the tap, else as first found by a look once the builder's
+    /// work for the call is through ([`named_heads`]); `None`: not read yet.
+    header: Option<u64>,
+    /// The structure the call read (a copy's or an update's source; 0: none).
+    source: u64,
+    /// When a call of the title's last wrote or updated it ([`now_ms`]): its
+    /// header is looked at only [`HEAD_SETTLE_MS`] after.
+    fresh: u64,
+    head: Head,
+    /// When its header was first found gone, if it is.
+    gone: Option<u64>,
+    dead: Option<Killed>,
+    /// The write it was judged dead by ([`By`]).
+    by: By,
+    /// Its bytes were learnt from its header after it was written.
+    learned: bool,
+    /// A structure's header found there by one look, not yet by two (0: none).
+    seen_once: u64,
+    /// What a first look found there that is no structure's header (for
+    /// the list).
+    found: u64,
+    /// Counted by the checks already: 1 named long after judged dead, 2
+    /// named shortly after, 4 used again by a call.
+    said: u8,
+}
+
+impl Console {
+    fn new(origin: Wrote, extent: Extent, born: u64) -> Self {
+        Self {
+            origin,
+            extent,
+            born,
+            slot: 0,
+            header: None,
+            source: 0,
+            fresh: born,
+            head: Head::NotChecked,
+            gone: None,
+            dead: None,
+            by: By::default(),
+            learned: false,
+            seen_once: 0,
+            found: 0,
+            said: 0,
+        }
+    }
+
+    /// Where its bytes are known from ([`SRC`]): 0 not known (the least), 1
+    /// the size the title asked for a build, 2 a copy's source's slot, 3 a
+    /// rehydrate's packed header, 4 its own header found by a look.
+    fn src(&self) -> u8 {
+        match (self.extent.exact, self.learned) {
+            (false, _) => 0,
+            (true, true) => 4,
+            (true, false) => self.origin as u8 + 1,
+        }
+    }
+
+    /// The first look at title memory at its address, for one whose header
+    /// was not read at the tap: a structure's header is kept as its own
+    /// (looked at again from then on, [`Console::head_seen`]), and its size
+    /// returned where its bytes were not known. Anything else is no header,
+    /// and nothing is made of it (the builder's work may not have run, or
+    /// the bytes are another's already).
+    fn head_first(&mut self, peek: Peek) -> Option<u64> {
+        let Peek::Value(now) = peek else {
+            self.head = Head::Unread;
+            return None;
+        };
+        let Some(bytes) = packed_extent(now) else {
+            self.head = Head::NoHeader;
+            self.seen_once = 0;
+            self.found = now;
+            return None;
+        };
+        // (Taken only when two looks find the same: the first may come
+        // before the builder's work for the call is on the card, and find
+        // what was there before.)
+        if self.seen_once != now {
+            self.seen_once = now;
+            return None;
+        }
+        self.header = Some(now);
+        self.head = Head::There;
+        (!self.extent.exact).then_some(bytes)
+    }
+
+    /// A call of the title's updates it in place at `now`: the builder
+    /// writes its header again, so the one kept is let go.
+    fn refreshed(&mut self, now: u64) {
+        self.fresh = now;
+        self.seen_once = 0;
+        self.header = None;
+        self.head = Head::NotChecked;
+        self.gone = None;
+    }
+
+    /// When it was judged dead: by a write over it, else by its header.
+    fn dead_at(&self) -> Option<u64> {
+        self.dead.map(|d| d.ms).or(self.gone)
+    }
+
+    /// Its row of [`Counted::table`]: 0 dead by a later write over its bytes,
+    /// 1 dead by its header alone, 2 not known dead, 3 cannot be judged (its
+    /// bytes are not known, or it is a rehydrate whose header was not read
+    /// at the tap or since).
+    fn row(&self) -> usize {
+        if self.dead.is_some() {
+            0
+        } else if self.gone.is_some() {
+            1
+        } else if !self.extent.exact
+            || (self.origin == Wrote::Rehydrate
+                && (self.header.is_none() || matches!(self.head, Head::NotChecked | Head::Unread)))
+        {
+            3
+        } else {
+            2
+        }
+    }
+}
+
+/// How long after a structure was judged dead a mark of it still says
+/// nothing (ms): a top-level build recorded before the write that killed it
+/// may be stamped after (lists recorded side by side), and a stamp's time is
+/// exact to [`STAMP_ANCHOR_MS`]. One still in use is named every frame, so
+/// its last mark is soon far past this.
+const NAMED_GRACE_MS: u64 = 2_000;
+
+/// A structure judged dead at `dead` whose last mark is of `mark` (both
+/// [`now_ms`]; 0: no mark): `Some(true)` named more than
+/// [`NAMED_GRACE_MS`] after (the rule is wrong for it), `Some(false)` named
+/// after within that, `None` not named after.
+fn named_after(dead: u64, mark: u64) -> Option<bool> {
+    (mark > dead).then(|| mark > dead.saturating_add(NAMED_GRACE_MS))
+}
+
+/// A structure as a look at the marks found it ([`MarkBook::look`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Judged {
+    va: u64,
+    /// Its class of the look's (0 named now to 5 never, 6 not judged).
+    class: u8,
+    /// Its host bytes.
+    bytes: u64,
+    /// The time of its last mark (0: none).
+    mark_ms: u64,
+}
+
+/// The structures kept as of a look at the marks, counted (structures and
+/// host bytes each).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Counted {
+    /// By origin ([`Wrote`]): with bytes known, and not.
+    origins: [[(u64, u64); 2]; 3],
+    /// [`Console::row`] by the look's class.
+    table: [[(u64, u64); NAMED_CLASSES]; 4],
+    /// Dead now by a later build, copy, rehydrate; of all three, those found
+    /// with one side's bytes not known.
+    killed: [(u64, u64); 3],
+    floor: (u64, u64),
+    /// By their header (0 not read yet, then [`Head`]'s) and the look's class.
+    heads: [[(u64, u64); NAMED_CLASSES]; 8],
+    /// Dead now by a later write, by where the bytes of the two were known
+    /// from when judged ([`By`]: the structure's first, the write's second).
+    cells: [[(u64, u64); 5]; 5],
+    /// Kept in the book with no mark looked at (nothing more known here).
+    unmarked: u64,
+}
+
+/// [`Counted`] of `kept` for the structures of `judged`.
+#[cfg(test)]
+fn tally(kept: &std::collections::BTreeMap<u64, Console>, judged: &[Judged]) -> Counted {
+    let mut t = Counted::default();
+    let marked = tally_into(&mut t, kept, judged);
+    t.unmarked = kept.len() as u64 - marked;
+    t
+}
+
+/// The structures of `judged` that `kept` has, added to `t` (but for
+/// [`Counted::unmarked`]): how many they are.
+fn tally_into(t: &mut Counted, kept: &std::collections::BTreeMap<u64, Console>, judged: &[Judged]) -> u64 {
+    let add = |to: &mut (u64, u64), bytes: u64| {
+        to.0 += 1;
+        to.1 += bytes;
+    };
+    let mut marked = 0;
+    for j in judged {
+        let Some(k) = kept.get(&j.va) else { continue };
+        marked += 1;
+        add(&mut t.origins[k.origin as usize][usize::from(!k.extent.exact)], j.bytes);
+        add(&mut t.table[k.row()][(j.class as usize).min(NAMED_CLASSES - 1)], j.bytes);
+        if let Some(d) = k.dead {
+            add(&mut t.killed[d.by as usize], j.bytes);
+            if !d.exact {
+                add(&mut t.floor, j.bytes);
+            }
+        }
+        let class = (j.class as usize).min(NAMED_CLASSES - 1);
+        add(&mut t.heads[if k.header.is_none() && k.head != Head::NoHeader { 0 } else { k.head as usize }][class], j.bytes);
+        if k.dead.is_some() {
+            add(&mut t.cells[(k.by.victim as usize).min(4)][(k.by.killer as usize).min(4)], j.bytes);
+        }
+    }
+    marked
+}
+
+/// Since the start. Builds given a slot for their compacted size 0.
+/// `COMPACT` copies 1: their size read from the source's slot 2, the source
+/// without a slot 3, the slot not read ([`Peek::Refused`]) 4, not readable
+/// 5, a value not trusted 6; `CLONE` copies 7. Rehydrates 8: header read 9,
+/// not read 10, not readable 11, no packed header there 12. Structures
+/// judged dead by a later write 13 (those [`HwRtManager::drop_built_over`]
+/// then drops among them); writes over their own source's bytes (nothing
+/// judged) 14. Looks at rehydrates' headers 15, headers back after gone 16.
+/// The checks: structures judged dead and named more than
+/// [`NAMED_GRACE_MS`] after 17 (18 the first's address), named after within
+/// that 19, used again by a call of the title's 20 (21 the first's
+/// address). Microseconds judging at a look (22, 23 the longest) and
+/// reading headers at a report (24, 25). 26 when the list was last written
+/// ([`dump_on`]). Headers first found by a look 27, first looks that found
+/// no header 28, bytes learnt from a header first found 29, structures
+/// judged dead when bytes were so learnt 30. Looks at the marks not judged
+/// because the one before was still being judged 31.
+static DEAD: [AtomicU64; DEADS] = [const { AtomicU64::new(0) }; DEADS];
+/// The checks by what the structure was judged dead by ([`wrong`]): named
+/// after 32 a later write, 33 its header alone; used again 34 and 35.
+/// Named after only by instances with no mask (not counted as a failure):
+/// 36 judged dead by a later write, 37 by their header alone.
+const DEADS: usize = 38;
+
+/// How many of the structures kept one report goes through for their
+/// headers ([`named_heads`]).
+const HEADS_A_REPORT: usize = 4096;
+/// How long after a call wrote or updated a structure its header is first
+/// looked at (ms): the builder's work for the call is on the card by then.
+const HEAD_SETTLE_MS: u64 = 2_000;
+/// The structures judged or noted with the book held at once.
+const JUDGE_PIECE: usize = 512;
+
+/// `VICTORY_HW_RT_NAMED_DUMP=1` (with `VICTORY_HW_RT_NAMED=1`): the
+/// structures kept, by address, written to the log once a minute.
+fn dump_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_NAMED_DUMP").is_some_and(|v| v == "1"))
+}
+
+/// A check found the rule wrong for the structure at `va`: counted by what
+/// it was judged dead by (`DEAD[at]` a later write, `DEAD[at + 1]` its
+/// header alone), and the first [`WRONG_LINES`] written out in full, so that
+/// the part of the rule that is wrong can be told. `mark`: the time of its
+/// last mark, where that is what the check went by.
+fn wrong(what: &str, at: usize, va: u64, k: &Console, mark: u64, now: u64) {
+    DEAD[at + usize::from(k.dead.is_none())].fetch_add(1, Ordering::Relaxed);
+    let used = usize::from(at == 34);
+    if k.dead.is_some() {
+        let cells = if used == 1 { &WRONG_USED } else { &WRONG_NAMED };
+        cells[(k.by.victim as usize).min(4)][(k.by.killer as usize).min(4)].fetch_add(1, Ordering::Relaxed);
+    } else {
+        WRONG_HEAD[used][k.origin as usize][usize::from(k.head == Head::Changed)].fetch_add(1, Ordering::Relaxed);
+    }
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) >= WRONG_LINES {
+        return;
+    }
+    tracing::warn!(
+        "hardware RT dead on the console, the rule is wrong ({what}): {va:#x} {:?} written at {} ms, last touched by a \
+         call at {}, its bytes {:#x} ({}), source {:#x}, slot {:#x}, header {:x?} now {:?} (gone at {:?}); judged dead \
+         {:?} by the write at {:#x} of {:#x} bytes (its bytes {}, this one's then {}); last mark at {mark}, now {now}",
+        k.origin,
+        k.born,
+        k.fresh,
+        k.extent.bytes,
+        if k.extent.exact { "known" } else { "at least" },
+        k.source,
+        k.slot,
+        k.header,
+        k.head,
+        k.gone,
+        k.dead,
+        k.by.va,
+        k.by.bytes,
+        SRC[(k.by.killer as usize).min(4)],
+        SRC[(k.by.victim as usize).min(4)],
+    );
+}
+
+/// How many of the structures a check fails for are written out ([`wrong`]).
+const WRONG_LINES: u64 = 2000;
+
+/// The address counted first at `DEAD[at]`.
+fn dead_first(at: usize, va: u64) {
+    let _ = DEAD[at].compare_exchange(0, va, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// After a look at the marks that found `judged`: the checks of the
+/// structures judged dead against their marks, the tally kept for the
+/// report, and the list, when due. The book is held for the structures of
+/// the look (a lookup each), not while the list is written.
+///
+/// On a thread of its own, and with the book held for [`JUDGE_PIECE`]
+/// structures at a time (in one piece a look of 18,000 held it for 5 ms on
+/// the thread that looked, with the tap waiting): a look that comes while
+/// the one before is still judged is not judged (counted).
+/// `visible`: for each of `judged`, the time of its last mark by an
+/// instance a ray can reach ([`MarkBook::visible`]). The headers are looked
+/// at on the same thread first ([`named_heads`]), so no thread a frame
+/// waits for reads title memory for this.
+fn named_judge(judged: Vec<Judged>, visible: Vec<u64>, now: u64) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) {
+        DEAD[31].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("hwrt-named".into()).spawn(move || {
+        named_heads(now);
+        named_judge_now(&judged, &visible, now);
+        BUSY.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// What the marks say of a structure judged dead at `dead`: 1 named after
+/// (more than [`NAMED_GRACE_MS`]) by an instance a ray can reach, which the
+/// rule is wrong for; 8 named after only by instances with no mask (nothing
+/// can hit it: no sign of use); 2 named after within the grace; 0 not named
+/// after. `mark` and `visible`: the times of its last mark by any instance
+/// and by one with a mask.
+fn named_verdict(dead: u64, mark: u64, visible: u64) -> u8 {
+    match named_after(dead, mark) {
+        Some(true) if named_after(dead, visible) == Some(true) => 1,
+        Some(true) => 8,
+        Some(false) => 2,
+        None => 0,
+    }
+}
+
+/// [`named_judge`]'s work. The time counted is the longest the book was held.
+fn named_judge_now(judged: &[Judged], visible: &[u64], now: u64) {
+    let due = dump_on() && now >= DEAD[26].load(Ordering::Relaxed) + 60_000;
+    let (mut t, mut marked) = (Counted::default(), 0);
+    for (piece, seen) in judged.chunks(JUDGE_PIECE).zip(visible.chunks(JUDGE_PIECE)) {
+        let began = std::time::Instant::now();
+        let mut book = named_book();
+        for (j, &seen) in piece.iter().zip(seen) {
+            let Some(k) = book.kept.get_mut(&j.va) else { continue };
+            let Some(dead) = k.dead_at() else { continue };
+            match named_verdict(dead, j.mark_ms, seen) {
+                1 if k.said & 1 == 0 => {
+                    k.said |= 1;
+                    DEAD[17].fetch_add(1, Ordering::Relaxed);
+                    dead_first(18, j.va);
+                    wrong("named by a top-level structure after", 32, j.va, k, seen, now);
+                }
+                8 if k.said & 9 == 0 => {
+                    k.said |= 8;
+                    DEAD[36 + usize::from(k.dead.is_none())].fetch_add(1, Ordering::Relaxed);
+                }
+                2 if k.said & 3 == 0 => {
+                    k.said |= 2;
+                    DEAD[19].fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+        marked += tally_into(&mut t, &book.kept, piece);
+        drop(book);
+        let us = began.elapsed().as_micros() as u64;
+        DEAD[22].fetch_add(us, Ordering::Relaxed);
+        DEAD[23].fetch_max(us, Ordering::Relaxed);
+    }
+    let mut rows = Vec::new();
+    {
+        let mut book = named_book();
+        t.unmarked = (book.kept.len() as u64).saturating_sub(marked);
+        book.tally = t;
+        if due {
+            let by_va: HashMap<u64, (&Judged, u64)> = judged.iter().zip(visible).map(|(j, &seen)| (j.va, (j, seen))).collect();
+            rows = book
+                .kept
+                .iter()
+                .map(|(&va, k)| {
+                    let found = by_va.get(&va);
+                    (va, *k, found.map(|(j, _)| (j.class, j.bytes)), found.map_or((0, 0), |(j, seen)| (j.mark_ms, *seen)))
+                })
+                .collect();
+        }
+    }
+    if due {
+        DEAD[26].store(now, Ordering::Relaxed);
+        dump_rows(&rows);
+    }
+}
+
+/// One structure of the list ([`dump_on`]): its address, origin (b build, c
+/// copy, r rehydrate), host KiB, console bytes (`=` known, `>=` at least),
+/// the bytes to the next address kept (`-`: the last), its header ([`Head`]
+/// by number; 0 not read at the tap, `-` no rehydrate), the class it was
+/// last named in (0 now to 5 never, 6 not judged, `-` no mark), and what it
+/// is judged (`x` dead by a write over it, `h` by its header, `.` neither).
+fn dump_row(va: u64, k: &Console, next: Option<u64>, mark: Option<(u8, u64)>) -> String {
+    let origin = ["b", "c", "r"][k.origin as usize];
+    let gap = next.map_or("-".to_owned(), |n| (n - va).to_string());
+    let head = match (k.origin, k.header) {
+        (Wrote::Rehydrate, Some(_)) => (k.head as u8).to_string(),
+        (Wrote::Rehydrate, None) => "0".to_owned(),
+        _ => "-".to_owned(),
+    };
+    let (class, kib) = mark.map_or(("-".to_owned(), "-".to_owned()), |(c, b)| (c.to_string(), (b >> 10).to_string()));
+    let judged = if k.dead.is_some() { "x" } else if k.gone.is_some() { "h" } else { "." };
+    let by = if k.dead.is_some() { format!(" by {:#x}+{:#x}", k.by.va, k.by.bytes) } else { String::new() };
+    format!(
+        "{va:#x} {origin} {kib} {}{} {gap} {head} {class} {judged} s{} w{} h{:x}{by}",
+        if k.extent.exact { "=" } else { ">=" },
+        k.extent.bytes,
+        k.src(),
+        k.born,
+        k.header.unwrap_or(0),
+    )
+}
+
+/// The list, 32 structures a line.
+fn dump_rows(rows: &[(u64, Console, Option<(u8, u64)>, (u64, u64))]) {
+    tracing::info!(
+        "hardware RT structures kept, by address (VICTORY_HW_RT_NAMED_DUMP) at {} ms: {} follow, each: address, origin (b \
+         build, c copy, r rehydrate), host KiB, console bytes (= known, >= at least), bytes to the next address, \
+         header (0 not read at the tap, 1 not checked, 2 there, 3 there unpacked, 4 gone, 5 not read; - no \
+         rehydrate), last named (0 now, 1 under 10 s, 2 under 60 s, 3 under 5 min, 4 longer, 5 never, 6 not judged, \
+         - no mark), judged (x dead by a write over it, h by its header, . neither), s where its bytes are known \
+         from (0 not, 1 asked, 2 slot, 3 packed header, 4 header found), w when written (ms), h its header, by the \
+         write it was judged dead by; then m when last named by any instance (ms, 0 never), v by one with a mask, \
+         d when judged dead (0 not), H its header's state for any origin (1 not checked, 2 there, 3 unpacked, 4 \
+         gone, 5 not read, 6 no header at the first look, 7 another's header), f when a call last touched it, o \
+         its source, r what a first look found there that is no header",
+        now_ms(),
+        rows.len()
+    );
+    for (n, chunk) in rows.chunks(32).enumerate() {
+        let text: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, (va, k, mark, (named, seen)))| {
+                format!(
+                    "{} m{named} v{seen} d{} H{} f{} o{:x} r{:x}",
+                    dump_row(*va, k, rows.get(n * 32 + i + 1).map(|r| r.0), *mark),
+                    k.dead_at().unwrap_or(0),
+                    k.head as u8,
+                    k.fresh,
+                    k.source,
+                    k.found,
+                )
+            })
+            .collect();
+        tracing::info!("hardware RT structures kept: {}", text.join("; "));
+    }
+}
+
+/// `VICTORY_HW_RT_NAMED`, at a report: the headers of some of the kept
+/// rehydrates read again in title memory ([`HEADS_A_REPORT`] structures
+/// gone through, on from where the last report stopped), with the book let
+/// go while they are read.
+fn named_heads(now: u64) {
+    let began = std::time::Instant::now();
+    let asked: Vec<(u64, Option<u64>, u64)> = {
+        let mut book = named_book();
+        let from = book.cursor;
+        let mut asked = Vec::new();
+        let mut last = None;
+        for (&va, k) in book.kept.range(from..).take(HEADS_A_REPORT) {
+            last = Some(va);
+            // (Not while the builder's work for its last call may be on
+            // its way to the card.)
+            if now >= k.fresh.saturating_add(HEAD_SETTLE_MS) {
+                asked.push((va, k.header, k.fresh));
+            }
+        }
+        // (Past the last gone through; from the start again after the end.)
+        book.cursor = match last {
+            Some(va) if book.kept.range(va + 1..).next().is_some() => va + 1,
+            _ => 0,
+        };
+        asked
+    };
+    let read: Vec<Peek> = asked.iter().map(|&(va, ..)| peek_title(va)).collect();
+    // (In pieces: the tap waits for the book.)
+    for (asked, read) in asked.chunks(JUDGE_PIECE).zip(read.chunks(JUDGE_PIECE)) {
+        let mut book = named_book();
+        for (&(va, header, fresh), &peek) in asked.iter().zip(read) {
+            let Some(k) = book.kept.get_mut(&va).filter(|k| k.fresh == fresh && k.header == header) else { continue };
+            DEAD[15].fetch_add(1, Ordering::Relaxed);
+            if header.is_some() {
+                if k.head_seen(peek, now) {
+                    DEAD[16].fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let learned = k.head_first(peek);
+            match k.head {
+                Head::There => DEAD[27].fetch_add(1, Ordering::Relaxed),
+                Head::NoHeader => DEAD[28].fetch_add(1, Ordering::Relaxed),
+                _ => 0,
+            };
+            if let Some(bytes) = learned {
+                DEAD[29].fetch_add(1, Ordering::Relaxed);
+                DEAD[30].fetch_add(book.learned(va, bytes), Ordering::Relaxed);
+            }
+        }
+    }
+    let us = began.elapsed().as_micros() as u64;
+    DEAD[24].fetch_add(us, Ordering::Relaxed);
+    DEAD[25].fetch_max(us, Ordering::Relaxed);
+}
+
+/// The report's line of the structures dead on the console: `t` as of the
+/// last look at the marks, `d` [`DEAD`]'s counts.
+fn dead_line(t: &Counted, d: &[u64; DEADS]) -> String {
+    let both = |by: (u64, u64)| format!("{} ({} MB)", by.0, by.1 >> 20);
+    let origin = |i: usize| {
+        let [known, not] = t.origins[i];
+        format!("{} with bytes known {}, not known {}", both((known.0 + not.0, known.1 + not.1)), both(known), both(not))
+    };
+    let row = |i: usize| t.table[i].iter().map(|&c| both(c)).collect::<Vec<_>>().join(" / ");
+    let head = |i: usize| t.heads[i].iter().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+    let first = |n: u64, va: u64| if n == 0 { String::new() } else { format!("; THE RULE IS WRONG, first {va:#x}") };
+    format!(
+        "hardware RT bottom-level structures dead on the console (VICTORY_HW_RT_NAMED: counted only, nothing \
+         dropped). CHECK: judged dead and named by a top-level structure more than {} s after {} (must be 0{}), \
+         within that after {} (lists recorded side by side); used again by a call of the title's (updated, or read \
+         for an update or a copy) after judged dead {} (must be 0{}); of the two, judged dead by a later write / \
+         by their header alone: named after {} / {}, used again {} / {}. The bytes a structure has there: a build's \
+         are the size the title asked, a COMPACT copy's the compacted size in its source's slot as read at the \
+         copy, a rehydrate's its packed header's; else not known and taken as {} at least. Since the start: builds \
+         given a slot {}; COMPACT copies {}: size read {}, source without a slot {}, slot in memory of the card's \
+         or lazily bound (not read) {}, not readable {}, holding no size to trust {}; CLONE copies {} (not known); \
+         rehydrates {}: header read {}, in memory of the card's or lazily bound (not read) {}, not readable {}, no \
+         packed header there {}; structures judged dead by a later write {} (those dropped at once as built over \
+         among them), writes over their own source (nothing judged) {}. Kept now with a mark, as of the last look \
+         (host MB): built {}; copied {}; rehydrated {}; kept with no mark yet {}. Dead by a later write over their \
+         bytes: a build's {}, a copy's {}, a rehydrate's {}; of these found with one side's bytes not known {}. \
+         Kept by their header in title memory (a rehydrate's as read at the tap, another's as first found {} s \
+         after its call, which also gives its bytes where not known): not read yet {}, not looked at again yet {}, \
+         there {}, there unpacked (same size, other marks) {}, gone {}, not read at the last look {}, no header \
+         at the first look {}; looks {}, back after gone {}; headers first found by a look {}, first looks finding \
+         no header {}, bytes learnt so {}, judged dead when their bytes were learnt {}; looks at the marks not \
+         judged (the one before still judged) {}. By when a top-level structure last named them [named now / under 10 s / 10 to 60 s / 60 s to 5 \
+         min / longer / never / not judged]: dead by a later write [{}]; dead by their header alone [{}]; not \
+         known dead [{}]; cannot be judged (bytes not known, or a rehydrate's header not read) [{}]. Time judging \
+         {} ms (longest {} us), reading headers {} ms (longest {} us)",
+        NAMED_GRACE_MS / 1000,
+        d[17],
+        first(d[17], d[18]),
+        d[19],
+        d[20],
+        first(d[20], d[21]),
+        d[32],
+        d[33],
+        d[34],
+        d[35],
+        EXTENT_FLOOR,
+        d[0],
+        d[1],
+        d[2],
+        d[3],
+        d[4],
+        d[5],
+        d[6],
+        d[7],
+        d[8],
+        d[9],
+        d[10],
+        d[11],
+        d[12],
+        d[13],
+        d[14],
+        origin(0),
+        origin(1),
+        origin(2),
+        t.unmarked,
+        both(t.killed[0]),
+        both(t.killed[1]),
+        both(t.killed[2]),
+        both(t.floor),
+        HEAD_SETTLE_MS / 1000,
+        both(head(0)),
+        both(head(1)),
+        both(head(2)),
+        both(head(3)),
+        both({
+            let (gone, changed) = (head(4), head(7));
+            (gone.0 + changed.0, gone.1 + changed.1)
+        }),
+        both(head(5)),
+        both(head(6)),
+        d[15],
+        d[16],
+        d[27],
+        d[28],
+        d[29],
+        d[30],
+        d[31],
+        row(0),
+        row(1),
+        row(2),
+        row(3),
+        d[22] / 1000,
+        d[23],
+        d[24] / 1000,
+        d[25],
+    )
+}
+
+impl Console {
+    /// Title memory at its address was looked at `now` and had `peek`:
+    /// its header noted ([`head_now`]), gone from the first look that finds
+    /// it so. Whether it is back after gone (the rule was wrong for it, or
+    /// the same structure was streamed there again with no rehydrate).
+    fn head_seen(&mut self, peek: Peek, now: u64) -> bool {
+        let Some(was) = self.header else { return false };
+        self.head = head_now(was, if let Peek::Value(v) = peek { Some(v) } else { None });
+        match self.head {
+            Head::Gone | Head::Changed => {
+                self.gone.get_or_insert(now);
+                false
+            }
+            Head::There | Head::Unpacked => self.gone.take().is_some(),
+            Head::NotChecked | Head::Unread | Head::NoHeader => false,
+        }
+    }
 }
 
 /// Whether an update with `flags` and `keys` can refit a source built with
@@ -2522,11 +4177,33 @@ struct Placed<T> {
     alias_flags: i32,
     /// What its build or refit with `ALLOW_UPDATE` was given ([`Inputs`]).
     inputs: Option<Arc<Inputs>>,
+    /// `VICTORY_HW_RT_NAMED`: its index in the marks, once a remap table
+    /// held it ([`Carried`]); nothing else reads it.
+    mark: Carried,
+    /// The ledger's count of writes at the title's write that made it (a
+    /// build, a refit, a copy: set by [`Ledger::event`]), kept by what a
+    /// card point puts in its place: the order of the title's writes as the
+    /// card meets them (`VICTORY_HW_RT_REUSE`).
+    wrote: u64,
 }
 
 impl<T> Placed<T> {
     fn new(serial: u64, host: T, blas: bool, flags: i32, keys: Vec<GeomKey>) -> Self {
-        Self { serial, host, blas, flags, keys, seq: 0, generation: 0, alias: None, alias_flags: 0, inputs: None }
+        let mark = Carried::default();
+        Self {
+            serial,
+            host,
+            blas,
+            flags,
+            keys,
+            seq: 0,
+            generation: 0,
+            alias: None,
+            alias_flags: 0,
+            inputs: None,
+            mark,
+            wrote: 0,
+        }
     }
 
     /// The flags of the structure `serial` here, if it is the one held or
@@ -2659,7 +4336,7 @@ impl<T: Clone> Ledger<T> {
     fn event(&mut self, e: &Event<T>) -> bool {
         match e {
             Event::Set { va, placed } => {
-                let placed = Placed { seq: self.at, alias: None, ..placed.clone() };
+                let placed = Placed { seq: self.at, alias: None, wrote: self.writes + 1, ..placed.clone() };
                 self.put(*va, placed);
                 true
             }
@@ -2694,7 +4371,8 @@ impl<T: Clone> Ledger<T> {
                 }
                 let ok = from.is_some();
                 let (flags, keys) = from.unwrap_or_default();
-                let placed = Placed { seq: self.at, ..Placed::new(*serial, host.clone(), *blas, flags, keys) };
+                let placed =
+                    Placed { seq: self.at, wrote: self.writes + 1, ..Placed::new(*serial, host.clone(), *blas, flags, keys) };
                 self.put(*va, placed);
                 ok
             }
@@ -2728,6 +4406,17 @@ impl<T: Clone> Ledger<T> {
         self.map.insert(va, placed);
     }
 
+    /// The BLAS the title's write `wrote` made at `va` goes, if it still
+    /// stands there (`VICTORY_HW_RT_REUSE`: the title wrote another
+    /// structure over its bytes): what was held for it.
+    fn drop_write(&mut self, va: u64, wrote: u64) -> Option<Placed<T>> {
+        if !self.map.get(&va).is_some_and(|p| p.blas && p.wrote == wrote) {
+            return None;
+        }
+        self.version += 1;
+        self.map.remove(&va)
+    }
+
     /// A lifted dispatch is given `va`'s host TLAS `serial` here: counted if
     /// another was written there last. (None written yet: the title binds a
     /// TLAS it has not built at this point, and gets the empty one it holds.)
@@ -2738,8 +4427,14 @@ impl<T: Clone> Ledger<T> {
     }
 
     /// The console BLASes and their host ones, as they stand.
+    #[cfg(test)]
     fn blases(&self) -> impl Iterator<Item = (u64, &T)> {
-        self.map.iter().filter(|(_, p)| p.blas).map(|(&va, p)| (va, &p.host))
+        self.placed_blases().map(|(va, p)| (va, &p.host))
+    }
+
+    /// The console BLASes and what is held for each, as they stand.
+    fn placed_blases(&self) -> impl Iterator<Item = (u64, &Placed<T>)> {
+        self.map.iter().filter(|(_, p)| p.blas).map(|(&va, p)| (va, p))
     }
 }
 
@@ -2809,6 +4504,271 @@ fn say_wrong_source(ledger: &Ledger<Arc<HostAs>>, e: &Event<Arc<HostAs>>) {
 
 /// Compacted-size slots of a page ([`SizePage`]): 8 bytes each.
 const SLOTS_PER_PAGE: u32 = 8192;
+
+// ---------------------------------------------------------------------------
+// Title bytes written again (`VICTORY_HW_RT_REUSE=1`)
+// ---------------------------------------------------------------------------
+//
+// The title frees no memory when it is done with a bottom-level structure:
+// it writes the next one over its bytes. The host one of the first stayed
+// for good (keyed by an address nothing names any more): about half of the
+// structures' memory after ten minutes. With the switch:
+// - Each BLAS write (build, refit, rehydrate, copy) is followed in its list
+//   by a copy of the 8 bytes of the header the title's builder wrote at its
+//   address into a slot read back ([`HwRtManager::head_tickets`]): the
+//   header as it is at that place in the card's order, whatever is written
+//   there later. It says how many bytes the structure has on the console
+//   ([`packed_extent`]).
+// - Once the list is done the header waits for the next card point
+//   ([`reuse_step`]: the submitting thread, before a submission's steps).
+//   There a structure whose bytes share a byte with those of one the title
+//   wrote later, in the card's order ([`Placed::wrote`]), goes from the
+//   ledger and the tap's map ([`Reuse::landed`]). Both sizes are the
+//   headers' own; one with no header read is never judged.
+// A structure dropped wrongly would be named by an instance with no host
+// BLAS (the losses line; [`Reuse::dropped`] says whether the first was one
+// of these) or asked for as a copy's source (counted here).
+
+/// `VICTORY_HW_RT_REUSE=1`: host structures of console structures the
+/// title wrote another over are dropped. Off by default.
+fn reuse_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REUSE").is_some_and(|v| v == "1"))
+}
+
+/// 0 headers asked for, 1 with no copy of title memory at the address, 2
+/// with no slot, 3 landed (their list done), 4 of a write no longer the one
+/// at its address, 5 holding no structure's header, 6 extents known; 7
+/// structures dropped, 8 their host bytes, 9 updates asked of one dropped
+/// here (a failure; built in full), 10 of them
+/// dropped as they landed (a later write's header landed first); 11 older
+/// ones found that no longer stood (nothing dropped), 12 writes over their
+/// own copy's source (not judged); 13 us in the step, 14 its longest (us),
+/// 15 copies asked of a source dropped here (a failure).
+static REUSE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// The header of one BLAS write, copied back by its list: `wrote` is set
+/// by the list's step ([`HwRtManager::heads_step`]) when the write stands
+/// at `va` in the ledger.
+struct HeadTicket {
+    va: u64,
+    serial: u64,
+    /// A copy's source (0: none).
+    src: u64,
+    slot: Slot,
+    wrote: AtomicU64,
+}
+
+/// A header ticket its list holds: dropped when the list is reset after
+/// its last execution, when the slot holds what the card copied.
+struct HeadHold(Arc<HeadTicket>);
+
+impl Drop for HeadHold {
+    fn drop(&mut self) {
+        let t = &self.0;
+        let wrote = t.wrote.load(Ordering::Relaxed);
+        if wrote != 0
+            && let Some(mgr) = manager()
+        {
+            let header = mgr.size_at(t.slot.0);
+            mgr.heads.lock().unwrap_or_else(|e| e.into_inner()).push(HeadBack { va: t.va, wrote, src: t.src, header });
+        }
+    }
+}
+
+/// A header landed: of the write `wrote` at `va`.
+#[derive(Clone, Copy)]
+struct HeadBack {
+    va: u64,
+    wrote: u64,
+    src: u64,
+    header: u64,
+}
+
+/// The bytes a write has on the console, from its header.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    bytes: u64,
+    wrote: u64,
+}
+
+/// What a header landing means ([`Reuse::landed`]).
+#[derive(Debug, Default, PartialEq)]
+struct Landed {
+    /// Older writes its bytes share a byte with: address and write.
+    older: Vec<(u64, u64)>,
+    /// A later write's bytes share a byte with its own.
+    own: bool,
+    /// It shares bytes with its own copy's source (not judged).
+    source: bool,
+}
+
+/// The bytes of the writes whose headers landed, by address: no two share a
+/// byte (but a copy and its source), so one below at most reaches an
+/// address.
+#[derive(Default)]
+struct Reuse {
+    spans: std::collections::BTreeMap<u64, Span>,
+    /// The addresses of those dropped, and when (ms).
+    dropped: HashMap<u64, u64>,
+}
+
+impl Reuse {
+    /// The write `wrote` at `va` has `bytes` there (`src`: its copy's
+    /// source, 0 for none). The older writes sharing a byte with it leave
+    /// the book and are told; if a later one does, it is not noted and
+    /// that is told. A write at the same address takes the older one's
+    /// place (the ledger did that already).
+    fn landed(&mut self, va: u64, bytes: u64, wrote: u64, src: u64) -> Landed {
+        let end = va.saturating_add(bytes);
+        let below = self.spans.range(..va).next_back().filter(|&(&a, s)| a.saturating_add(s.bytes) > va);
+        let over: Vec<(u64, Span)> = below.into_iter().chain(self.spans.range(va..end)).map(|(&a, &s)| (a, s)).collect();
+        let mut out = Landed::default();
+        for (a, s) in over {
+            if a == va {
+                if s.wrote > wrote {
+                    // (Its header landed after a later write's there.)
+                    return out;
+                }
+            } else if a == src {
+                out.source = true;
+            } else if s.wrote < wrote {
+                self.spans.remove(&a);
+                out.older.push((a, s.wrote));
+            } else {
+                out.own = true;
+            }
+        }
+        if out.own {
+            self.spans.remove(&va);
+        } else {
+            self.spans.insert(va, Span { bytes, wrote });
+        }
+        out
+    }
+
+    /// Title memory `[lo, hi)` was freed: nothing is noted there.
+    fn forget(&mut self, lo: u64, hi: u64) {
+        let gone: Vec<u64> = self.spans.range(lo..hi).map(|(&a, _)| a).collect();
+        for a in gone {
+            self.spans.remove(&a);
+        }
+        self.dropped.retain(|&a, _| !(lo <= a && a < hi));
+    }
+}
+
+/// The headers landed since the last card point, judged
+/// (`VICTORY_HW_RT_REUSE`): `crate::host`'s submission, under its lock,
+/// before the steps of its lists (so after every list submitted before).
+/// The structures the title wrote over go from the ledger (the remap tables
+/// are written again without them) and from the tap's map; their memory
+/// goes when nothing in flight holds them, as with freed title memory.
+pub(crate) fn reuse_step() {
+    if !reuse_on() {
+        return;
+    }
+    let Some(mgr) = manager() else { return };
+    let heads = std::mem::take(&mut *mgr.heads.lock().unwrap_or_else(|e| e.into_inner()));
+    if heads.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let count = |i: usize, n: u64| REUSE[i].fetch_add(n, Ordering::Relaxed);
+    // (Let go with no lock held.)
+    let mut gone: Vec<Arc<HostAs>> = Vec::new();
+    let mut said: Vec<(u64, u64, u64, u64)> = Vec::new();
+    {
+        let mut registry = mgr.registry.write().unwrap_or_else(|e| e.into_inner());
+        let mut ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book = mgr.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        for h in heads {
+            count(3, 1);
+            if !ledger.map.get(&h.va).is_some_and(|p| p.blas && p.wrote == h.wrote) {
+                count(4, 1);
+                continue;
+            }
+            let Some(bytes) = packed_extent(h.header) else {
+                count(5, 1);
+                continue;
+            };
+            count(6, 1);
+            let landed = book.landed(h.va, bytes, h.wrote, h.src);
+            count(12, u64::from(landed.source));
+            let mut victims = landed.older;
+            if landed.own {
+                victims.push((h.va, h.wrote));
+            }
+            for (va, wrote) in victims {
+                let Some(placed) = ledger.drop_write(va, wrote) else {
+                    count(11, 1);
+                    continue;
+                };
+                let host_bytes = placed.host.mem().map_or(0, |m| m.size);
+                count(7, 1);
+                count(8, host_bytes);
+                count(10, u64::from(va == h.va));
+                if registry.get(&va).is_some_and(|e| Arc::ptr_eq(&e.host, &placed.host)) {
+                    gone.extend(registry.remove(&va).map(|e| e.host));
+                }
+                book.dropped.insert(va, now);
+                said.push((va, host_bytes, h.va, bytes));
+                gone.push(placed.host);
+            }
+        }
+    }
+    drop(gone);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    for (va, host_bytes, by, bytes) in said {
+        if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+            tracing::info!(
+                console = format_args!("{va:#x}"),
+                host_bytes,
+                by = format_args!("{by:#x}"),
+                by_bytes = bytes,
+                "hwrt: a structure the title wrote another over is dropped (VICTORY_HW_RT_REUSE; the first 64 are said)"
+            );
+        }
+    }
+    let us = started.elapsed().as_micros() as u64;
+    count(13, us);
+    REUSE[14].fetch_max(us, Ordering::Relaxed);
+}
+
+/// The report's line of [`REUSE`].
+fn reuse_line(r: &[u64; 16], spans: usize, waiting: usize, first_missing: Option<u64>) -> String {
+    format!(
+        "hardware RT title bytes written again (VICTORY_HW_RT_REUSE; since the start): headers asked for after a \
+         write {} (no copy of title memory there {}, no slot {}), landed {} (of a write no longer at its address {}, \
+         no structure's header {}), extents known {} (noted now {spans}, waiting for a card point {waiting}). \
+         Structures the title wrote another over, dropped: {} ({} MB of host structures), of them as their own \
+         header landed {}; older ones no longer standing {}; writes over their own source (not judged) {}. CHECK \
+         (must be 0): copies asked of a source dropped here {}, updates asked of one dropped here (built in full) \
+         {}; the first instance named with no host BLAS (the \
+         losses line) is one dropped here: {}. The step: {} ms in all, longest {} us",
+        r[0],
+        r[1],
+        r[2],
+        r[3],
+        r[4],
+        r[5],
+        r[6],
+        r[7],
+        r[8] >> 20,
+        r[10],
+        r[11],
+        r[12],
+        r[15],
+        r[9],
+        match first_missing {
+            None => "none named".to_owned(),
+            Some(0) => "no".to_owned(),
+            Some(ms) => format!("YES, dropped at {ms} ms (THE RULE IS WRONG)"),
+        },
+        r[13] / 1000,
+        r[14],
+    )
+}
 
 /// Which compacted-size slots are free: a slot taken is its ticket's alone
 /// until the ticket goes ([`Slot`]), which is after the list writing it was
@@ -3070,6 +5030,10 @@ struct CachedBlasTable {
     version: u64,
     cap: u32,
     entries: Vec<[u64; 2]>,
+    /// `VICTORY_HW_RT_NAMED`: the index of each slot's structure in the
+    /// marks ([`MarkBook::index`]; [`MARK_NONE`] for an empty slot or a
+    /// structure with none). Empty without the switch.
+    indices: Vec<u32>,
     /// The buffers of the BLASes in `entries`.
     refs: Option<Arc<BlasRefs>>,
     /// BLASes that found no slot (never with the table's sizing), or had no
@@ -3248,8 +5212,13 @@ impl Drop for DecodedIb {
 struct HwRtManager {
     device: ID3D12Device,
     device5: ID3D12Device5,
+    /// [`REMAP_HLSL`]: its root signature and program; with `marks`, those
+    /// of its second form (`MARKS`).
     remap_root: ID3D12RootSignature,
     remap_pso: ID3D12PipelineState,
+    /// `VICTORY_HW_RT_NAMED=1`: the marks the remap sets ([`Marks`]).
+    /// Without the switch none, and the remap is the plain one.
+    marks: Option<Marks>,
     /// `SANITIZE_HLSL`: its root signature, `clamp_ib`, `copy_vb`.
     sanitize_root: ID3D12RootSignature,
     clamp_ib_pso: ID3D12PipelineState,
@@ -3305,6 +5274,12 @@ struct HwRtManager {
     /// after its list is done ([`interlude`]). Lock order: this, then
     /// `registry`, then `ledger`.
     compactions: Mutex<HashMap<u64, Arc<Ticket>>>,
+    /// `VICTORY_HW_RT_REUSE`: the headers landed, for the next card point
+    /// ([`reuse_step`]).
+    heads: Mutex<Vec<HeadBack>>,
+    /// `VICTORY_HW_RT_REUSE`: the bytes each write has on the console.
+    /// Locked inside the ledger's lock.
+    reuse: Mutex<Reuse>,
     /// Compacted-size slots ([`SizeSlots`]).
     sizes: Mutex<SizeSlots>,
 }
@@ -3960,6 +5935,175 @@ pub(crate) fn report_line(frames: f64) {
         o(4),
         o(5),
     );
+    if named_on() {
+        let n = |i: usize| NAMED[i].load(Ordering::Relaxed);
+        let now = now_ms();
+        // (The card's counts of the marks, beside its found and missing.)
+        let (marked, no_index) = {
+            let pool = mgr.pool.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: a persistently mapped 256-byte readback buffer.
+            pool.stats_rb.as_ref().map_or((0, 0), |&(_, ptr)| unsafe { (ptr.add(4).read_volatile(), ptr.add(5).read_volatile()) })
+        };
+        // The TLASes followed, by whether the ledger holds one there still;
+        // the ledger is let go before the book is taken.
+        let tlas: Vec<TlasSeen> = mark_book().tlas.clone();
+        let there: Vec<bool> = {
+            let ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            tlas.iter().map(|t| ledger.map.get(&t.va).is_some_and(|p| !p.blas)).collect()
+        };
+        let tlases: Vec<String> = tlas
+            .iter()
+            .zip(there)
+            .map(|(t, there)| {
+                format!(
+                    "{:#x}{} built {} times, last {} ms ago with {} instances",
+                    t.va,
+                    if there { "" } else { " (no longer there)" },
+                    t.steps,
+                    now.saturating_sub(t.when),
+                    t.instances,
+                )
+            })
+            .collect();
+        let (held, given, looked) = {
+            let book = mark_book();
+            (book.at.len(), book.slots.len(), book.looked)
+        };
+        let looked = match looked {
+            None if mgr.marks.is_none() => "no marks: their memory could not be made".to_owned(),
+            None => "no copy back looked at yet".to_owned(),
+            Some((sent, look)) => {
+                let class = |i: usize| format!("{} ({} MB)", look.classes[i].0, look.classes[i].1 >> 20);
+                format!(
+                    "structures as of the copy back looked at last, {} ms ago: named now (by a build since the oldest \
+                     last build of a top-level structure still there) {}; by none since, and last named under 10 s \
+                     before {}, 10 to 60 s {}, 60 s to 5 min {}, longer {}; never named since written {}; first \
+                     in a table made after the copy back (not judged) {}",
+                    now.saturating_sub(sent.ms),
+                    class(0),
+                    class(1),
+                    class(2),
+                    class(3),
+                    class(4),
+                    class(5),
+                    class(6),
+                )
+            }
+        };
+        let both = |i: usize| format!("{} ({} MB)", n(i), n(i + 1) >> 20);
+        tracing::info!(
+            "hardware RT bottom-level structures by the top-level ones naming them (VICTORY_HW_RT_NAMED: counted only, \
+             nothing dropped; marked on the card by the instance remap; since the start): top-level builds {}, of \
+             them {} of an address past the {} followed; check: instances the card found a structure for {} = marked \
+             {} + found without an index {} ({}; the card's counts, as of its last copy back, each wrapping at \
+             4294967296); instances naming no structure {}; structures in the table without an index {} (structures \
+             with one {}, indices ever given {} of {}); marks copied back {} times, looked at {}; {}; marks later \
+             than their copy back's place {} (a fault if not 0). Since the start, from one look to the next: named \
+             again after more than 60 s named by none {}, of them after more than 5 min {}; first named more than 60 \
+             s after written {}. Top-level addresses [{}]. Tables made again with indices {}, structures of them \
+             asked for by address {} (the others carry their index); time giving indices {} ms (longest {} us), \
+             looking {} ms (longest {} us)",
+            n(0),
+            n(1),
+            NAMED_TLAS,
+            found,
+            marked,
+            no_index,
+            if found == marked.wrapping_add(no_index) { "holds" } else { "DOES NOT HOLD" },
+            missing,
+            n(40),
+            held,
+            given,
+            MARK_WORDS,
+            n(2),
+            n(3),
+            looked,
+            n(10),
+            both(4),
+            both(6),
+            both(8),
+            tlases.join("; "),
+            n(19),
+            n(29),
+            n(11) / 1000,
+            n(12),
+            n(13) / 1000,
+            n(14),
+        );
+        // The BLASes the tap's map keeps, by whether the bytes the title
+        // gave them are known; those another was written inside of and that
+        // are kept still. The book's addresses are copied out first: it is
+        // not held while the map is gone through.
+        let (book_known, book_inside, book_all) = {
+            let book = named_book();
+            let known: std::collections::HashSet<u64> = book.known.keys().copied().collect();
+            let inside: Vec<u64> = book.inside.iter().copied().collect();
+            (known, inside, book.known.len() + book.unknown.len())
+        };
+        let (known, unknown, inside, kept) = {
+            let registry = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
+            let bytes = |va: &u64| {
+                let e = registry.get(va).filter(|e| e.host.kind == AsKind::Blas)?;
+                Some(e.host.mem().map_or(0, |m| m.size))
+            };
+            let (mut known, mut unknown) = ((0u64, 0u64), (0u64, 0u64));
+            for va in registry.keys() {
+                let Some(bytes) = bytes(va) else { continue };
+                let by = if book_known.contains(va) { &mut known } else { &mut unknown };
+                by.0 += 1;
+                by.1 += bytes;
+            }
+            let inside: Vec<u64> = book_inside.iter().filter_map(bytes).collect();
+            (known, unknown, (inside.len() as u64, inside.iter().sum::<u64>()), known.0 + unknown.0)
+        };
+        let dests = |i: usize| format!("{} / {} / {}", n(i), n(i + 1), n(i + 2));
+        tracing::info!(
+            "hardware RT title bytes given to another structure (VICTORY_HW_RT_NAMED: counted only, nothing dropped; \
+             since the start). The bytes a structure has on the console are known only for a build whose size the \
+             title asked: requests with it asked / not asked: top-level {} / {}, updates {} / {}, full builds {} / \
+             {}; rehydrates {} and copies {}, never known. Bottom-level structures written at an address inside the \
+             known bytes of another kept / where the nearest kept below has bytes not known (cannot be told) / clear \
+             of the nearest below: builds {}, rehydrates {}, copies {}; inside the bytes of their own source (not \
+             trusted, not noted) {}. Structures so written inside, once each until written again: {}; of them kept \
+             now {} ({} MB). Kept now with bytes known {} ({} MB), not known {} ({} MB). What a copy's or a \
+             rehydrate's own bytes hold of other structures is not told at all. Host structures put where another \
+             bottom-level one was keyed (the same address) {}. The addresses followed here {} beside the {} \
+             bottom-level ones the tap keeps (followed without the tap's map being asked: they differ by calls in \
+             flight, or by a way an address goes that is not followed). Time at the tap waiting {} ms (longest {} \
+             us), working {} ms (longest {} us)",
+            n(21),
+            n(22),
+            n(23),
+            n(24),
+            n(25),
+            n(26),
+            n(27),
+            n(36) + n(37) + n(38),
+            dests(30),
+            dests(33),
+            dests(36),
+            n(28),
+            n(39),
+            inside.0,
+            inside.1 >> 20,
+            known.0,
+            known.1 >> 20,
+            unknown.0,
+            unknown.1 >> 20,
+            n(20),
+            book_all,
+            kept,
+            n(15) / 1000,
+            n(16),
+            n(17) / 1000,
+            n(18),
+        );
+        // Which of them are dead on the console: the counts as of the last
+        // look at the marks (the headers are read on the judging thread).
+        let t = named_book().tally;
+        tracing::info!("{}", dead_line(&t, &std::array::from_fn(|i| DEAD[i].load(Ordering::Relaxed))));
+        tracing::info!("{}", dead_detail(&t));
+    }
     // Values, not dispatches: each position of a class and each triangle,
     // every time a build is given it (decoded meshlet indices kept for the
     // next builds are counted when decoded).
@@ -4013,6 +6157,15 @@ pub(crate) fn report_line(frames: f64) {
         card[0],
         z(9),
     ];
+    if reuse_on() {
+        let (spans, was_dropped) = {
+            let book = mgr.reuse.lock().unwrap_or_else(|e| e.into_inner());
+            (book.spans.len(), (missing != 0).then(|| book.dropped.get(&first).copied().unwrap_or(0)))
+        };
+        let waiting = mgr.heads.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let r: [u64; 16] = std::array::from_fn(|i| REUSE[i].load(Ordering::Relaxed));
+        tracing::info!("{}", reuse_line(&r, spans, waiting, was_dropped));
+    }
     let line = format!(
         "hardware RT losses (each a bug to fix; 0 is parity): geometries not given {}, instances naming a BLAS with \
          no host one {} (first {first:#x}; found {found}; since the start), CPU rehydrates with no host BLAS {}, \
@@ -4072,7 +6225,17 @@ fn create_default_buffer(
             &mut res,
         )?;
     }
-    res.ok_or_else(windows::core::Error::empty)
+    let buffer = res.ok_or_else(windows::core::Error::empty)?;
+    // (For a page fault's address: `crate::host::range_made`.)
+    let kind = if state != D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+        RangeKind::Card
+    } else if bytes == crate::pool::BLOCK {
+        RangeKind::StructureBlock
+    } else {
+        RangeKind::Structure
+    };
+    crate::host::range_made(kind, &buffer);
+    Ok(buffer)
 }
 
 /// A host structure's buffer of `size` bytes (counted alive, `STATS[14]`,
@@ -4176,7 +6339,9 @@ fn create_cpu_buffer(
             &mut res,
         )?;
     }
-    res.ok_or_else(windows::core::Error::empty)
+    let buffer = res.ok_or_else(windows::core::Error::empty)?;
+    crate::host::range_made(RangeKind::Cpu, &buffer);
+    Ok(buffer)
 }
 
 /// The list to record into now: through [`crate::host::HostList`]'s own,
@@ -4203,7 +6368,21 @@ fn root_pipeline(
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
-        let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_5_1"))?;
+        // (`VICTORY_HW_RT_NAMED=1`: the marks' buffers, and with them the
+        // remap's second form. If they cannot be made, said, and the plain
+        // remap runs: nothing is counted.)
+        let marks = named_on()
+            .then(|| Marks::new(device))
+            .and_then(|made| {
+                made.inspect_err(|e| {
+                    tracing::error!(error = %e, "hwrt: no memory for the marks of VICTORY_HW_RT_NAMED: nothing is marked")
+                })
+                .ok()
+            });
+        let code = match &marks {
+            Some(_) => crate::host::compile(&remap_marks_hlsl(), s!("remap"), s!("cs_5_1"))?,
+            None => crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_5_1"))?,
+        };
         // SAFETY: the compiled code carries its root signature.
         let remap_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code)? };
         let remap_pso = root_pipeline(device, &code, &remap_root)?;
@@ -4305,6 +6484,7 @@ impl HwRtManager {
             device5,
             remap_root,
             remap_pso,
+            marks,
             sanitize_root,
             clamp_ib_pso,
             copy_vb_pso,
@@ -4324,6 +6504,8 @@ impl HwRtManager {
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
+            heads: Mutex::new(Vec::new()),
+            reuse: Mutex::new(Reuse::default()),
             sizes: Mutex::new(SizeSlots::default()),
         })
     }
@@ -4432,6 +6614,9 @@ impl HwRtManager {
         let (host, new) =
             tap_take(&self.registry, va, kind, need, avoid, made, write, &|k, n| self.new_as(k, n))?;
         let Some(was) = new else { return Some(host) };
+        if kind == AsKind::Blas && was == Some(AsKind::Blas) && named_on() {
+            NAMED[20].fetch_add(1, Ordering::Relaxed);
+        }
         if let (AsKind::Tlas, Some(mem)) = (kind, host.mem()) {
             // (A handful in a run: matched against the losses line's missed
             // TLAS addresses. `replaced_blas`: a BLAS was keyed there;
@@ -4511,6 +6696,7 @@ impl HwRtManager {
                 let made = made.inspect_err(|e| tracing::error!(error = %e, bucket, "hwrt: no build memory")).ok()?;
                 SANITY[4].fetch_add(1, Ordering::Relaxed);
                 SANITY[5].fetch_add(bucket, Ordering::Relaxed);
+                crate::host::range_made(if kept { RangeKind::LeaseInputs } else { RangeKind::Lease }, &made);
                 made
             }
         };
@@ -4783,6 +6969,14 @@ impl HwRtManager {
                     bytes += e.host.mem().map_or(0, |m| m.size);
                 }
             }
+            // (`VICTORY_HW_RT_NAMED`: its book of the title's bytes follows
+            // the map, here where the map is held.)
+            if named_on() {
+                let mut book = named_book();
+                for &va in &inside {
+                    book.forget(va, va.saturating_add(1));
+                }
+            }
             self.ledger.lock().unwrap_or_else(|e| e.into_inner()).free(seq, b.dest_va + 1, b.dest_va.saturating_add(size));
             count(0, inside.len() as u64);
             count(1, bytes);
@@ -4861,6 +7055,15 @@ impl HwRtManager {
                 let (source, history) = if was_update_req && req.source_va != 0 {
                     let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
                     let e = registry.get(&req.source_va).filter(|e| e.host.kind == AsKind::Blas);
+                    // (`VICTORY_HW_RT_REUSE`: an update of a structure
+                    // dropped as written over is built in full, and counted:
+                    // the title still used it.)
+                    if e.is_none()
+                        && reuse_on()
+                        && self.reuse.lock().unwrap_or_else(|e| e.into_inner()).dropped.contains_key(&req.source_va)
+                    {
+                        REUSE[9].fetch_add(1, Ordering::Relaxed);
+                    }
                     let history = e.map_or((0, 0, 0, false), |e| {
                         (
                             e.host.updates.load(Ordering::Relaxed),
@@ -4971,6 +7174,9 @@ impl HwRtManager {
             // (A source with no host structure: the copy has none either.
             // Counted as a loss.)
             COPY_SRC_MISSING.fetch_add(1, Ordering::Relaxed);
+            if reuse_on() && self.reuse.lock().unwrap_or_else(|e| e.into_inner()).dropped.contains_key(&src_va) {
+                REUSE[15].fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         };
         let flags = made.as_ref().map(|m| m.base_flags);
@@ -4998,6 +7204,58 @@ impl HwRtManager {
         };
         for ((_, t), armed) in tickets.iter().zip(armed) {
             self.arm(t, armed);
+        }
+    }
+
+    /// `VICTORY_HW_RT_REUSE`, right after the commands of BLAS `writes`
+    /// (console address, host structure's serial, a copy's source or 0) in
+    /// `list`: the 8 bytes at each address, as the title's builder left
+    /// them at this place in the card's order, copied into a slot read
+    /// back. The tickets, held by the list; its step tells each its write
+    /// ([`HwRtManager::heads_step`]). A write with no copy of title memory
+    /// at its address or no slot gets none (counted: it is never judged).
+    fn head_tickets(&self, list: &HostList, writes: &[(u64, u64, u64)]) -> Vec<Arc<HeadTicket>> {
+        if !reuse_on() || writes.is_empty() {
+            return Vec::new();
+        }
+        let Some(l) = list4(list) else { return Vec::new() };
+        let mut tickets = Vec::with_capacity(writes.len());
+        // SAFETY: an open list (the copies wait for the builder's writes).
+        unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+        for &(va, serial, src) in writes {
+            REUSE[0].fetch_add(1, Ordering::Relaxed);
+            let Some(shadow) = crate::shadow::find(va, 8) else {
+                REUSE[1].fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let Some((slot, _, readback, _, off)) = self.size_slot() else {
+                REUSE[2].fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            shadow.refresh(list, va, 8);
+            list.keep(&shadow.buffer);
+            list.keep(&readback);
+            // SAFETY: an open list; the copy of title memory and the
+            // readback page live and kept on it, 8 bytes inside both.
+            unsafe { l.CopyBufferRegion(&readback, off, &shadow.buffer, shadow.offset(va), 8) };
+            let ticket = Arc::new(HeadTicket { va, serial, src, slot, wrote: AtomicU64::new(0) });
+            list.hold(Box::new(HeadHold(ticket.clone())));
+            tickets.push(ticket);
+        }
+        tickets
+    }
+
+    /// A list's step, after its ledger events: each header ticket is told
+    /// the write it is of, if its structure stands at its address here.
+    fn heads_step(&self, tickets: &[Arc<HeadTicket>]) {
+        if tickets.is_empty() {
+            return;
+        }
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        for t in tickets {
+            if let Some(p) = ledger.map.get(&t.va).filter(|p| p.blas && p.serial == t.serial) {
+                t.wrote.store(p.wrote, Ordering::Relaxed);
+            }
         }
     }
 
@@ -5395,17 +7653,233 @@ impl HwRtManager {
         }
     }
 
+    /// `VICTORY_HW_RT_NAMED`, a step right after a copy back of the marks
+    /// was recorded: what the copy holds, as the card's order stands here
+    /// ([`Sent`]). A look takes it once its submission is through.
+    fn marks_sent(&self) {
+        let (submission, _) = crate::host::submissions();
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book = mark_book();
+        let horizon = book.horizon(|tlas| ledger.map.get(&tlas).is_some_and(|p| !p.blas));
+        book.sent = Some(Sent { stamp: book.stamp, horizon, ms: now_ms(), submission });
+        NAMED[2].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `VICTORY_HW_RT_NAMED`: a look at the copy back sent last, if its
+    /// submission is through and it was not looked at. Called before the
+    /// next copy back is recorded, so none is on its way into the memory
+    /// read here unless a step says so after ([`MarkBook::sent`] another:
+    /// then nothing is made of what was read).
+    fn marks_look(&self, marks: &Marks) {
+        let (sent, given) = {
+            let book = mark_book();
+            let Some(sent) = book.sent.filter(|s| book.looked.is_none_or(|(l, _)| l != *s)) else { return };
+            (sent, book.slots.len() as u32)
+        };
+        if sent.submission > crate::host::submissions().1 {
+            return;
+        }
+        let began = std::time::Instant::now();
+        // (The words of the indices given: an index given since has a
+        // structure written after the copy, which is not read for.)
+        let mut words = vec![0u32; given.min(MARK_WORDS) as usize];
+        // SAFETY: `MARK_WORDS` words mapped for good, of which no more are
+        // read, into a buffer of our own that long.
+        unsafe { std::ptr::copy_nonoverlapping(marks.ptr, words.as_mut_ptr(), words.len()) };
+        // (The second half: the marks of instances a ray can reach.)
+        let mut seen = vec![0u32; words.len()];
+        // SAFETY: as above, `MARK_WORDS` words on: the buffer has twice that.
+        unsafe { std::ptr::copy_nonoverlapping(marks.ptr.add(MARK_WORDS as usize), seen.as_mut_ptr(), seen.len()) };
+        let mut book = mark_book();
+        if book.sent != Some(sent) {
+            return;
+        }
+        let look = book.look(sent, |index| words.get(index as usize).copied().unwrap_or(0));
+        let visible = book.visible(sent, |index| seen.get(index as usize).copied().unwrap_or(0));
+        book.looked = Some((sent, look));
+        let judged = std::mem::take(&mut book.judged);
+        drop(book);
+        named_judge(judged, visible, now_ms());
+        let count = |i: usize, by: (u64, u64)| {
+            NAMED[i].fetch_add(by.0, Ordering::Relaxed);
+            NAMED[i + 1].fetch_add(by.1, Ordering::Relaxed);
+        };
+        NAMED[3].fetch_add(1, Ordering::Relaxed);
+        count(4, look.back);
+        count(6, look.back_long);
+        count(8, look.late);
+        NAMED[10].fetch_add(look.ahead, Ordering::Relaxed);
+        let us = began.elapsed().as_micros() as u64;
+        NAMED[13].fetch_add(us, Ordering::Relaxed);
+        NAMED[14].fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// `VICTORY_HW_RT_NAMED`, at the tap before the builds of one call are
+    /// planned: each request counted by whether the title asked its size,
+    /// and each BLAS written by where it starts against the bytes known of
+    /// the structures kept ([`NamedBook::starts_inside`]). Counted only;
+    /// the tap's map is not asked.
+    /// `slots`: where the title has each build's compacted size written (0
+    /// or missing: nowhere). Each BLAS written is also judged against the
+    /// bytes of the others kept, both ways ([`NamedBook::kill`]); a
+    /// rehydrate's bytes are its packed header's, read before the book is
+    /// taken ([`peek_title`]).
+    fn named_tap(&self, builds: &[OwnedBuild], slots: &[u64]) {
+        let began = std::time::Instant::now();
+        let count = |i: usize, by: u64| NAMED[i].fetch_add(by, Ordering::Relaxed);
+        let dead = |i: usize, by: u64| DEAD[i].fetch_add(by, Ordering::Relaxed);
+        let now = now_ms();
+        let heads: Vec<Option<u64>> = builds
+            .iter()
+            .map(|b| {
+                if !b.is_rehydrate || b.is_tlas || b.dest_va == 0 || b.geometries.is_empty() {
+                    return None;
+                }
+                // (Its header is not read here any more: title memory is
+                // read only on the judging thread, by the looks, which find
+                // it as any other structure's. A read here stalled the
+                // title's thread for up to 21 ms in a play.)
+                dead(8, 1);
+                None
+            })
+            .collect();
+        let sizes: Vec<Option<u64>> = {
+            let sizes = TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+            builds
+                .iter()
+                .map(|b| {
+                    let key = size_key(u32::from(!b.is_tlas), b.flags, b.num_descs, &b.geometries);
+                    sizes.as_ref().filter(|_| !b.is_rehydrate).and_then(|m| m.get(&key).copied())
+                })
+                .collect()
+        };
+        let waited = std::time::Instant::now();
+        let mut book = named_book();
+        let held = std::time::Instant::now();
+        for (i, (b, size)) in builds.iter().zip(sizes).enumerate() {
+            let update = !b.is_rehydrate && pc_build_flags(b.flags).0 & FLAG_PERFORM_UPDATE != 0;
+            if b.is_rehydrate {
+                count(27, 1);
+            } else {
+                let kind = if b.is_tlas { 21 } else if update { 23 } else { 25 };
+                count(kind + usize::from(size.is_none()), 1);
+            }
+            // (As planned: a request with no destination or no geometry
+            // writes no host structure.)
+            if b.is_tlas {
+                // (A top-level structure takes the address in the tap's
+                // map: no bottom-level one is kept there.)
+                if b.dest_va != 0 {
+                    book.forget(b.dest_va, b.dest_va.saturating_add(1));
+                    // (Its own bytes end the bottom-level ones there too.)
+                    dead(13, book.kill(b.dest_va, Extent::of(size), Wrote::Build, 0, now).0);
+                }
+                continue;
+            }
+            if b.dest_va == 0 || b.geometries.is_empty() {
+                continue;
+            }
+            let slot = slots.get(i).copied().unwrap_or(0);
+            if update && b.dest_va == b.source_va {
+                book.updated(b.dest_va);
+                if book.used(b.dest_va) {
+                    dead(20, 1);
+                    dead_first(21, b.dest_va);
+                    wrong("updated in place after", 34, b.dest_va, &book.kept[&b.dest_va], 0, now);
+                }
+                if let Some(k) = book.kept.get_mut(&b.dest_va) {
+                    k.refreshed(now);
+                    if slot != 0 {
+                        k.slot = slot;
+                    }
+                }
+                continue;
+            }
+            if b.source_va != 0 && book.used(b.source_va) {
+                dead(20, 1);
+                dead_first(21, b.source_va);
+                wrong("read by an update after", 34, b.source_va, &book.kept[&b.source_va], 0, now);
+            }
+            named_dest(&mut book, if b.is_rehydrate { 33 } else { 30 }, b.dest_va, b.source_va);
+            book.wrote(b.dest_va, size);
+            let (origin, extent) = if b.is_rehydrate {
+                (Wrote::Rehydrate, Extent::of(heads[i].and_then(packed_extent)))
+            } else {
+                (Wrote::Build, Extent::of(size))
+            };
+            let (killed, own) = book.kill(b.dest_va, extent, origin, b.source_va, now);
+            dead(13, killed);
+            dead(14, u64::from(own));
+            if slot != 0 {
+                dead(0, 1);
+            }
+            book.keep(b.dest_va, Console { slot, header: heads[i], source: b.source_va, ..Console::new(origin, extent, now) });
+        }
+        drop(book);
+        named_tap_cost(held - waited, (waited - began) + held.elapsed());
+    }
+
+    /// `VICTORY_HW_RT_NAMED`, at the tap: a copy writes a BLAS at `dest_va`,
+    /// in bytes not known. Counted as [`HwRtManager::named_tap`]'s.
+    /// `compact`: a `COMPACT` copy, whose bytes are the compacted size the
+    /// title had written into the source's slot and read there before it
+    /// asked for the copy (read here now, with the book let go:
+    /// [`peek_title`]); a `CLONE`'s stay not known.
+    fn named_copy(&self, dest_va: u64, src_va: u64, compact: bool) {
+        let began = std::time::Instant::now();
+        let dead = |i: usize| DEAD[i].fetch_add(1, Ordering::Relaxed);
+        let now = now_ms();
+        // (The source's slot is not read: the title uses its slots again
+        // for each batch, so at the copy one often held another build's
+        // size, and a fifth of the structures judged dead by such a size
+        // were in use. A copy's bytes are its own header's, found by a look.)
+        dead(if compact { 1 } else { 7 });
+        let size = None;
+        let waited = std::time::Instant::now();
+        let mut book = named_book();
+        let held = std::time::Instant::now();
+        if book.used(src_va) {
+            dead(20);
+            dead_first(21, src_va);
+            wrong(if compact { "read by a COMPACT copy after" } else { "read by a CLONE copy after" }, 34, src_va, &book.kept[&src_va], 0, now);
+        }
+        named_dest(&mut book, 36, dest_va, src_va);
+        book.wrote(dest_va, None);
+        let extent = Extent::of(size);
+        let (killed, own) = book.kill(dest_va, extent, Wrote::Copy, src_va, now);
+        DEAD[13].fetch_add(killed, Ordering::Relaxed);
+        DEAD[14].fetch_add(u64::from(own), Ordering::Relaxed);
+        book.keep(dest_va, Console { source: src_va, ..Console::new(Wrote::Copy, extent, now) });
+        drop(book);
+        named_tap_cost(held - waited, (waited - began) + held.elapsed());
+    }
+
     /// A TLAS's step, at its place in the card's order: its instance remap's
     /// table written from the ledger as it stands here (`remap`: the
     /// indirect arguments and the list's [`RemapCell`]; none for a TLAS of
     /// no instances), then the TLAS noted as written. It keeps the BLASes
     /// the table names until its next build.
-    fn tlas_step(&self, seq: u64, va: u64, dest: &Arc<HostAs>, remap: Option<(ArgsAt, &RemapCell)>) {
+    /// `instances` (`VICTORY_HW_RT_NAMED` only): how many it has, noted
+    /// with the stamp its table was just given ([`MarkBook::tlas_step`]).
+    fn tlas_step(
+        &self,
+        seq: u64,
+        va: u64,
+        dest: &Arc<HostAs>,
+        remap: Option<(ArgsAt, &RemapCell)>,
+        instances: Option<u32>,
+    ) {
         let started = std::time::Instant::now();
         let named = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.catch_up(seq);
             let named = remap.and_then(|(args, cell)| self.write_table(&ledger, args, cell));
+            if let Some(n) = instances {
+                NAMED[0].fetch_add(1, Ordering::Relaxed);
+                if !mark_book().tlas_step(va, now_ms(), n) {
+                    NAMED[1].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             let placed = Placed::new(dest.serial, dest.clone(), false, 0, Vec::new());
             ledger.event(&Event::Set { va, placed });
             named
@@ -5426,18 +7900,27 @@ impl HwRtManager {
     /// naming what they named, which is alive).
     fn write_table(&self, ledger: &Ledger<Arc<HostAs>>, args: ArgsAt, cell: &RemapCell) -> Option<Arc<BlasRefs>> {
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+        // (`VICTORY_HW_RT_NAMED`: the stamp of this table as written here,
+        // which its remap marks the structures it finds with.)
+        let stamp = self.marks.as_ref().map(|_| mark_book().next_stamp(now_ms()));
         if cached.version != ledger.version || cached.refs.is_none() {
             let mut live = Vec::new();
             let mut hosts = Vec::new();
             // (A BLAS reaches the ledger only through a build or copy whose
             // translation made its buffer: one without is a bug, left out.)
             let mut unmade = 0;
-            for (c_va, host) in ledger.blases() {
+            // (`VICTORY_HW_RT_NAMED`: with each, its entry of the ledger and
+            // its bytes.)
+            let mut placed = Vec::new();
+            for (c_va, p) in ledger.placed_blases() {
                 if c_va != 0 {
-                    match host.mem() {
+                    match p.host.mem() {
                         Some(mem) => {
                             live.push((c_va, mem.gpu_va));
                             hosts.push(&mem.kept);
+                            if stamp.is_some() {
+                                placed.push((p, mem.size));
+                            }
                         }
                         None => unmade += 1,
                     }
@@ -5445,7 +7928,36 @@ impl HwRtManager {
             }
             // The table at its load factor of at most a half.
             let cap = ((live.len() + 1024) * 2).next_power_of_two().max(4096) as u32;
-            let (entries, named) = table_entries(cap, &live);
+            let (entries, named) = match stamp {
+                None => table_entries(cap, &live),
+                // An index a slot for the marks: its structure's own, kept
+                // from table to table with its entry of the ledger.
+                Some(stamp) => {
+                    let (mut named, mut slots) = (Vec::with_capacity(live.len()), Vec::with_capacity(live.len()));
+                    let entries = table_entries_with(cap, &live, |i, slot| {
+                        named.push(i);
+                        slots.push(slot);
+                    });
+                    let began = std::time::Instant::now();
+                    let structures = named.iter().zip(&slots).map(|(&i, &slot)| {
+                        let (p, bytes) = placed[i];
+                        (slot, live[i].0, &p.mark, p.seq, bytes)
+                    });
+                    let mut book = mark_book();
+                    let asked = book.asked;
+                    let (indices, none) = book.table(cap as usize, structures, stamp, MARK_WORDS);
+                    let asked = book.asked - asked;
+                    drop(book);
+                    cached.indices = indices;
+                    NAMED[40].store(none, Ordering::Relaxed);
+                    NAMED[19].fetch_add(1, Ordering::Relaxed);
+                    NAMED[29].fetch_add(asked, Ordering::Relaxed);
+                    let us = began.elapsed().as_micros() as u64;
+                    NAMED[11].fetch_add(us, Ordering::Relaxed);
+                    NAMED[12].fetch_max(us, Ordering::Relaxed);
+                    (entries, named)
+                }
+            };
             cached.left_out = live.len() - named.len() + unmade;
             let held = named.iter().map(|&i| hosts[i].clone()).collect();
             cached.entries = entries;
@@ -5458,7 +7970,9 @@ impl HwRtManager {
             }
         }
         let cap = cached.cap;
-        let Some(piece) = self.table_piece(u64::from(cap) * 16) else {
+        // (With marks, the slots' indices and the stamp follow the slots.)
+        let bytes = u64::from(cap) * if stamp.is_some() { 20 } else { 16 } + if stamp.is_some() { 4 } else { 0 };
+        let Some(piece) = self.table_piece(bytes) else {
             NOT_DONE.fetch_add(1, Ordering::Relaxed);
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -5471,6 +7985,14 @@ impl HwRtManager {
         // its steps live.
         unsafe {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), piece.ptr.cast::<[u64; 2]>(), cap as usize);
+            if let Some(stamp) = stamp {
+                // (The piece holds `cap * 20 + 4` bytes then; the indices
+                // are made with the slots, as many.)
+                assert_eq!(cached.indices.len(), cap as usize, "an index a slot");
+                let after = piece.ptr.add(cap as usize * 16).cast::<u32>();
+                std::ptr::copy_nonoverlapping(cached.indices.as_ptr(), after, cap as usize);
+                after.add(cap as usize).write_unaligned(stamp);
+            }
             args.0.cast::<u64>().write_unaligned(piece.gpu_va);
             args.0.add(8).cast::<u32>().write_unaligned(cap - 1);
         }
@@ -5500,6 +8022,7 @@ impl HwRtManager {
             Some(piece) => piece,
             None => {
                 let (buffer, ptr) = host()?.upload_buffer(bucket)?;
+                crate::host::range_made(RangeKind::Table, &buffer);
                 // SAFETY: a live resource.
                 let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
                 (buffer, gpu_va, ptr as usize)
@@ -6049,9 +8572,20 @@ impl HwRtManager {
         // (A ticket is of a build, which left its event.)
         let BatchOut { events, tickets, .. } = out;
         if !events.is_empty() {
+            // (`VICTORY_HW_RT_REUSE`: the header of each structure written,
+            // as the title's builder left it here.)
+            let writes: Vec<(u64, u64, u64)> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Set { va, placed } if placed.blas => Some((*va, placed.serial, 0)),
+                    _ => None,
+                })
+                .collect();
+            let heads = self.head_tickets(list, &writes);
             list.defer_host(move || {
                 if let Some(mgr) = manager() {
                     mgr.apply_events(seq, &events, &tickets);
+                    mgr.heads_step(&heads);
                 }
             });
         }
@@ -6514,6 +9048,12 @@ impl HwRtManager {
                 l.SetComputeRootShaderResourceView(1, src_aligned);
                 l.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
                 l.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
+                // (`VICTORY_HW_RT_NAMED`: the remap's second form has the
+                // marks as a sixth parameter.)
+                if let Some(marks) = &self.marks {
+                    list.keep(&marks.buffer);
+                    l.SetComputeRootUnorderedAccessView(5, marks.gpu_va);
+                }
                 l.ExecuteIndirect(&self.remap_sig, 1, &args_buf, args_at, None::<&ID3D12Resource>, 0);
                 l.ResourceBarrier(&[crate::host::transition(
                     &dst_inst_buf,
@@ -6569,9 +9109,11 @@ impl HwRtManager {
         // Its step: the remap's table from the ledger as it stands at this
         // place in the card's order, then the TLAS noted as written there.
         let va = b.dest_va;
+        // (`VICTORY_HW_RT_NAMED`: how many instances it has, for the step.)
+        let instances = self.marks.as_ref().map(|_| if remapped { n } else { 0 });
         list.defer_host(move || {
             if let Some(mgr) = manager() {
-                mgr.tlas_step(seq, va, &dest_as, remap.as_ref().map(|(args, cell)| (*args, &**cell)));
+                mgr.tlas_step(seq, va, &dest_as, remap.as_ref().map(|(args, cell)| (*args, &**cell)), instances);
             }
         });
         STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -6594,6 +9136,39 @@ impl HwRtManager {
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
+            }
+        }
+        drop(pool);
+        // `VICTORY_HW_RT_NAMED`: the marks copied back too, about once a
+        // second, as the counts are; a step after this build's own notes
+        // what the copy holds at its place in the card's order.
+        if let Some(marks) = &self.marks {
+            let (now, last) = (now_ms(), marks.copied.load(Ordering::Relaxed));
+            let due = now.saturating_sub(last) >= MARK_COPY_MS
+                && marks.copied.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+            if due {
+                self.marks_look(marks);
+                list.keep(&marks.buffer);
+                list.keep(&marks.back);
+                // SAFETY: an open list, buffers kept on it.
+                unsafe {
+                    l.ResourceBarrier(&[crate::host::transition(
+                        &marks.buffer,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    l.CopyBufferRegion(&marks.back, 0, &marks.buffer, 0, u64::from(MARK_WORDS) * 8);
+                    l.ResourceBarrier(&[crate::host::transition(
+                        &marks.buffer,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+                list.defer_host(|| {
+                    if let Some(mgr) = manager() {
+                        mgr.marks_sent();
+                    }
+                });
             }
         }
         STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -6732,10 +9307,15 @@ impl HwRtManager {
             src: src_va,
             src_serial: src.serial,
         };
+        // (`VICTORY_HW_RT_REUSE`: the header of the copy, as the title's
+        // builder left it here.)
+        let heads =
+            if dest.kind == AsKind::Blas { self.head_tickets(list, &[(dest_va, dest.serial, src_va)]) } else { Vec::new() };
         let (dest, src) = (dest.clone(), src.clone());
         list.defer_host(move || {
             if let Some(mgr) = manager() {
                 mgr.copied_step(seq, &event, &dest, &src, ticket.as_ref());
+                mgr.heads_step(&heads);
             }
         });
     }
@@ -6785,14 +9365,38 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
     for b in builds.iter().filter(|b| b.is_tlas) {
         note_title_tlas_build(b, "batched2");
     }
-    record_builds(list, builds);
+    // (`VICTORY_HW_RT_NAMED`: where the title has each one's compacted size
+    // written, from the post-build requests the builder was just given.)
+    let slots: Vec<u64> = if named_on() {
+        (0..num_descs as usize)
+            .map(|i| {
+                // SAFETY: as above.
+                let d = unsafe { descs.add(i).read_unaligned() };
+                let n = d.num_postbuild_info_descs as usize;
+                if d.postbuild_info_descs.is_null() || n == 0 || n > 8 {
+                    return 0;
+                }
+                // SAFETY: the description's `n` post-build requests, which
+                // the title's builder read in the same call.
+                let postbuild: Vec<XboxPostbuildDesc> =
+                    (0..n).map(|j| unsafe { d.postbuild_info_descs.add(j).read_unaligned() }).collect();
+                compacted_slot(&postbuild)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    record_builds(list, builds, &slots);
 }
 
 /// The build requests of one tapped call: their host structures fixed now,
 /// on the title's thread ([`HwRtManager::plan`]), then recorded at this place
 /// of its list.
-fn record_builds(list: This, builds: Vec<OwnedBuild>) {
+fn record_builds(list: This, builds: Vec<OwnedBuild>, slots: &[u64]) {
     let Some(mgr) = manager() else { return };
+    if named_on() {
+        mgr.named_tap(&builds, slots);
+    }
     mgr.drop_built_over(&builds);
     let seq = next_seq();
     let planned = mgr.plan(seq, builds);
@@ -6811,7 +9415,9 @@ pub fn build_single(list: This, desc: *const XboxBuildDesc) {
     if build.is_tlas {
         note_title_tlas_build(&build, "single");
     }
-    record_builds(list, vec![build]);
+    // (Its post-build requests are not handed on by the tap: the title
+    // imports the batched build only.)
+    record_builds(list, vec![build], &[]);
 }
 
 /// The request of a build description.
@@ -6865,7 +9471,7 @@ pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc
         })
         .collect::<Vec<_>>();
     STATS[3].fetch_add(builds.len() as u64, Ordering::Relaxed);
-    record_builds(list, builds);
+    record_builds(list, builds, &[]);
 }
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureX` (on the CPU,
@@ -6904,6 +9510,9 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
     COMPACT[usize::from(mode == 1)].fetch_add(1, Ordering::Relaxed);
     let seq = next_seq();
     let Some((dest, src, src_flags)) = mgr.plan_copy(seq, dest_va, src_va) else { return };
+    if named_on() && dest.kind == AsKind::Blas {
+        mgr.named_copy(dest_va, src_va, mode == 1);
+    }
     // A COMPACT copy is compacted only into a BLAS (a TLAS's address is
     // named at binds) whose source, as the title's calls left it, allows
     // compaction and is never updated; the others stay clones (counted).
@@ -7123,7 +9732,15 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
             }
             keep
         });
+        // (`VICTORY_HW_RT_NAMED`: its book of the title's bytes follows the
+        // map, here where the map is held.)
+        if named_on() {
+            named_book().forget(lo, hi);
+        }
         mgr.ledger.lock().unwrap_or_else(|e| e.into_inner()).free(seq, lo, hi);
+        if reuse_on() {
+            mgr.reuse.lock().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
+        }
         before - map.len()
     };
     for va in tlases {
@@ -7787,7 +10404,11 @@ mod tests {
                 String::from_utf8_lossy(text).into_owned()
             })
         }
-        let failed: Vec<String> = [(SANITIZE_HLSL, s!("clamp_ib")), (SANITIZE_HLSL, s!("copy_vb")), (REMAP_HLSL, s!("remap"))]
+        // (The remap in both its forms.)
+        let marks = remap_marks_hlsl();
+        let programs =
+            [(SANITIZE_HLSL, s!("clamp_ib")), (SANITIZE_HLSL, s!("copy_vb")), (REMAP_HLSL, s!("remap")), (marks.as_str(), s!("remap"))];
+        let failed: Vec<String> = programs
             .into_iter()
             .filter_map(|(hlsl, entry)| match crate::host::compile(hlsl, entry, s!("cs_5_1")) {
                 Ok(c) if !c.is_empty() => None,
@@ -8969,5 +11590,820 @@ mod tests {
             assert!(taken.insert(index.take(|| false).expect("free")));
         }
         assert_eq!(index.take(|| false), None, "all taken, no page");
+    }
+
+    // --- What the top-level structures name (VICTORY_HW_RT_NAMED) ---
+
+    const TLAS_A: u64 = 0xA000;
+    const TLAS_B: u64 = 0xB000;
+    const NAMED_VA: u64 = 0x10_0000;
+
+    const MB: u64 = 1 << 20;
+
+    /// A book whose stamps 1.. were given at `times` (each kept).
+    fn stamped(times: &[u64]) -> MarkBook {
+        let mut book = MarkBook::default();
+        for (i, &now) in times.iter().enumerate() {
+            assert_eq!(book.next_stamp(now), i as u32 + 1, "stamps rise by one");
+        }
+        book
+    }
+
+    #[test]
+    fn a_stamp_s_time_is_that_of_the_last_kept_at_or_before_it() {
+        let mut book = MarkBook::default();
+        // (The second comes too soon after the first for its time to be
+        // kept: it reads as the first's.)
+        let stamps = [1_000, 1_000 + STAMP_ANCHOR_MS - 1, 1_000 + STAMP_ANCHOR_MS].map(|now| book.next_stamp(now));
+        assert_eq!(stamps, [1, 2, 3]);
+        assert_eq!(book.anchors, [(1, 1_000), (3, 1_000 + STAMP_ANCHOR_MS)]);
+        let at = |stamp| stamp_ms(&book.anchors, stamp);
+        assert_eq!([at(0), at(1), at(2), at(3), at(9)], [0, 1_000, 1_000, 1_100, 1_100]);
+    }
+
+    /// A structure's class is its mark's against the copy back: from the
+    /// horizon on it is named now, below it by the time from the mark to
+    /// the copy, and a mark from before its own write is none.
+    #[test]
+    fn a_structure_is_classed_by_its_mark_against_the_copy_back() {
+        let mut book = stamped(&[1_000, 2_000, 3_000, 4_000]);
+        let index = book.index(NAMED_VA, 5, 3 * MB, 1, 8);
+        let class = |book: &mut MarkBook, mark: u32, horizon: u32, ms: u64| {
+            let look = book.look(Sent { stamp: 4, horizon, ms, submission: 0 }, |i| if i == index { mark } else { 0 });
+            assert_eq!(look.ahead, 0);
+            let at = look.classes.iter().position(|&c| c != (0, 0)).expect("classed");
+            assert_eq!(look.classes[at], (1, 3 * MB), "once, with its bytes");
+            assert_eq!(look.classes.iter().filter(|&&c| c != (0, 0)).count(), 1);
+            at
+        };
+        assert_eq!(class(&mut book, 0, 4, 4_000), 5, "no mark: never named");
+        assert_eq!(class(&mut book, 4, 4, 4_000), 0);
+        assert_eq!(class(&mut book, 3, 3, 500_000), 0, "named now by a build that old, however long ago");
+        // Below the horizon, by the time from its mark (stamp 2, at 2,000).
+        assert_eq!(class(&mut book, 2, 3, 2_000), 1);
+        assert_eq!(class(&mut book, 2, 3, 11_999), 1);
+        assert_eq!(class(&mut book, 2, 3, 12_000), 2);
+        assert_eq!(class(&mut book, 2, 3, 61_999), 2);
+        assert_eq!(class(&mut book, 2, 3, 62_000), 3);
+        assert_eq!(class(&mut book, 2, 3, 301_999), 3);
+        assert_eq!(class(&mut book, 2, 3, 302_000), 4);
+        // Another structure written there, first in the table of stamp 3:
+        // the mark of stamp 2 is the old one's.
+        assert_eq!(book.index(NAMED_VA, 6, 3 * MB, 3, 8), index);
+        assert_eq!(class(&mut book, 2, 3, 4_000), 5);
+        assert_eq!(class(&mut book, 3, 3, 4_000), 0);
+        // First in a table made after the copy back: not judged, whatever
+        // its word holds.
+        assert_eq!(book.index(NAMED_VA, 7, 3 * MB, 5, 8), index);
+        assert_eq!(class(&mut book, 9, 3, 4_000), 6);
+    }
+
+    /// A mark later than the newest stamp its copy back could hold is a
+    /// fault, counted and classed as it stands.
+    #[test]
+    fn a_mark_later_than_its_copy_back_is_counted() {
+        let mut book = stamped(&[1_000, 2_000, 3_000]);
+        let index = book.index(NAMED_VA, 5, MB, 1, 8);
+        let look = book.look(Sent { stamp: 2, horizon: 2, ms: 2_000, submission: 0 }, |i| if i == index { 3 } else { 0 });
+        assert_eq!((look.ahead, look.classes[0]), (1, (1, MB)));
+    }
+
+    /// Coming back: a mark that rose since the last look, more than a
+    /// minute after the mark it had then.
+    #[test]
+    fn a_structure_named_again_after_a_minute_named_by_none_comes_back() {
+        // Stamps 1 to 8 and their times (each far enough from the last to
+        // be kept).
+        let mut book = stamped(&[1_000, 61_000, 121_001, 421_002, 500_000, 560_000, 560_100, 600_000]);
+        assert_eq!(book.anchors.len(), 8);
+        let index = book.index(NAMED_VA, 5, 2 * MB, 1, 8);
+        let look = |book: &mut MarkBook, mark: u32| {
+            let look = book.look(Sent { stamp: 8, horizon: 8, ms: 600_000, submission: 0 }, |i| if i == index { mark } else { 0 });
+            (look.back.0, look.back_long.0, look.late.0, look.back.1 + look.back_long.1 + look.late.1)
+        };
+        // Named with the table that first held it: neither late nor back.
+        assert_eq!(look(&mut book, 1), (0, 0, 0, 0));
+        // A minute to the millisecond is not more than a minute.
+        assert_eq!(look(&mut book, 2), (0, 0, 0, 0));
+        assert_eq!(look(&mut book, 3), (1, 0, 0, 2 * MB));
+        // The same mark at the next look: not again.
+        assert_eq!(look(&mut book, 3), (0, 0, 0, 0));
+        // More than five minutes: both.
+        assert_eq!(look(&mut book, 4), (1, 1, 0, 4 * MB));
+        // Another structure written there (first in the table of stamp 5):
+        // named a minute later it is not late, past that it is,
+        // and it does not come back.
+        assert_eq!(book.index(NAMED_VA, 6, 2 * MB, 5, 8), index);
+        assert_eq!(look(&mut book, 4), (0, 0, 0, 0), "the old one's mark");
+        assert_eq!(book.slots[index as usize].map(|m| m.last), Some(0));
+        assert_eq!(look(&mut book, 6), (0, 0, 0, 0));
+        book.index(NAMED_VA, 7, 2 * MB, 5, 8);
+        assert_eq!(look(&mut book, 7), (0, 0, 1, 2 * MB));
+    }
+
+    /// An index is a structure's own from table to table, and is given
+    /// again only after a table without it; what its word held then is not
+    /// the next one's mark.
+    #[test]
+    fn an_index_is_given_again_only_after_a_table_without_its_structure() {
+        let mut book = stamped(&[1_000, 2_000, 3_000, 4_000]);
+        let (a, b, c) = (NAMED_VA, NAMED_VA + 0x100, NAMED_VA + 0x200);
+        // (Two words: the third structure has none, and is not kept.)
+        assert_eq!([a, b, c].map(|va| book.index(va, 5, MB, 1, 2)), [0, 1, MARK_NONE]);
+        book.sweep(1);
+        assert_eq!((book.at.len(), book.slots.len()), (2, 2));
+        assert_eq!(book.index(a, 5, MB, 2, 2), 0);
+        assert_eq!(book.index(c, 5, MB, 2, 2), MARK_NONE, "the second is still in the table before");
+        book.sweep(2);
+        assert_eq!(book.index(a, 5, MB, 3, 2), 0);
+        assert_eq!(book.index(c, 5, MB, 3, 2), 1, "the second's, free");
+        book.sweep(3);
+        assert_eq!((book.at.get(&b), book.slots[1].map(|m| (m.va, m.since))), (None, Some((c, 3))));
+        // Word 1 still holds the second's mark of stamp 2.
+        let sent = Sent { stamp: 4, horizon: 4, ms: 4_000, submission: 0 };
+        let look = book.look(sent, |i| [4, 2][i as usize]);
+        assert_eq!((look.classes[0], look.classes[5]), ((1, MB), (1, MB)));
+        let look = book.look(sent, |i| [4, 3][i as usize]);
+        assert_eq!((look.classes[1], look.classes[5]), ((1, MB), (0, 0)));
+    }
+
+    /// The card reads a structure's index at the slot it finds the
+    /// structure in: every structure of the table has its own there.
+    #[test]
+    fn every_structure_of_the_table_has_its_own_index_at_its_slot() {
+        let live: Vec<(u64, u64)> = (1..=300u64).map(|i| (i * 0x1_0040, 0x8000_0000 + i)).collect();
+        let mut slots = Vec::new();
+        let entries = table_entries_with(1024, &live, |i, slot| slots.push((i, slot)));
+        assert_eq!(slots.len(), live.len());
+        // (What each one's entry of the ledger carries: nothing yet.)
+        let carried: Vec<Carried> = live.iter().map(|_| Carried::default()).collect();
+        let mut book = stamped(&[1_000]);
+        // The table of all but the last, with a word for each.
+        let structures = slots[..299].iter().map(|&(i, slot)| (slot, live[i].0, &carried[i], live[i].0 >> 4, MB));
+        let (indices, none) = book.table(entries.len(), structures, 1, 299);
+        assert_eq!((indices.len(), none, book.asked), (entries.len(), 0, 299));
+        // (As `REMAP_HLSL` finds its slot.)
+        let slot_of = |key: u64| {
+            let mask = entries.len() - 1;
+            (0..PROBES).map(|step| (hash_u64(key) as usize + step) & mask).find(|&at| entries[at][0] == key).expect("in the table")
+        };
+        let mut seen = std::collections::HashSet::new();
+        for &(i, slot) in &slots[..299] {
+            let (key, host) = live[i];
+            assert_eq!((remap_lookup(&entries, key), slot), (Some(host), slot_of(key)));
+            let index = indices[slot];
+            let held = MarkAt { va: key, index, written: key >> 4, since: 1, last: 0, bytes: MB, seen: 1 };
+            assert_eq!(book.slots[index as usize], Some(held));
+            assert_eq!(carried[i].get(), Some(index), "carried from now on");
+            assert!(index < 299 && seen.insert(index), "an index of its own");
+        }
+        assert_eq!(indices.iter().filter(|&&i| i != MARK_NONE).count(), 299, "none at an empty slot");
+        // The next table, with one more than there are words: counted, and
+        // the only one asked for by address.
+        book.next_stamp(2_000);
+        let structures = slots.iter().map(|&(i, slot)| (slot, live[i].0, &carried[i], live[i].0 >> 4, MB));
+        let (again, none) = book.table(entries.len(), structures, 2, 299);
+        assert_eq!((none, again[slots[299].1], book.asked), (1, MARK_NONE, 300));
+        assert_eq!(carried[299].get(), None);
+        let but_the_last = |indices: &[u32]| slots[..299].iter().map(|&(_, slot)| indices[slot]).collect::<Vec<_>>();
+        assert_eq!(but_the_last(&again), but_the_last(&indices));
+        assert_eq!(book.slots[indices[slots[0].1] as usize].map(|m| (m.since, m.seen)), Some((1, 2)));
+    }
+
+    /// The indices a remap table of `ledger`'s BLASes made at `stamp`
+    /// gives, by console address, as [`HwRtManager::write_table`] has them
+    /// given.
+    fn marked(book: &mut MarkBook, ledger: &Ledger<u64>, stamp: u32, words: u32) -> HashMap<u64, u32> {
+        let placed: Vec<(u64, &Placed<u64>)> = ledger.placed_blases().collect();
+        let live: Vec<(u64, u64)> = placed.iter().map(|&(va, p)| (va, p.host)).collect();
+        let mut slots = Vec::new();
+        let entries = table_entries_with(1024, &live, |i, slot| slots.push((i, slot)));
+        let structures = slots.iter().map(|&(i, slot)| (slot, live[i].0, &placed[i].1.mark, placed[i].1.seq, MB));
+        let (indices, _) = book.table(entries.len(), structures, stamp, words);
+        slots.iter().map(|&(i, slot)| (live[i].0, indices[slot])).collect()
+    }
+
+    /// What a card point puts in a structure's place (its compaction, its
+    /// move to another block) is made from its entry of the ledger and has
+    /// its index: the next table asks nothing by address, and the
+    /// structure is the one it was (first seen when it was, its mark kept).
+    #[test]
+    fn an_index_goes_with_its_structure_through_a_compaction_and_a_move() {
+        let (mut ledger, _) = armed();
+        let mut book = stamped(&[1_000, 2_000, 3_000, 4_000]);
+        let first = marked(&mut book, &ledger, 1, 8);
+        assert_eq!((first.len(), book.asked), (2, 2));
+        assert_ne!(first[&SRC], first[&VA]);
+        let index = first[&VA];
+        // (Named by the first table's build: its mark at a look.)
+        book.look(Sent { stamp: 1, horizon: 1, ms: 1_000, submission: 0 }, |i| u32::from(i == index));
+        assert!(compact(&mut ledger));
+        assert_eq!(marked(&mut book, &ledger, 2, 8), first);
+        // Moved to another block: host 1200 in the place of the compacted.
+        let old = ledger.map[&VA].clone();
+        assert!(ledger.event(&Event::Compacted { va: VA, from: 9, placed: Placed { serial: 12, host: 1200, ..old } }));
+        assert_eq!(marked(&mut book, &ledger, 3, 8), first);
+        assert_eq!(book.asked, 2, "neither asked for by address");
+        let held = MarkAt { va: VA, index, written: 2, since: 1, last: 1, bytes: MB, seen: 3 };
+        assert_eq!(book.slots[index as usize], Some(held));
+        // A swap made from the entry as it stood before any table held it
+        // carries none: asked for by address, the same structure still.
+        let (mut ledger, _) = armed();
+        let mut book = stamped(&[1_000, 2_000]);
+        let old = ledger.map[&VA].clone();
+        let first = marked(&mut book, &ledger, 1, 8);
+        assert!(ledger.event(&Event::Compacted { va: VA, from: 5, placed: Placed { serial: 9, host: 900, ..old } }));
+        assert_eq!(marked(&mut book, &ledger, 2, 8), first);
+        assert_eq!(book.asked, 3);
+        assert_eq!(book.slots[first[&VA] as usize].map(|m| (m.written, m.since, m.seen)), Some((2, 1, 2)));
+    }
+
+    /// The book's rules hold for a carried index: another write at the
+    /// address is first seen anew, and an index given to another structure
+    /// since is not taken from an entry that still carries it.
+    #[test]
+    fn a_carried_index_is_taken_only_while_it_is_this_write_s() {
+        let (mut ledger, _) = armed();
+        let mut book = stamped(&[1_000, 2_000, 3_000, 4_000]);
+        // (Two words: one for each.)
+        let first = marked(&mut book, &ledger, 1, 2);
+        let index = first[&VA];
+        // The title builds at the address again (call 3): an entry of its
+        // own, carrying none; the address keeps its index, first seen now.
+        ledger.apply(3, &[built(VA, 6, 600, 0)]);
+        assert_eq!(ledger.map[&VA].mark.get(), None);
+        assert_eq!(marked(&mut book, &ledger, 2, 2), first);
+        assert_eq!(book.asked, 3);
+        assert_eq!(book.slots[index as usize].map(|m| (m.written, m.since, m.last)), Some((3, 2, 0)));
+        let stale = ledger.map[&VA].clone();
+        assert_eq!(stale.mark.get(), Some(index));
+        // Its memory freed and another structure built elsewhere: the next
+        // table is without it, and its index is free after that table.
+        ledger.free(4, VA, VA + 1);
+        ledger.apply(5, &[built(0x9000, 7, 700, 0)]);
+        let third = marked(&mut book, &ledger, 3, 2);
+        assert_eq!((third.len(), third[&0x9000]), (2, MARK_NONE));
+        let fourth = marked(&mut book, &ledger, 4, 2);
+        assert_eq!((fourth[&SRC], fourth[&0x9000]), (first[&SRC], index), "given to the new one");
+        // The entry that carried it does not get it back.
+        assert_eq!(book.give(&stale.mark, VA, stale.seq, MB, 4, 2), MARK_NONE);
+        assert_eq!(stale.mark.get(), None);
+        assert_eq!(book.slots[index as usize].map(|m| (m.va, m.since)), Some((0x9000, 4)));
+    }
+
+    /// What is named now is what the oldest last build of a TLAS with
+    /// instances still there, or any since, named.
+    #[test]
+    fn the_horizon_is_the_oldest_last_build_of_a_top_level_structure_still_there() {
+        let mut book = MarkBook::default();
+        assert_eq!(book.horizon(|_| true), 1, "none followed: no stamp reaches it");
+        book.next_stamp(1_000);
+        assert!(book.tlas_step(TLAS_A, 1_000, 40));
+        book.next_stamp(2_000);
+        assert!(book.tlas_step(TLAS_B, 2_000, 7));
+        book.next_stamp(3_000);
+        assert!(book.tlas_step(TLAS_B, 3_000, 7));
+        assert_eq!(book.tlas[1], TlasSeen { va: TLAS_B, steps: 2, when: 3_000, stamp: 3, instances: 7 });
+        assert_eq!(book.horizon(|_| true), 1);
+        assert_eq!(book.horizon(|va| va != TLAS_A), 3);
+        assert_eq!(book.horizon(|_| false), 4);
+        // (One built last with no instances names nothing.)
+        assert!(book.tlas_step(TLAS_A, 4_000, 0));
+        assert_eq!(book.horizon(|_| true), 3);
+        // Only so many are followed.
+        for i in 2..NAMED_TLAS as u64 {
+            assert!(book.tlas_step(TLAS_A + i, 5_000, 1));
+        }
+        assert!(!book.tlas_step(TLAS_A + 0x800, 5_000, 1));
+        assert!(book.tlas_step(TLAS_B, 5_000, 1));
+        assert_eq!(book.tlas.len(), NAMED_TLAS);
+    }
+
+    /// The remap's second form is the same source with the marks added:
+    /// without `MARKS` the lines of the marks are not there for the
+    /// compiler (the same code as the source without them), with it the
+    /// program is another, with the marks in its root signature.
+    #[test]
+    fn the_remap_without_marks_is_the_program_it_was() {
+        let mut inside = false;
+        let plain: Vec<&str> = REMAP_HLSL
+            .lines()
+            .filter(|line| {
+                let (opens, closes) = (line.trim() == "#ifdef MARKS", inside && line.trim() == "#endif");
+                inside = (inside || opens) && !closes;
+                !(inside || closes)
+            })
+            .collect();
+        let plain = plain.join("\n");
+        assert!(!plain.contains("MARKS") && !plain.contains("g_marks"));
+        assert_eq!(plain.matches("g_dst.Store4").count(), 4);
+        assert_eq!(REMAP_HLSL.matches("g_dst.Store4").count(), 4, "no write of an instance is the marks'");
+        let compile = |hlsl: &str| crate::host::compile(hlsl, s!("remap"), s!("cs_5_1")).expect("compiles");
+        let (off, was, on) = (compile(REMAP_HLSL), compile(&plain), compile(&remap_marks_hlsl()));
+        assert!(!off.is_empty());
+        assert_eq!(off, was, "the switch off: the code of the source without the marks' lines");
+        assert_ne!(off, on);
+    }
+
+    /// The overlap the builds' own rule ([`inside_build`]) does not see: a
+    /// structure written at an address inside the bytes of one kept below.
+    #[test]
+    fn a_structure_written_inside_the_known_bytes_of_another_kept_is_found() {
+        const OLD: u64 = 0x1000;
+        let mut book = NamedBook::default();
+        book.wrote(OLD, Some(0x400));
+        // Both ways: the new one's range holds no kept address, the kept
+        // one's bytes hold the new address.
+        assert!(inside_build([OLD].into_iter(), OLD + 0x200, 0x400).is_empty());
+        assert_eq!(book.starts_inside(OLD + 0x200), Inside::Known(OLD));
+        assert_eq!(inside_build([OLD + 0x200].into_iter(), OLD, 0x400), [OLD + 0x200]);
+        // Its last byte, the byte past it, its own address, one below it.
+        assert_eq!(book.starts_inside(OLD + 0x3FF), Inside::Known(OLD));
+        assert_eq!(book.starts_inside(OLD + 0x400), Inside::Clear);
+        assert_eq!(book.starts_inside(OLD), Inside::Clear);
+        assert_eq!(book.starts_inside(OLD - 1), Inside::Clear);
+        // The nearest kept below has bytes not known (a copy's): not told.
+        book.wrote(OLD + 0x100, None);
+        assert_eq!(book.starts_inside(OLD + 0x200), Inside::Unknown);
+        assert_eq!(book.starts_inside(OLD + 0x80), Inside::Known(OLD), "below it, the first answers");
+        // The tap's map lets that one go (a range up to it lets none go):
+        // the one below it answers.
+        book.forget(OLD + 1, OLD + 0x100);
+        assert_eq!(book.starts_inside(OLD + 0x200), Inside::Unknown);
+        book.forget(OLD + 0x100, OLD + 0x101);
+        assert_eq!(book.starts_inside(OLD + 0x200), Inside::Known(OLD));
+        // None kept at all.
+        book.forget(0, OLD + 1);
+        assert_eq!(book.starts_inside(OLD + 0x200), Inside::Clear);
+        assert!(book.known.is_empty() && book.unknown.is_empty());
+    }
+
+    #[test]
+    fn a_structure_started_inside_is_noted_once_until_the_title_writes_it_again() {
+        const OLD: u64 = 0x1000;
+        let mut book = NamedBook::default();
+        book.wrote(OLD, Some(0x400));
+        assert!(book.started_inside(OLD));
+        assert!(!book.started_inside(OLD));
+        // An update in place: in use, its bytes as they were.
+        book.updated(OLD);
+        assert_eq!(book.starts_inside(OLD + 8), Inside::Known(OLD));
+        assert!(book.started_inside(OLD));
+        // Written anew in bytes not known: nothing is told of it any more.
+        book.wrote(OLD, None);
+        assert!(book.inside.is_empty() && book.known.is_empty());
+        assert_eq!(book.starts_inside(OLD + 8), Inside::Unknown);
+        // Written anew in bytes known: known again, and not both.
+        book.wrote(OLD, Some(0x10));
+        assert!(book.unknown.is_empty());
+        assert_eq!(book.starts_inside(OLD + 8), Inside::Known(OLD));
+        // An update of an address the book never saw written: not known.
+        book.updated(OLD + 0x800);
+        assert_eq!(book.starts_inside(OLD + 0x808), Inside::Unknown);
+        // Let go with the map while noted: not noted any more.
+        assert!(book.started_inside(OLD));
+        book.forget(OLD, OLD + 1);
+        assert!(book.inside.is_empty());
+    }
+
+    fn exact(bytes: u64) -> Extent {
+        Extent::of(Some(bytes))
+    }
+
+    const FLOOR: Extent = Extent { bytes: EXTENT_FLOOR, exact: false };
+
+    /// A later write ends every structure it shares a byte with, whichever
+    /// starts lower, and none it only touches; bytes that are only the least
+    /// a structure has find an overlap too, noted as such.
+    #[test]
+    fn a_later_write_ends_the_structures_its_bytes_reach_both_ways() {
+        let dead = |book: &NamedBook, va: u64| book.kept[&va].dead;
+        let mut book = NamedBook::default();
+        book.keep(0x1000, Console::new(Wrote::Build, exact(0x400), 1));
+        book.keep(0x2000, Console::new(Wrote::Copy, FLOOR, 1));
+        book.keep(0x3000, Console::new(Wrote::Rehydrate, exact(0x100), 1));
+        // Right after the first one's end, and ending where the second
+        // starts: neither is reached.
+        assert_eq!(book.kill(0x1400, exact(0xC00), Wrote::Build, 0, 5), (0, false));
+        assert_eq!([dead(&book, 0x1000), dead(&book, 0x2000)], [None, None]);
+        // It starts inside the first (bytes of its own not known).
+        assert_eq!(book.kill(0x13FF, FLOOR, Wrote::Copy, 0, 6), (1, false));
+        assert_eq!(dead(&book, 0x1000), Some(Killed { by: Wrote::Copy, exact: false, ms: 6 }));
+        // The second starts inside it (the second's bytes not known), and
+        // so does the third (both known): the first is not judged again.
+        assert_eq!(book.kill(0x0F00, exact(0x2101), Wrote::Rehydrate, 0, 7), (2, false));
+        assert_eq!(dead(&book, 0x1000).map(|d| d.ms), Some(6));
+        assert_eq!(dead(&book, 0x2000), Some(Killed { by: Wrote::Rehydrate, exact: false, ms: 7 }));
+        assert_eq!(dead(&book, 0x3000), Some(Killed { by: Wrote::Rehydrate, exact: true, ms: 7 }));
+        // The least a structure has: one that starts in the last of those
+        // bytes is over it, one right after is not.
+        book.keep(0x5000, Console::new(Wrote::Copy, FLOOR, 1));
+        assert_eq!(book.kill(0x5000 + EXTENT_FLOOR, FLOOR, Wrote::Copy, 0, 8), (0, false));
+        assert_eq!(book.kill(0x5000 - EXTENT_FLOOR, FLOOR, Wrote::Copy, 0, 8), (0, false));
+        assert_eq!(book.kill(0x5000 + EXTENT_FLOOR - 1, FLOOR, Wrote::Copy, 0, 8), (1, false));
+    }
+
+    /// One far below with many bytes is found past nearer ones (the nearest
+    /// below alone is not enough); the structure at the write's own address
+    /// and the call's own source are left.
+    #[test]
+    fn a_write_finds_a_wide_structure_far_below_and_leaves_its_own_and_its_source() {
+        let mut book = NamedBook::default();
+        book.keep(0x1_0000, Console::new(Wrote::Build, exact(0x10_0000), 1));
+        book.keep(0x2_0000, Console::new(Wrote::Build, exact(0x100), 1));
+        book.keep(0x9_0000, Console::new(Wrote::Build, exact(0x100), 1));
+        assert_eq!(book.kill(0x9_0000, exact(0x100), Wrote::Build, 0, 3), (1, false));
+        assert!(book.kept[&0x1_0000].dead.is_some(), "the wide one, past the one at 0x20000");
+        assert_eq!(book.kept[&0x2_0000].dead, None);
+        assert_eq!(book.kept[&0x9_0000].dead, None, "its own address");
+        // A copy into its own source's bytes: counted, not judged.
+        book.keep(0x40_0000, Console::new(Wrote::Build, exact(0x1000), 1));
+        assert_eq!(book.kill(0x40_0800, FLOOR, Wrote::Copy, 0x40_0000, 4), (0, true));
+        assert_eq!(book.kept[&0x40_0000].dead, None);
+        // What the map lets go is gone here too, and a structure written
+        // where a dead one was is another, not dead.
+        book.wrote(0x1_0000, None);
+        assert!(!book.kept.contains_key(&0x1_0000));
+        book.keep(0x1_0000, Console::new(Wrote::Copy, FLOOR, 9));
+        assert_eq!(book.kept[&0x1_0000].dead, None);
+        book.forget(0x2_0000, 0x9_0001);
+        assert_eq!(book.kept.keys().copied().collect::<Vec<_>>(), [0x1_0000, 0x40_0000]);
+    }
+
+    /// A use by the title of a structure judged dead is told once; of one
+    /// not judged dead, or not kept, never.
+    #[test]
+    fn a_use_of_a_structure_judged_dead_is_told_once() {
+        let mut book = NamedBook::default();
+        book.keep(0x1000, Console::new(Wrote::Build, exact(0x400), 1));
+        assert!(!book.used(0x1000));
+        assert!(!book.used(0x7000));
+        book.kill(0x1100, FLOOR, Wrote::Build, 0, 2);
+        assert!(book.used(0x1000));
+        assert!(!book.used(0x1000));
+        // An update of an address never seen written keeps it, bytes not
+        // known.
+        book.updated(0x8000);
+        assert_eq!(book.kept[&0x8000].extent, FLOOR);
+    }
+
+    #[test]
+    fn a_packed_header_gives_its_structures_bytes() {
+        let header = |version: u64, marks: u64, nodes: u64| nodes << 32 | marks << 16 | version;
+        // (The old trace's: 0x1b4 nodes, 0x6d00 bytes without the last.)
+        assert_eq!(packed_extent(0x1b4_8102_0006), Some(0x6d00 + 64));
+        assert_eq!(packed_extent(header(6, 0x8102, 1)), Some(128));
+        assert_eq!(packed_extent(header(6, 0x8102, 0)), None);
+        assert_eq!(packed_extent(header(5, 0x8102, 4)), None);
+        assert_eq!(packed_extent(0), None);
+        assert_eq!(packed_extent(header(6, 0, EXTENT_MOST / 64)), None, "past any structure");
+        assert_eq!(Extent::of(packed_extent(0)), FLOOR);
+    }
+
+    /// A rehydrate's header is there while title memory has the same eight
+    /// bytes, or a header of the same size with other marks; anything else
+    /// is gone, from the first look that finds it so.
+    #[test]
+    fn a_rehydrate_s_header_is_gone_when_title_memory_has_another() {
+        let was = u64::from_le_bytes([6, 0, 0x02, 0x81, 0xb4, 0x01, 0, 0]);
+        let memory = |bytes: [u8; 8]| Some(u64::from_le_bytes(bytes));
+        assert_eq!(head_now(was, memory([6, 0, 0x02, 0x81, 0xb4, 0x01, 0, 0])), Head::There);
+        assert_eq!(head_now(was, memory([6, 0, 0x04, 0x80, 0xb4, 0x01, 0, 0])), Head::Unpacked);
+        assert_eq!(head_now(was, memory([6, 0, 0x02, 0x81, 0xb5, 0x01, 0, 0])), Head::Changed, "another size");
+        assert_eq!(head_now(was, memory([7, 0, 0x02, 0x81, 0xb4, 0x01, 0, 0])), Head::Gone, "another version");
+        assert_eq!(head_now(was, memory([0; 8])), Head::Gone);
+        assert_eq!(head_now(was, None), Head::Unread);
+
+        let mut k = Console { header: Some(was), ..Console::new(Wrote::Rehydrate, exact(0x6d40), 1) };
+        assert_eq!(k.row(), 3, "not looked at yet: cannot be judged");
+        assert!(!k.head_seen(Peek::Value(was), 10));
+        assert_eq!((k.row(), k.dead_at()), (2, None));
+        assert!(!k.head_seen(Peek::Value(0), 20));
+        assert!(!k.head_seen(Peek::Value(1), 30));
+        assert_eq!((k.row(), k.dead_at()), (1, Some(20)), "from the first look that found it gone");
+        // Not read: it stays as judged; there again: back, once.
+        assert!(!k.head_seen(Peek::Refused, 40));
+        assert_eq!((k.head, k.gone), (Head::Unread, Some(20)));
+        assert!(k.head_seen(Peek::Value(was), 50));
+        assert!(!k.head_seen(Peek::Value(was), 60));
+        assert_eq!((k.row(), k.dead_at()), (2, None));
+        // One whose header was not read at the tap is never judged by it.
+        let mut k = Console::new(Wrote::Rehydrate, FLOOR, 1);
+        assert!(!k.head_seen(Peek::Value(0), 10));
+        assert_eq!((k.row(), k.head, k.gone), (3, Head::NotChecked, None));
+    }
+
+    #[test]
+    fn a_mark_after_a_structure_was_judged_dead_is_told_by_how_long_after() {
+        assert_eq!(named_after(10_000, 0), None, "no mark");
+        assert_eq!(named_after(10_000, 9_999), None);
+        assert_eq!(named_after(10_000, 10_000), None);
+        assert_eq!(named_after(10_000, 10_001), Some(false));
+        assert_eq!(named_after(10_000, 10_000 + NAMED_GRACE_MS), Some(false));
+        assert_eq!(named_after(10_000, 10_001 + NAMED_GRACE_MS), Some(true));
+    }
+
+    /// The compacted size of a copy is taken from its source's slot only
+    /// when the slot can hold one; the slot is the build's request for that
+    /// size.
+    #[test]
+    fn a_copy_s_size_is_its_source_s_slot_s_when_that_can_be_one() {
+        assert!(copy_size_trusted(0x400, exact(0x1000)));
+        assert!(copy_size_trusted(0x1000, exact(0x1000)));
+        assert!(!copy_size_trusted(0x1001, exact(0x1000)), "compacting does not grow one");
+        assert!(copy_size_trusted(0x1001, FLOOR), "the source's bytes not known: no bound from them");
+        assert!(!copy_size_trusted(0, FLOOR));
+        assert!(!copy_size_trusted(EXTENT_MOST + 1, FLOOR));
+        let request = |dest_buffer, info_type| XboxPostbuildDesc { dest_buffer, info_type, _pad: 0 };
+        assert_eq!(compacted_slot(&[]), 0);
+        assert_eq!(compacted_slot(&[request(0x50, 3), request(0x60, 0), request(0x70, 0)]), 0x60);
+        assert_eq!(compacted_slot(&[request(0x50, 1), request(0, 0)]), 0);
+    }
+
+    /// Each structure of a look is counted once in the table, by what it is
+    /// judged and when it was last named, with its origin, its cause and
+    /// its header; those kept without a mark are only counted.
+    #[test]
+    fn the_structures_kept_are_tallied_by_what_they_are_judged_and_when_last_named() {
+        let mut book = NamedBook::default();
+        // Dead by a copy over it (bytes known both sides), named now.
+        book.keep(0x1000, Console::new(Wrote::Build, exact(0x400), 1));
+        book.keep(0x1200, Console::new(Wrote::Copy, exact(0x100), 2));
+        book.kill(0x1200, exact(0x100), Wrote::Copy, 0, 2);
+        // Dead by a build over it found with its own bytes not known.
+        book.keep(0x3000, Console::new(Wrote::Copy, FLOOR, 1));
+        book.kill(0x2F00, exact(0x200), Wrote::Build, 0, 3);
+        // Rehydrates: header gone; there; not read at the tap.
+        let was = 0x1b4_8102_0006;
+        let rehydrate = |head: Option<u64>| Console { header: head, ..Console::new(Wrote::Rehydrate, Extent::of(head.and_then(packed_extent)), 1) };
+        for va in [0x10_0000, 0x20_0000] {
+            book.keep(va, rehydrate(Some(was)));
+        }
+        book.keep(0x30_0000, rehydrate(None));
+        book.kept.get_mut(&0x10_0000).unwrap().head_seen(Peek::Value(0), 9);
+        book.kept.get_mut(&0x20_0000).unwrap().head_seen(Peek::Value(was), 9);
+        // Kept with no mark.
+        book.keep(0x40_0000, Console::new(Wrote::Build, FLOOR, 1));
+        let j = |va, class, bytes| Judged { va, class, bytes, mark_ms: 0 };
+        let judged = [
+            j(0x1000, 0, 3 * MB),
+            j(0x1200, 4, MB),
+            j(0x3000, 5, 2 * MB),
+            j(0x10_0000, 3, 5 * MB),
+            j(0x20_0000, 1, 7 * MB),
+            j(0x30_0000, 6, 11 * MB),
+            // In the marks, let go by the book since: not counted.
+            j(0x99_0000, 0, 13 * MB),
+        ];
+        let t = tally(&book.kept, &judged);
+        let mut table = [[(0, 0); NAMED_CLASSES]; 4];
+        table[0][0] = (1, 3 * MB);
+        table[0][5] = (1, 2 * MB);
+        table[1][3] = (1, 5 * MB);
+        table[2][4] = (1, MB);
+        table[2][1] = (1, 7 * MB);
+        table[3][6] = (1, 11 * MB);
+        assert_eq!(t.table, table);
+        assert_eq!(t.origins[Wrote::Build as usize], [(1, 3 * MB), (0, 0)]);
+        assert_eq!(t.origins[Wrote::Copy as usize], [(1, MB), (1, 2 * MB)]);
+        assert_eq!(t.origins[Wrote::Rehydrate as usize], [(2, 12 * MB), (1, 11 * MB)]);
+        assert_eq!(t.killed, [(1, 2 * MB), (1, 3 * MB), (0, 0)]);
+        assert_eq!(t.floor, (1, 2 * MB));
+        let heads = t.heads.map(|row| row.iter().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1)));
+        assert_eq!(heads, [(4, 17 * MB), (0, 0), (1, 7 * MB), (0, 0), (1, 5 * MB), (0, 0), (0, 0), (0, 0)]);
+        assert_eq!((t.heads[4][3], t.heads[2][1], t.heads[0][6]), ((1, 5 * MB), (1, 7 * MB), (1, 11 * MB)));
+        // Dead by a write, by where the bytes of the two were known from:
+        // asked under a copy's slot, not known under a build's asked.
+        let mut cells = [[(0, 0); 5]; 5];
+        cells[1][2] = (1, 3 * MB);
+        cells[0][1] = (1, 2 * MB);
+        assert_eq!(t.cells, cells);
+        let detail = dead_detail(&t);
+        assert!(detail.contains("its bytes asked / the write's slot: kept now 1 (3 MB)"), "{detail}");
+        assert!(detail.contains("gone (no header there) [0 (0 MB) / 0 (0 MB) / 0 (0 MB) / 1 (5 MB)"), "{detail}");
+        assert_eq!(t.unmarked, 1);
+        // Judged in pieces, the counts are the same.
+        let (mut pieces, mut marked) = (Counted::default(), 0);
+        for piece in judged.chunks(2) {
+            marked += tally_into(&mut pieces, &book.kept, piece);
+        }
+        pieces.unmarked = book.kept.len() as u64 - marked;
+        assert_eq!(pieces, t);
+        // The line says a broken check where it cannot be missed, with the
+        // first address; and nothing of it while the checks hold.
+        let mut d = [0u64; DEADS];
+        assert!(!dead_line(&t, &d).contains("THE RULE IS WRONG"));
+        (d[17], d[18]) = (2, 0xabc00);
+        let line = dead_line(&t, &d);
+        assert!(line.contains("more than 2 s after 2 (must be 0; THE RULE IS WRONG, first 0xabc00)"), "{line}");
+        assert!(line.contains("dead by their header alone [0 (0 MB) / 0 (0 MB) / 0 (0 MB) / 1 (5 MB) / 0 (0 MB)"), "{line}");
+    }
+
+    /// A structure whose header was not read at the tap takes the first
+    /// header a look finds as its own, with the bytes it tells where they
+    /// were not known; what is no header is not made one, nor a sign that
+    /// the structure is gone; an update in place lets the header go.
+    #[test]
+    fn the_first_look_at_a_structure_gives_its_header_and_its_bytes() {
+        let header = 0x1b4_0000_0006u64;
+        let mut k = Console::new(Wrote::Copy, FLOOR, 1);
+        assert_eq!(k.head_first(Peek::Unreadable), None);
+        assert_eq!((k.header, k.head), (None, Head::Unread));
+        assert_eq!(k.head_first(Peek::Value(0x1234)), None);
+        assert_eq!((k.header, k.head, k.gone), (None, Head::NoHeader, None));
+        // A header is taken when two looks find the same one: another in
+        // between starts again.
+        assert_eq!(k.head_first(Peek::Value(header)), None);
+        assert_eq!(k.header, None);
+        assert_eq!(k.head_first(Peek::Value(header + (1 << 32))), None);
+        assert_eq!(k.head_first(Peek::Value(header)), None);
+        assert_eq!(k.head_first(Peek::Value(header)), Some(0x1b5 * 64));
+        assert_eq!((k.header, k.head), (Some(header), Head::There));
+        // From then on it is looked at as a rehydrate's.
+        assert!(!k.head_seen(Peek::Value(7), 20));
+        assert_eq!((k.head, k.gone), (Head::Gone, Some(20)));
+        k.refreshed(30);
+        assert_eq!((k.header, k.head, k.gone, k.fresh, k.born), (None, Head::NotChecked, None, 30, 1));
+        // Bytes the title asked stay as asked.
+        let mut k = Console::new(Wrote::Build, exact(0x8000), 1);
+        assert_eq!(k.head_first(Peek::Value(header)), None);
+        assert_eq!(k.head_first(Peek::Value(header)), None);
+        assert_eq!((k.header, k.extent), (Some(header), exact(0x8000)));
+    }
+
+    // --- Title bytes written again (VICTORY_HW_RT_REUSE) ---
+
+    /// A write whose bytes share a byte with an older one's tells the older
+    /// one, from below as from inside; one clear of the others tells none.
+    #[test]
+    fn a_later_write_over_an_older_one_s_bytes_tells_the_older_one() {
+        let mut book = Reuse::default();
+        assert_eq!(book.landed(0x1000, 0x400, 1, 0), Landed::default());
+        assert_eq!(book.landed(0x2000, 0x400, 2, 0), Landed::default());
+        // Between the two, touching both: no byte shared.
+        assert_eq!(book.landed(0x1400, 0xc00, 3, 0), Landed::default());
+        assert_eq!(book.spans.len(), 3);
+        // Over the end of the first and the start of the third.
+        let landed = book.landed(0x13c0, 0x80, 4, 0);
+        assert_eq!(landed, Landed { older: vec![(0x1000, 1), (0x1400, 3)], own: false, source: false });
+        assert_eq!(book.spans.keys().copied().collect::<Vec<_>>(), [0x13c0, 0x2000]);
+        assert_eq!(book.spans[&0x13c0], Span { bytes: 0x80, wrote: 4 });
+    }
+
+    /// A header landing after that of a later write over its bytes: its
+    /// own structure is the one written over, and it is not noted.
+    #[test]
+    fn a_header_landing_after_a_later_write_s_tells_its_own() {
+        let mut book = Reuse::default();
+        book.landed(0x13c0, 0x80, 4, 0);
+        let landed = book.landed(0x1300, 0x100, 2, 0);
+        assert_eq!(landed, Landed { older: vec![], own: true, source: false });
+        assert_eq!(book.spans.keys().copied().collect::<Vec<_>>(), [0x13c0]);
+        // One ending where the later one starts shares no byte with it.
+        assert_eq!(book.landed(0x1300, 0xc0, 3, 0), Landed::default());
+    }
+
+    /// At one address the later write stands (the ledger put it there): the
+    /// older one is not told, and an older header landing late changes
+    /// nothing. A copy over its own source is not judged.
+    #[test]
+    fn a_write_at_the_same_address_takes_the_place_and_a_source_is_not_judged() {
+        let mut book = Reuse::default();
+        book.landed(0x2000, 0x400, 2, 0);
+        assert_eq!(book.landed(0x2000, 0x800, 5, 0), Landed::default());
+        assert_eq!(book.spans[&0x2000], Span { bytes: 0x800, wrote: 5 });
+        assert_eq!(book.landed(0x2000, 0x40, 3, 0), Landed::default());
+        assert_eq!(book.spans[&0x2000], Span { bytes: 0x800, wrote: 5 });
+        let landed = book.landed(0x2700, 0x200, 6, 0x2000);
+        assert_eq!(landed, Landed { older: vec![], own: false, source: true });
+        assert_eq!(book.spans.len(), 2);
+        // Freed title memory: nothing noted there.
+        book.forget(0x2000, 0x2700);
+        assert_eq!(book.spans.keys().copied().collect::<Vec<_>>(), [0x2700]);
+    }
+
+    /// The ledger numbers the title's writes in the card's order, and drops
+    /// a structure only as the write it was: one written again there since
+    /// stays. What a card point puts in a structure's place keeps its write.
+    #[test]
+    fn a_structure_written_over_goes_from_the_ledger_only_as_the_write_it_was() {
+        let mut ledger = Ledger::new();
+        ledger.apply(1, &[built(VA, 5, 500, 0)]);
+        ledger.apply(2, &[built(VA + 0x100, 6, 600, 0)]);
+        let (first, second) = (ledger.map[&VA].wrote, ledger.map[&(VA + 0x100)].wrote);
+        assert!(0 < first && first < second);
+        ledger.apply(3, &[built(VA, 7, 700, 0)]);
+        let third = ledger.map[&VA].wrote;
+        assert!(third > second);
+        let version = ledger.version;
+        assert!(ledger.drop_write(VA, first).is_none(), "another write stands there");
+        assert_eq!((ledger.version, ledger.map[&VA].host), (version, 700));
+        assert_eq!(ledger.drop_write(VA, third).map(|p| p.host), Some(700));
+        assert!(ledger.version > version, "the remap tables are written again");
+        assert!(ledger.blases().all(|(va, _)| va != VA));
+        let old = ledger.map[&(VA + 0x100)].clone();
+        assert!(ledger.event(&Event::Compacted { va: VA + 0x100, from: 6, placed: Placed { serial: 9, host: 900, ..old } }));
+        assert_eq!(ledger.map[&(VA + 0x100)].wrote, second);
+        assert_eq!(ledger.drop_write(VA + 0x100, second).map(|p| p.host), Some(900));
+        assert_eq!(ledger.blases().count(), 0);
+    }
+
+    /// A structure judged dead and named after is a failure of the rule
+    /// only when an instance a ray can reach names it.
+    #[test]
+    fn a_dead_structure_named_only_by_instances_without_a_mask_is_no_failure() {
+        // Judged dead at 10,000 ms.
+        assert_eq!(named_verdict(10_000, 0, 0), 0, "never named");
+        assert_eq!(named_verdict(10_000, 9_000, 9_000), 0, "named before");
+        assert_eq!(named_verdict(10_000, 11_000, 11_000), 2, "within the grace");
+        assert_eq!(named_verdict(10_000, 20_000, 20_000), 1, "named long after by one with a mask");
+        assert_eq!(named_verdict(10_000, 20_000, 9_000), 8, "long after only by ones with no mask");
+        assert_eq!(named_verdict(10_000, 20_000, 0), 8);
+        assert_eq!(named_verdict(10_000, 20_000, 11_000), 8, "with a mask only within the grace");
+    }
+
+    /// The marks of instances with a mask are read for the same structures,
+    /// in the look's order, and count from the structure's own write on.
+    #[test]
+    fn the_marks_of_instances_with_a_mask_follow_the_look_s_order() {
+        let mut book = stamped(&[1_000, 2_000, 3_000, 4_000]);
+        let a = book.index(NAMED_VA, 5, MB, 1, 8);
+        let b = book.index(NAMED_VA + 0x100, 6, MB, 3, 8);
+        let late = book.index(NAMED_VA + 0x200, 7, MB, 5, 8);
+        let sent = Sent { stamp: 4, horizon: 3, ms: 4_000, submission: 0 };
+        book.look(sent, |_| 0);
+        // `a` marked at stamp 2; `b`'s word holds a stamp from before its
+        // write (another's, there before); `late` came after the copy back.
+        let visible = book.visible(sent, |i| if i == a { 2 } else if i == b { 2 } else if i == late { 4 } else { 0 });
+        let at = |va: u64| visible[book.judged.iter().position(|j| j.va == va).unwrap()];
+        assert_eq!(visible.len(), book.judged.len());
+        assert_eq!((at(NAMED_VA), at(NAMED_VA + 0x100), at(NAMED_VA + 0x200)), (2_000, 0, 0));
+    }
+
+    /// Bytes learnt after the write are judged against what was written
+    /// meanwhile, both ways and by which came later; a source and what
+    /// reads it are left, as is one whose time of writing is not known.
+    #[test]
+    fn bytes_learnt_late_judge_the_writes_that_came_meanwhile() {
+        let mut book = NamedBook::default();
+        let at = |book: &NamedBook, va: u64| book.kept[&va].dead;
+        // Written at 10 with bytes not known; meanwhile one inside it at 20
+        // (missed: it starts past the least bytes) and one before it at 5.
+        book.keep(0x1000, Console::new(Wrote::Copy, FLOOR, 10));
+        book.keep(0x1400, Console::new(Wrote::Build, exact(0x100), 20));
+        book.keep(0x1800, Console::new(Wrote::Build, exact(0x100), 30));
+        book.keep(0x1C00, Console::new(Wrote::Rehydrate, exact(0x100), 5));
+        book.keep(0x3000, Console::new(Wrote::Build, exact(0x100), 40));
+        assert_eq!(book.learned(0x1000, 0x1000), 2);
+        assert_eq!(book.kept[&0x1000].extent, exact(0x1000));
+        // It ended at the earliest write over it; the older one inside ended
+        // when it was written; those written later live; one clear of it too.
+        assert_eq!(at(&book, 0x1000), Some(Killed { by: Wrote::Build, exact: true, ms: 20 }));
+        assert_eq!(at(&book, 0x1C00), Some(Killed { by: Wrote::Copy, exact: true, ms: 10 }));
+        assert_eq!((at(&book, 0x1400), at(&book, 0x1800), at(&book, 0x3000)), (None, None, None));
+        // One below that reaches it, found through the widest bytes kept.
+        book.keep(0x10_0000, Console::new(Wrote::Build, FLOOR, 50));
+        book.keep(0x10_0800, Console::new(Wrote::Build, exact(0x100), 45));
+        assert_eq!(book.learned(0x10_0000, 0x900), 1);
+        assert_eq!(at(&book, 0x10_0800).map(|d| d.ms), Some(50));
+        // A copy and its source; one kept from an update alone.
+        book.keep(0x20_0000, Console::new(Wrote::Build, FLOOR, 60));
+        book.keep(0x20_0400, Console { source: 0x20_0000, ..Console::new(Wrote::Copy, exact(0x100), 70) });
+        book.keep(0x20_0800, Console::new(Wrote::Build, exact(0x100), 0));
+        assert_eq!(book.learned(0x20_0000, 0x1000), 0);
+        assert_eq!((at(&book, 0x20_0000), at(&book, 0x20_0400), at(&book, 0x20_0800)), (None, None, None));
+        // Nothing kept there: nothing done.
+        assert_eq!(book.learned(0x77_0000, 0x1000), 0);
+    }
+
+    /// A look leaves each structure as it found it for the judging: its
+    /// class, its bytes and the time of its last mark.
+    #[test]
+    fn a_look_leaves_each_structure_s_class_and_the_time_of_its_mark() {
+        let mut book = stamped(&[1_000, 2_000, 3_000, 4_000]);
+        let named = book.index(NAMED_VA, 5, 3 * MB, 1, 8);
+        let never = book.index(NAMED_VA + 0x100, 6, MB, 1, 8);
+        let late = book.index(NAMED_VA + 0x200, 7, 2 * MB, 5, 8);
+        let sent = Sent { stamp: 4, horizon: 3, ms: 4_000, submission: 0 };
+        book.look(sent, |i| if i == named { 2 } else { 0 });
+        let of = |book: &MarkBook, index: u32| *book.judged.iter().find(|j| j.va == book.slots[index as usize].unwrap().va).unwrap();
+        assert_eq!(book.judged.len(), 3);
+        assert_eq!(of(&book, named), Judged { va: NAMED_VA, class: 1, bytes: 3 * MB, mark_ms: 2_000 });
+        assert_eq!(of(&book, never), Judged { va: NAMED_VA + 0x100, class: 5, bytes: MB, mark_ms: 0 });
+        assert_eq!(of(&book, late), Judged { va: NAMED_VA + 0x200, class: 6, bytes: 2 * MB, mark_ms: 0 });
+        // The next look starts over.
+        book.look(sent, |_| 0);
+        assert_eq!(book.judged.len(), 3);
+    }
+
+    #[test]
+    fn a_structure_of_the_list_is_written_with_what_is_known_of_it() {
+        let mut k = Console { header: Some(0x1b4_8102_0006), ..Console::new(Wrote::Rehydrate, exact(0x6d40), 1) };
+        k.head_seen(Peek::Value(0), 5);
+        assert_eq!(dump_row(0xe1000, &k, Some(0xe9000), Some((3, 5 << 10))), "0xe1000 r 5 =27968 32768 4 3 h s3 w1 h1b481020006");
+        let mut book = NamedBook::default();
+        book.keep(0x1000, Console::new(Wrote::Copy, FLOOR, 1));
+        book.kill(0x1000 + 1, FLOOR, Wrote::Build, 0, 2);
+        assert_eq!(dump_row(0x1000, &book.kept[&0x1000], None, None), "0x1000 c - >=64 - - - x s0 w1 h0 by 0x1001+0x40");
     }
 }
