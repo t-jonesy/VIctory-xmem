@@ -573,7 +573,7 @@ fn working(on: bool) -> bool {
 }
 
 /// [`WORKING`] as of now: microseconds worked so far.
-fn worked() -> u64 {
+pub(crate) fn worked() -> u64 {
     let since = WORKING[1].load(Ordering::Relaxed);
     let now = if since != 0 {
         (now_us() + 1).saturating_sub(since)
@@ -2519,6 +2519,13 @@ mod relay_tests {
 /// a frame's lists held all at once ran the slots out before (run 45).
 const LATE_MOST: usize = 256;
 
+/// [`LATE_MOST`], or what the live controls say.
+fn late_most() -> usize {
+    crate::live::LATE_MOST
+        .get()
+        .map_or(LATE_MOST, |v| v.clamp(16, 4096) as usize)
+}
+
 struct PlacedFlight {
     number: u64,
     ranges: Vec<(usize, usize)>,
@@ -4014,7 +4021,9 @@ impl Host {
             let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         }
         if let Some((since, worked_then)) = state.1.take() {
-            CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let idle = since.elapsed().as_micros() as u64;
+            CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+            crate::live::CARD_IDLE_US.fetch_add(idle, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
         drop(state);
@@ -4281,7 +4290,7 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -4289,7 +4298,7 @@ impl Host {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else {
             LINE_MOVED.notify_one();
         }

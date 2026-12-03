@@ -839,7 +839,19 @@ impl Hub {
     fn poll(&self) {
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            #[allow(unused_mut)]
+            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            // What the live controls hold down on the first pad, which is
+            // there for it if none is connected, with or without focus.
+            #[cfg(windows)]
+            {
+                let (turn, throttle) = victory_gpu::live::held();
+                if turn.is_some() || throttle.is_some() {
+                    let pad: &mut PadState = pads[0].get_or_insert_default();
+                    pad.right_x = turn.unwrap_or(pad.right_x);
+                    pad.right_trigger = throttle.unwrap_or(pad.right_trigger);
+                }
+            }
             let keys = source.keys();
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let mouse = source.mouse_pad(stand_in_active);
