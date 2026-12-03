@@ -5582,6 +5582,11 @@ impl HostList {
     /// into read-back buffers ([`crate::texback::record`]).
     fn textures_back(&self) {
         const COPY_SOURCE: u32 = 0x800;
+        // Targets just found under a texture of another kind are
+        // copied back once now (VICTORY_TEXTURE_BACK_ALIASED=2).
+        for resource in crate::texback::take_pending() {
+            self.register_texture_back(resource);
+        }
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);

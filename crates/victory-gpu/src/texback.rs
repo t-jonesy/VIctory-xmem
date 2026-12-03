@@ -33,7 +33,15 @@ fn kinds() -> &'static [(u64, u32, u32)] {
         // The water's four compute-written kinds, and the phone camera's
         // 960x536 linear RGBA8 photo target.
         const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36,960x536f28";
-        let list = DEFAULT.to_owned();
+        let mut list = DEFAULT.to_owned();
+        // VICTORY_TEXTURE_BACK=<w>x<h>f<format>,... adds kinds
+        // (drawn or shader-written) to the list.
+        let extra = extra_kinds();
+        if !extra.is_empty() {
+            for (w, h, f) in extra {
+                list.push_str(&format!(",{w}x{h}f{f}"));
+            }
+        }
         let kinds: Vec<(u64, u32, u32)> = list
             .split(',')
             .filter_map(|k| {
@@ -52,10 +60,148 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     })
 }
 
+/// Kinds named in `VICTORY_TEXTURE_BACK`: textures the host
+/// draws into or writes whose memory the title also places other textures
+/// over (`a placed texture lies where a texture the host writes does`).
+/// Their texels go back to title memory, so those textures are filled with
+/// what was drawn instead of zeros.
+fn extra_kinds() -> &'static [(u64, u32, u32)] {
+    static EXTRA: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
+    EXTRA.get_or_init(|| {
+        let list = std::env::var("VICTORY_TEXTURE_BACK").unwrap_or_default();
+        let kinds: Vec<(u64, u32, u32)> = list
+            .split(',')
+            .filter_map(|k| {
+                let (size, format) = k.trim().split_once('f')?;
+                let (w, h) = size.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
+            })
+            .collect();
+        if !kinds.is_empty() {
+            tracing::info!(
+                ?kinds,
+                "textures of these kinds, drawn or written, are copied back into title memory (VICTORY_TEXTURE_BACK)"
+            );
+        }
+        kinds
+    })
+}
+
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
+    if is_aliased(resource) {
+        return true;
+    }
     let kinds = kinds();
     !kinds.is_empty() && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+}
+
+/// `VICTORY_TEXTURE_BACK_ALIASED` (off by default): 1 copies back every target
+/// the title has placed a texture of another kind over (found by
+/// `crate::resource::alias_of`), each time it is drawn or written; 2 also
+/// copies it back once at the next list's close when it is found, for a
+/// target drawn before the texture over it was placed (and maybe never
+/// again). 0 or unset: off.
+fn aliased_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_TEXTURE_BACK_ALIASED").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                mode,
+                "targets with a placed texture of another kind over them are copied back into title memory (VICTORY_TEXTURE_BACK_ALIASED)"
+            );
+        }
+        mode
+    })
+}
+
+/// Targets copied back because a texture of another kind lies over them.
+static ALIASED: Mutex<std::collections::BTreeSet<usize>> =
+    Mutex::new(std::collections::BTreeSet::new());
+static ANY_ALIASED: AtomicBool = AtomicBool::new(false);
+/// Marked targets waiting for their first copy back (mode 2).
+static PENDING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Biggest target copied back this way: a larger one is said and skipped.
+const ALIASED_CAP: usize = 32 << 20;
+
+fn is_aliased(resource: This) -> bool {
+    ANY_ALIASED.load(Ordering::Relaxed)
+        && ALIASED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(resource as usize))
+}
+
+/// `crate::resource::alias_of` found a texture of another kind placed over
+/// title target `target` (its kind and its bytes in title memory).
+pub(crate) fn aliased(target: This, kind: (u64, u32, u32), bytes: usize) {
+    let mode = aliased_mode();
+    if mode == 0 || target.is_null() {
+        return;
+    }
+    static KINDS: Mutex<Vec<(u64, u32, u32)>> = Mutex::new(Vec::new());
+    static MARKED: AtomicU64 = AtomicU64::new(0);
+    if bytes > ALIASED_CAP {
+        let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+            tracing::warn!(?kind, bytes, "a target with a placed texture of another kind over it is too large to copy back (VICTORY_TEXTURE_BACK_ALIASED)");
+        }
+        return;
+    }
+    {
+        let mut set = ALIASED.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(target as usize) {
+            return;
+        }
+        ANY_ALIASED.store(true, Ordering::Relaxed);
+    }
+    if mode >= 2 {
+        PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(target as usize);
+    }
+    let marked = MARKED.fetch_add(1, Ordering::Relaxed) + 1;
+    let new_kind = {
+        let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        !kinds.contains(&kind) && {
+            kinds.push(kind);
+            true
+        }
+    };
+    if new_kind || marked.is_power_of_two() {
+        tracing::info!(
+            ?kind,
+            bytes,
+            marked,
+            "a target with a placed texture of another kind over it is copied back (VICTORY_TEXTURE_BACK_ALIASED)"
+        );
+    }
+}
+
+/// Marked targets not yet copied back (mode 2), for a closing list.
+pub(crate) fn take_pending() -> Vec<This> {
+    if !ANY_ALIASED.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let set = ALIASED.lock().unwrap_or_else(|e| e.into_inner());
+    // A target freed since it was marked has left the set.
+    pending
+        .into_iter()
+        .filter(|p| set.contains(p))
+        .map(|p| p as This)
+        .collect()
 }
 
 /// The phone camera draws its photo into a single-sample, one-level, linear
@@ -63,8 +209,31 @@ pub(crate) fn wanted(resource: This) -> bool {
 /// In the phone-gallery reproduction that target was 960x536 and the saved
 /// JPEG of the same size was black: nothing had copied the drawn texels back.
 pub(crate) fn render_target_wanted(resource: This) -> bool {
+    if is_aliased(resource) {
+        return true;
+    }
     const PHOTO: (u64, u32, u32) = (960, 536, 28);
-    crate::resource::linear_render_target_kind(resource) == Some(PHOTO) && kinds().contains(&PHOTO)
+    if crate::resource::linear_render_target_kind(resource) == Some(PHOTO) && kinds().contains(&PHOTO) {
+        return true;
+    }
+    // Drawn targets of the kinds in VICTORY_TEXTURE_BACK.
+    let extra = extra_kinds();
+    if extra.is_empty() {
+        return false;
+    }
+    let Some(kind) = crate::resource::texture_kind(resource) else {
+        return false;
+    };
+    if !extra.contains(&kind) {
+        return false;
+    }
+    static SAID: Mutex<Vec<(u64, u32, u32)>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&kind) {
+        said.push(kind);
+        tracing::info!(?kind, "a drawn target of a VICTORY_TEXTURE_BACK kind is copied back into title memory");
+    }
+    true
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
@@ -168,6 +337,16 @@ fn invalidate(matches: impl Fn(usize, usize, usize) -> bool) {
 }
 
 pub(crate) fn released(owner: usize) {
+    if ANY_ALIASED.load(Ordering::Relaxed) {
+        ALIASED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&owner);
+        PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&p| p != owner);
+    }
     invalidate(|of, _, _| of == owner);
 }
 

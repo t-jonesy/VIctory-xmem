@@ -1523,11 +1523,22 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             o.desc.height,
             o.desc.format,
         ];
+        // With VICTORY_TEXTURE_BACK_ALIASED the target goes back to
+        // title memory, so this texture is filled with what was drawn.
+        if let Some(bytes) = footprint(&o.desc).map(|f| f.size as usize) {
+            crate::texback::aliased(
+                other,
+                (o.desc.width, o.desc.height, o.desc.format),
+                bytes,
+            );
+        }
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if said.len() < 64 && said.insert(pair) {
             tracing::warn!(
                 view = ?this,
                 texture = ?other,
+                target_flags = format_args!("{:#x}", o.desc.flags),
+                target_layout = format_args!("{:#x}", o.desc.layout),
                 "a placed texture lies where a texture the host writes does, and is not like it (width, height, format of each): {pair:?}, levels {} and {}, layers {} and {}",
                 r.desc.mip_levels, o.desc.mip_levels, r.desc.depth_or_array_size, o.desc.depth_or_array_size
             );
