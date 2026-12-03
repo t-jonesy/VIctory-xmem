@@ -38,8 +38,34 @@ use std::sync::{Mutex, OnceLock};
 use crate::hwrt::XboxBuildDesc;
 use crate::object::This;
 
-/// Whether the switch is on (and hardware ray tracing with it).
+/// Whether the switch is on (and hardware ray tracing with it), and no
+/// traversal loop is left on the software walk: from the first translation
+/// of a program with a loop not lifted ([`unlifted`]) the title's builder
+/// runs whole again, as without the switch, for the requests that come
+/// after (a walk of a structure the builder skipped reads bytes nothing
+/// wrote: garbage child addresses, and with `VICTORY_BVH_CARD_READS` raw card
+/// reads at them). Structures skipped before stay so until the title builds
+/// them again. (Review 2026-12-03, hwrt-ghost.md hazard A.)
 pub fn on() -> bool {
+    asked() && !UNLIFTED.load(Ordering::Relaxed)
+}
+
+/// A program with a traversal loop not lifted was translated.
+static UNLIFTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `crate::hwrt::note_program`: a program keeps `walks` traversal loops on
+/// the software walk.
+pub(crate) fn unlifted(walks: u32) {
+    if walks > 0 && asked() && !UNLIFTED.swap(true, Ordering::Relaxed) {
+        tracing::error!(
+            walks,
+            "lean builder: a program walks the title's structures in software (a loop not lifted): the title's \
+             builder runs whole again from here on (VICTORY_HW_RT_LEAN_BUILDER off in effect)"
+        );
+    }
+}
+
+fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var_os("VICTORY_HW_RT_LEAN_BUILDER").is_some_and(|v| v == "1");
@@ -47,6 +73,13 @@ pub fn on() -> bool {
             tracing::error!(
                 "VICTORY_HW_RT_LEAN_BUILDER=1 without VICTORY_HW_RT=1: ignored (the software walks read every \
                  structure the title's builder makes)"
+            );
+            return false;
+        }
+        if asked && !victory_shader::emit::hw_rt_lift() {
+            tracing::error!(
+                "VICTORY_HW_RT_LEAN_BUILDER=1 with VICTORY_HW_RT_LIFT=0: ignored (every traversal loop walks the \
+                 title's structures, which the lean builder would leave unbuilt)"
             );
             return false;
         }

@@ -153,6 +153,8 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         ASKED.store(frame, Relaxed);
         tracing::info!(frame, "capture asked for: frames {} and {}", frame + 3, frame + 6);
     }
+    #[cfg(feature = "diagnostics")]
+    places_armed(frame, drawn.saturating_sub(before));
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD
@@ -178,6 +180,59 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
             );
         }
     }
+}
+
+/// `VICTORY_TRACE_PLACES="x:y/x:y"` (screen fractions 0..1, at most 2;
+/// `,` and `;` work too where the launcher allows them) with
+/// `VICTORY_CAPTURE=<folder>` (diagnostics builds): the trace of
+/// [`trace`] is armed without `go` or a hot texel, `VICTORY_TRACE_WORLD_AT`
+/// frames (default 1500) after the first frame of 500 draws or more: every
+/// screen-shaped texture a pass reads or writes in the two traced frames has
+/// a box read back at those places, before its first use in a list and
+/// after each operation that writes it (`trace-probe-*.bin`,
+/// `trace-probe.txt`, the ops in `frame-<n>-ops.txt`). For the HW RT "ghost"
+/// (local/scratch/hwrt-ghost.md): a frozen picture over the walls is a
+/// texture some pass reads that nothing writes any more; this names it,
+/// and `local/scratch/ghosttrace.py` turns the boxes into pictures.
+#[cfg(feature = "diagnostics")]
+fn places_armed(frame: u64, drew: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static PLACES: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    static AT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let places = PLACES.get_or_init(|| {
+        let list = std::env::var("VICTORY_TRACE_PLACES").unwrap_or_default();
+        list.split([';', '/'])
+            .filter_map(|p| {
+                let (x, y) = p.split_once([',', ':'])?;
+                let (x, y) = (x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?);
+                ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+            })
+            .take(2)
+            .collect()
+    });
+    if places.is_empty() || folder().is_none() {
+        return;
+    }
+    if drew >= 500 {
+        let _ = FIRST.compare_exchange(u64::MAX, frame, Relaxed, Relaxed);
+    }
+    let first = FIRST.load(Relaxed);
+    let at = *AT.get_or_init(|| {
+        std::env::var("VICTORY_TRACE_WORLD_AT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1500)
+    });
+    if first == u64::MAX || frame != first.saturating_add(at) || TRACED.load(Relaxed) != u64::MAX {
+        return;
+    }
+    let mut trace = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+    let trace = trace.get_or_insert_with(Trace::default);
+    trace.places = places.clone();
+    // Frames frame+2 and frame+3: what is recorded in them, from the start.
+    TRACED.store(frame + 2, Relaxed);
+    tracing::info!(frame, traced = frame + 2, ?places, "trace: places armed (VICTORY_TRACE_PLACES)");
 }
 
 /// Whether frame `n` is saved.
@@ -602,6 +657,9 @@ fn probes_of(trace: &mut Trace, resource: usize) -> Vec<usize> {
         let texel: u32 = match d.Format.0 {
             1 | 2 => 16,
             9 | 10 | 15 | 16 => 8,
+            // (8- and 10-bit colour too: the ghost hunt's frozen picture
+            // may be held in any of them.)
+            24 | 27 | 28 | 29 | 87 | 91 => 4,
             26 | 33 | 34 | 39 | 41 => 4,
             53 | 54 => 2,
             _ => 0,
@@ -846,6 +904,27 @@ pub(crate) fn trace_read(frame: u64) {
             p.slot_bytes,
             p.taken.len(),
             p.full
+        ));
+    }
+    // What each probed texture is to the title and to us: where its title
+    // memory is, its description's flags (0: the title fills it), whether a
+    // host copy or resolve wrote it (then it is never uploaded again).
+    let mut seen = std::collections::HashSet::new();
+    for p in &trace.probes {
+        if !seen.insert(p.resource) {
+            continue;
+        }
+        let this = p.resource as crate::object::This;
+        let (at, flags) = crate::resource::texture_memory(this).map_or((0, u32::MAX), |(at, d)| {
+            // SAFETY: 56 bytes in the description's layout (word 12: flags).
+            let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
+            (at as u64, words[12])
+        });
+        text.push_str(&format!(
+            "resource {:#x} memory {at:#x} flags {flags:#x} title_fills {} host_wrote {}\n",
+            p.resource,
+            crate::resource::title_fills(this),
+            crate::texture::host_wrote(p.resource),
         ));
     }
     for (resource, probes) in &trace.of {
