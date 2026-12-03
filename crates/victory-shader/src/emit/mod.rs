@@ -101,6 +101,8 @@ mod permlane_tests;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod raw_load_tests;
+#[cfg(all(test, windows))]
+mod rayquery_tests;
 pub mod loop_probe;
 pub mod ray_probe;
 mod rect;
@@ -142,6 +144,7 @@ pub use shader::{
     RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
+    SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
     OP_CARD_LOAD, USER_MEMORY_CARD, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
@@ -172,6 +175,87 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT=1` (off by default): the console's traversal loops of the
+/// title's ray-tracing compute programs (`image_bvh64_intersect_ray`,
+/// `image_bvh_intersect_ray` pairs) are lifted to DXR 1.1 `RayQuery` where
+/// every value they leave behind is accounted for (`rayquery.rs`); a loop
+/// that is not keeps the software traversal (`intersect.rs`).
+///
+/// Here only the translator side exists (step 2 of the hardware-RT port,
+/// from dyshay's VIctory-NVIDIA PR #3706): it is for the offline count of
+/// what lifts (`victory translate`, [`take_ray_queries`]). The host does not
+/// build or bind the structures yet, so `victory run` refuses the switch.
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT_LIFT=0` (diagnostic): with [`hw_rt`], loops are found and
+/// counted but none is lifted. Part of the translation when set to 0.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::envs::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`).
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others keep the software walk).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
+}
+
+thread_local! {
+    static LAST_RAY_QUERIES: std::cell::RefCell<RayQueries> = std::cell::RefCell::default();
+}
+
+/// The ray queries of the compute program this thread emitted last
+/// ([`hw_rt`]; empty without it or without traversal loops), taken.
+pub fn take_ray_queries() -> RayQueries {
+    LAST_RAY_QUERIES.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -1019,6 +1103,12 @@ fn emit_program(
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
     };
+    LAST_RAY_QUERIES.with(|r| {
+        *r.borrow_mut() = RayQueries {
+            tlas_srvs: l.tlas_srvs,
+            ..l.ray_queries
+        }
+    });
     Ok((shader, wave_size))
 }
 
@@ -1951,26 +2041,36 @@ mod tests {
             super::validator::Validator::default_path().as_deref(),
         ) {
             v.validate(&mut vs.dxil.clone()).unwrap();
+            // The validator writes the container hash: ours must already
+            // be it (whatever the runtime below checks).
+            let mut checked = ps.dxil.clone();
+            v.validate(&mut checked).unwrap();
+            assert_eq!(
+                checked[4..20],
+                ps.dxil[4..20],
+                "our hash differs from the validator's"
+            );
         }
         host.pipeline(&vs, &ps).unwrap();
-        // The runtime checks the container hash: no hash or a wrong one is
-        // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
-        // value; ours works with older ones too.) vkd3d ignores the checksum,
-        // so a wrong digest accepted means the runtime checks neither.
-        let mut wrong = ps.dxil[4..20].to_vec();
-        wrong[0] ^= 1;
-        let mut other = ps.clone();
-        other.dxil[4..20].copy_from_slice(&wrong);
-        if host.pipeline(&vs, &other).is_ok() {
-            eprintln!("the runtime ignores the container hash; checksum check skipped");
+        // A runtime that checks the container hash refuses no hash or a
+        // wrong one (Wine's builtin vkd3d, Microsoft's). vkd3d-proton does
+        // not check it: probed with the all-zero digest, and where that is
+        // taken the refusal checks say nothing. (Recent runtimes also take
+        // sixteen 0x01 bytes, a bypass value; ours works with older ones too.)
+        let with_digest = |digest: &[u8]| {
+            let mut other = ps.clone();
+            other.dxil[4..20].copy_from_slice(digest);
+            other
+        };
+        if host.pipeline(&vs, &with_digest(&[0u8; 16])).is_ok() {
+            eprintln!("runtime does not check container digests; refusal checks skipped");
             return;
         }
-        let none = [0u8; 16];
-        let mut other = ps.clone();
-        other.dxil[4..20].copy_from_slice(&none);
+        let mut wrong = ps.dxil[4..20].to_vec();
+        wrong[0] ^= 1;
         assert!(
-            host.pipeline(&vs, &other).is_err(),
-            "digest {none:02x?} accepted"
+            host.pipeline(&vs, &with_digest(&wrong)).is_err(),
+            "digest {wrong:02x?} accepted"
         );
     }
 

@@ -73,6 +73,8 @@ pub(crate) fn queued() -> u64 {
 pub(crate) fn behind_line(frames: f64) {
     crate::list::thin::line(frames);
     behind::line(frames);
+    // (Only with `VICTORY_HW_RT=1`.)
+    crate::hwrt::report_line(frames);
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or it will once
