@@ -77,7 +77,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1393,6 +1393,240 @@ fn pack_pick(due: Vec<(u64, u64, u64)>, budget: u64, most: usize) -> Vec<u64> {
     picked
 }
 
+// ---------------------------------------------------------------------------
+// BLASes no TLAS names: the card's record of use, and their eviction
+// ---------------------------------------------------------------------------
+//
+// A BLAS stays in the ledger (and every remap table names it) until the
+// title frees its memory or builds over its address with a size known
+// here. In 24 minutes of driving the map came to 13,887 BLASes, 3,670 MB
+// (13,269 of them compacted, 2,997 MB), against TLASes of 3,563 and 1,005
+// instances; the card's memory asked for went from 15.3 GB to 18.3 GB on a
+// card with some 14.7 GB to give, and frames fell to 10 per second while
+// the kernel moved buffers to and fro. The title streams its world and
+// reuses the memory of what it let go for anything (no free, no build at
+// the same address): those BLASes are dead on the console and live on here.
+//
+// - `VICTORY_HW_RT_USAGE=1`: the remap ([`REMAP_HLSL`]) stamps, for each
+//   instance it finds, the BLAS's slot ([`UseIds`], carried in the table's
+//   host address, [`encode_use`]) in a buffer of the card with the time of
+//   the TLAS's build, read back at card points ([`USAGE_READ_MS`]). The
+//   report then tells the BLASes by when an instance last named them.
+// - `VICTORY_HW_RT_EVICT_MB=<n>` (and the record): at a card point with
+//   host structures taking more than `n` MB of the card (their blocks whole,
+//   [`structures_on_card`]), the BLASes no instance named,
+//   no tapped call wrote or read, and that were not made, for
+//   `VICTORY_HW_RT_EVICT_IDLE_S` (30 s) are dropped from the ledger and the
+//   tap's map, those idle longest first, down to nine tenths of `n`
+//   ([`evict_pick`]). `VICTORY_HW_RT_EVICT_PRESSURE=1`: also while the card's
+//   memory in use is past `crate::resource::room_cap_percent` of its
+//   budget, [`EVICT_PRESSURE_BYTES`] a card point.
+//
+// A BLAS dropped so that the title names again gets no host one: its
+// instances are left out of the walk (address and mask 0, as for a BLAS
+// never built), counted on the losses line, and each such BLAS doubles the
+// idle time asked from then on (sixteen times at most). The layer under us
+// can neither keep a structure in the PC's memory nor serialise one, so
+// there is no way back but the title's own next build there.
+//
+// Kept: a BLAS whose last stamp is that of a TLAS given to a lifted
+// dispatch in the last 2 s, as that TLAS was last built (one built once
+// and used on does not stamp what it names again). A TLAS already built
+// never loses a BLAS: its build holds the bytes of all it may name; only
+// its next build would miss one gone.
+
+/// `VICTORY_HW_RT_USAGE=1`, or any eviction switch: the card's record of
+/// when a TLAS's instances last named each BLAS.
+fn usage_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_HW_RT_USAGE").is_some_and(|v| v == "1") || evict_cap().is_some() || evict_pressure()
+    })
+}
+
+/// `VICTORY_HW_RT_EVICT_MB` (64 at least): host structures alive past this
+/// make idle BLASes go. Unset: none goes for it.
+fn evict_cap() -> Option<u64> {
+    static ON: OnceLock<Option<u64>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HW_RT_EVICT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 64)
+            .map(|mb| mb << 20)
+    })
+}
+
+/// `VICTORY_HW_RT_EVICT_PRESSURE=1`: idle BLASes go while the card's memory
+/// is past the texture room's cap of its budget too.
+fn evict_pressure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_EVICT_PRESSURE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_HW_RT_EVICT_IDLE_S` (5 to 3,600; 30): how long a BLAS goes
+/// unnamed and untouched before it may go, before any doubling
+/// ([`EVICT_REHITS`]).
+fn evict_idle_base_ms() -> u64 {
+    static ON: OnceLock<u64> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HW_RT_EVICT_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(30, |s| s.clamp(5, 3600))
+            * 1000
+    })
+}
+
+/// The idle time asked now: the base, doubled for every
+/// [`EVICT_REHIT_STEP`] BLASes named again after they went, sixteen times
+/// at most.
+fn evict_idle_ms() -> u64 {
+    let rehits = EVICT[6].load(Ordering::Relaxed);
+    evict_idle_base_ms() << (rehits / EVICT_REHIT_STEP).min(4)
+}
+
+/// BLASes named again after they went, per doubling of the idle time.
+const EVICT_REHIT_STEP: u64 = 4;
+
+/// How often the card's record is read back and evictions decided (ms).
+const USAGE_READ_MS: u64 = 1_000;
+/// Slots of the card's record ([`UseIds`]): a BLAS beyond them has none and
+/// never goes.
+const USE_IDS: u32 = 1 << 18;
+/// Where the record of addresses the remap found no host BLAS for lies in
+/// the usage buffer: a count, then a ring of [`MISS_RING`] addresses.
+const MISS_AT: u64 = USE_IDS as u64 * 4;
+const MISS_RING: u64 = 256;
+/// The usage buffer's bytes.
+const USAGE_BYTES: u64 = MISS_AT + 8 + MISS_RING * 8;
+/// At most this many BLASes go at one card point.
+const EVICT_MOST: usize = 4096;
+/// Under pressure only, at most this many bytes go at one card point.
+const EVICT_PRESSURE_BYTES: u64 = 256 << 20;
+/// A TLAS given to a lifted dispatch this recently counts as in use (ms).
+const EVICT_BOUND_MS: u64 = 2_000;
+
+/// Eviction since the start: 0 BLASes evicted, 1 their bytes, 2 card points
+/// that evicted, 3 (at the last look) idle BLASes kept for a TLAS in use
+/// whose last build stamped them, 4
+/// card points over the cap or under pressure with nothing idle enough, 5
+/// misses the remap recorded, 6 distinct evicted BLASes named again, 7
+/// their bytes, 8 card points under pressure, 9 microseconds of the card
+/// points' looking, 10 the longest, 11 the first evicted BLAS named again.
+static EVICT: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// The BLASes of the ledger at the last read of the card's record, by when
+/// an instance last named them ([`AGES_USE_MS`]; the last place: longer ago
+/// or never): count and bytes.
+static USAGE_AGES: Mutex<[(u64, u64); 5]> = Mutex::new([(0, 0); 5]);
+/// The report's ages of last use.
+const AGES_USE_MS: [u64; 4] = [1_000, 10_000, 60_000, 300_000];
+
+/// When the card's record was last read ([`now_ms`]).
+static USAGE_READ: AtomicU64 = AtomicU64::new(0);
+
+/// Slots of the card's record of use, given to host BLASes and back when
+/// they go. Slot 0 is none.
+struct UseIds {
+    free: Vec<u32>,
+    next: u32,
+}
+
+impl UseIds {
+    const fn new() -> Self {
+        Self { free: Vec::new(), next: 1 }
+    }
+
+    fn take(&mut self) -> Option<u32> {
+        if let Some(id) = self.free.pop() {
+            return Some(id);
+        }
+        (self.next < USE_IDS).then(|| {
+            self.next += 1;
+            self.next - 1
+        })
+    }
+
+    fn give(&mut self, id: u32) {
+        self.free.push(id);
+    }
+}
+
+static USE_SLOTS: Mutex<UseIds> = Mutex::new(UseIds::new());
+
+/// A remap table's host address with the BLAS's slot `id` (24 bits) in the
+/// bits a structure's address leaves free: the low 8 (structures are 256
+/// bytes aligned) and the high 16 (the card's addresses are 48 bits, the
+/// rest a copy of bit 47). An address not so aligned, or an id past 24 bits,
+/// is kept as it is (slot none; never one of a structure, whose address is
+/// 256 bytes aligned).
+fn encode_use(gpu_va: u64, id: u32) -> u64 {
+    if gpu_va & 0xff != 0 || id >= 1 << 24 || id == 0 {
+        return gpu_va & 0x0000_ffff_ffff_ffff;
+    }
+    (gpu_va & 0x0000_ffff_ffff_ff00) | u64::from(id >> 8) << 48 | u64::from(id & 0xff)
+}
+
+/// [`encode_use`] undone as [`REMAP_HLSL`] does: the address (bit 47 copied
+/// up, the low 8 bits clear) and the slot.
+#[cfg(test)]
+fn decode_use(entry: u64) -> (u64, u32) {
+    let id = ((entry >> 48) as u32) << 8 | (entry & 0xff) as u32;
+    let mut va = entry & 0x0000_ffff_ffff_ff00;
+    if va & (1 << 47) != 0 {
+        va |= 0xffff_0000_0000_0000;
+    }
+    (va, id)
+}
+
+/// The BLASes that go at one card point: `idle`, each one's key, bytes and
+/// when it was last named or touched; those idle longest first, until
+/// `need` bytes went, [`EVICT_MOST`] at most.
+fn evict_pick(mut idle: Vec<(u64, u64, u64)>, need: u64) -> Vec<u64> {
+    idle.sort_unstable_by_key(|&(key, _, last)| (last, key));
+    let mut sum = 0;
+    idle.into_iter()
+        .take_while(|&(_, bytes, _)| {
+            let take = sum < need;
+            sum += bytes;
+            take
+        })
+        .take(EVICT_MOST)
+        .map(|(key, ..)| key)
+        .collect()
+}
+
+/// When a BLAS was last of use as far as is known: named by an instance,
+/// touched by a tapped call, updated or read for a refit, or made.
+fn last_use(host: &HostAs) -> u64 {
+    host.seen
+        .load(Ordering::Relaxed)
+        .max(host.touched.load(Ordering::Relaxed))
+        .max(host.used())
+        .max(host.born.load(Ordering::Relaxed))
+}
+
+/// The card's memory host structures take: the blocks of them alive, whole,
+/// and the structures with a buffer of their own (every TLAS, and a BLAS
+/// with blocks off). What [`evict_cap`] is held to: a structure evicted out
+/// of a block that stays frees nothing of the card (`VICTORY_HW_RT_PACK`
+/// empties such blocks).
+fn structures_on_card() -> u64 {
+    let sets = crate::pool::structures();
+    let blocks: u64 = sets.iter().map(|b| b.blocks).sum();
+    let held: u64 = sets.iter().map(|b| b.held).sum();
+    blocks * crate::pool::BLOCK + STATS[14].load(Ordering::Relaxed).saturating_sub(held)
+}
+
+/// The card's memory in use past `crate::resource::room_cap_percent` of its
+/// budget (asked of the system at most once a card point).
+fn card_pressed() -> bool {
+    host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, used, ..]| used >= budget / 100 * crate::resource::room_cap_percent())
+}
+
 /// The remap table ([`REMAP_HLSL`]) of `cap` (a power of two) slots: `live`
 /// (console BLAS, host BLAS) by linear probing. The places in `live` of the
 /// BLASes it names (all but those that did not fit, counted).
@@ -1420,7 +1654,8 @@ fn table_entries(cap: u32, live: &[(u64, u64)]) -> (Vec<[u64; 2]>, Vec<usize>) {
 /// The most slots the remap looks at for one key (the shader too).
 const PROBES: usize = 64;
 
-/// What [`REMAP_HLSL`] finds for console BLAS `key` in `entries`.
+/// What [`REMAP_HLSL`] finds for console BLAS `key` in `entries`: the host
+/// address it gives the instance ([`decode_use`]).
 #[cfg(test)]
 fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Option<u64> {
     let mask = entries.len() - 1;
@@ -1431,7 +1666,7 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Option<u64> {
             break;
         }
         if e[0] == key {
-            return Some(e[1]);
+            return Some(decode_use(e[1]).0);
         }
     }
     None
@@ -1446,14 +1681,21 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Option<u64> {
 /// linear-probing table. An instance naming a BLAS with no host one (none
 /// was ever built for it: a bug, counted, its first address kept) is given
 /// address 0 and mask 0, so the walk skips it rather than fault; a null one
-/// stays null. The table (`t1`) and its mask are the indirect arguments the
-/// submitting thread writes ([`REMAP_ARGS`]).
+/// stays null. The table (`t1`), its mask and the stamp are the indirect
+/// arguments the submitting thread writes ([`REMAP_ARGS`]). A table's host
+/// address carries the BLAS's slot of the usage record ([`encode_use`]):
+/// with a stamp (not 0: [`usage_on`]) the slot gets it, and an address with
+/// no host BLAS goes into the record's ring of misses ([`MISS_AT`]).
 const REMAP_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+#define USE_IDS 262144u
+#define MISS_AT (USE_IDS * 4u)
+#define MISS_RING 256u
 
 cbuffer Params : register(b0) {
     uint num_instances;
     uint table_mask;    // from the indirect arguments
+    uint stamp;         // from the indirect arguments: 0, no record kept
     uint src_bias;
     uint row;       // groups in a row of the dispatch
 };
@@ -1462,6 +1704,8 @@ ByteAddressBuffer g_table : register(t1);
 RWByteAddressBuffer g_dst : register(u0);
 // 0: found, 4: missing, 8: the first missing (2 words)
 RWByteAddressBuffer g_stats : register(u1);
+// The usage record: a stamp a slot, then the misses' count and ring.
+RWByteAddressBuffer g_used : register(u2);
 
 uint hash_u64(uint lo, uint hi) {
     uint h = lo ^ (hi * 0x9e3779b9u);
@@ -1504,6 +1748,18 @@ void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             if (entry.x == c_lo && entry.y == c_hi) {
                 h_lo = entry.z;
                 h_hi = entry.w;
+                if (stamp != 0) {
+                    // The slot out of the address, and the address whole.
+                    uint id = ((entry.w >> 16) << 8) | (entry.z & 0xFFu);
+                    h_lo = entry.z & 0xFFFFFF00u;
+                    h_hi = entry.w & 0xFFFFu;
+                    if ((h_hi & 0x8000u) != 0) {
+                        h_hi |= 0xFFFF0000u;
+                    }
+                    if (id != 0 && id < USE_IDS) {
+                        g_used.Store(id * 4, stamp);
+                    }
+                }
                 break;
             }
         }
@@ -1520,6 +1776,11 @@ void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             g_stats.InterlockedAdd(4, 1, prev);
             if (prev == 0) {
                 g_stats.Store2(8, uint2(c_lo, c_hi));
+            }
+            if (stamp != 0) {
+                uint at;
+                g_used.InterlockedAdd(MISS_AT, 1, at);
+                g_used.Store2(MISS_AT + 8 + (at % MISS_RING) * 8, uint2(c_lo, c_hi));
             }
         }
     }
@@ -2114,6 +2375,22 @@ struct HostAs {
     /// A BLAS: when what it holds was moved here from a block being
     /// emptied ([`HwRtManager::pack`]; 0: never).
     moved: AtomicU64,
+    /// A BLAS: its slot in the card's record of when a TLAS's instances
+    /// last named it ([`UseIds`]; 0: none), given at the remap table that
+    /// first names it with [`usage_on`].
+    use_id: AtomicU32,
+    /// A BLAS: when a TLAS's instances last named it, as the card's record
+    /// was last read back ([`now_ms`]; 0: never seen named). Carried like
+    /// `updates` ([`HostAs::carry`]).
+    seen: AtomicU64,
+    /// A BLAS: when a tapped call last wrote it or read it as a source
+    /// ([`now_ms`]; 0: never), for [`evict`](HwRtManager::evict).
+    touched: AtomicU64,
+    /// A TLAS: when its last build in the card's order stamped the BLASes
+    /// its instances name (a copy: its source's), ([`now_ms`]).
+    stamped: AtomicU64,
+    /// A TLAS: when a lifted dispatch was last given it ([`now_ms`]).
+    bound: AtomicU64,
 }
 
 impl HostAs {
@@ -2124,6 +2401,8 @@ impl HostAs {
         self.updates.store(from.updates.load(Ordering::Relaxed), Ordering::Relaxed);
         self.demotions.store(from.demotions.load(Ordering::Relaxed), Ordering::Relaxed);
         self.asleep.store(from.asleep.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.seen.fetch_max(from.seen.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.touched.fetch_max(from.touched.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     /// When it was last used as an updatable structure: an update asked
@@ -2257,6 +2536,10 @@ impl HostAs {
 
 impl Drop for HostAs {
     fn drop(&mut self) {
+        let id = *self.use_id.get_mut();
+        if id != 0 {
+            USE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).give(id);
+        }
         if let Some(mem) = self.mem.take() {
             ALIVE.sub(Origin::of(&self.origin), mem.size);
             STATS[14].fetch_sub(mem.size, Ordering::Relaxed);
@@ -2318,6 +2601,11 @@ fn made_blas(device: &ID3D12Device, size: u64, origin: Origin) -> windows::core:
         uncaptured: AtomicU8::new(Uncaptured::NotBuilt as u8),
         born: AtomicU64::new(now_ms()),
         moved: AtomicU64::new(0),
+        use_id: AtomicU32::new(0),
+        seen: AtomicU64::new(0),
+        touched: AtomicU64::new(0),
+        stamped: AtomicU64::new(0),
+        bound: AtomicU64::new(0),
     }))
 }
 
@@ -2341,6 +2629,11 @@ fn blas_identity(content: u64) -> Arc<HostAs> {
         uncaptured: AtomicU8::new(Uncaptured::NotBuilt as u8),
         born: AtomicU64::new(now_ms()),
         moved: AtomicU64::new(0),
+        use_id: AtomicU32::new(0),
+        seen: AtomicU64::new(0),
+        touched: AtomicU64::new(0),
+        stamped: AtomicU64::new(0),
+        bound: AtomicU64::new(0),
     })
 }
 
@@ -2373,6 +2666,11 @@ fn moved_blas(old: &HostAs, size: u64) -> Option<Arc<HostAs>> {
         uncaptured: AtomicU8::new(old.uncaptured.load(Ordering::Relaxed)),
         born: AtomicU64::new(old.born.load(Ordering::Relaxed)),
         moved: AtomicU64::new(0),
+        use_id: AtomicU32::new(0),
+        seen: AtomicU64::new(0),
+        touched: AtomicU64::new(0),
+        stamped: AtomicU64::new(0),
+        bound: AtomicU64::new(0),
     }))
 }
 
@@ -3078,8 +3376,9 @@ struct CachedBlasTable {
 }
 
 /// The indirect arguments of a TLAS's instance remap ([`REMAP_HLSL`]): the
-/// table's address (root SRV `t1`), its mask (root constant 1), the groups.
-const REMAP_ARGS: u64 = 24;
+/// table's address (root SRV `t1`), its mask and the stamp (root constants 1
+/// and 2), the groups.
+const REMAP_ARGS: u64 = 28;
 
 /// A piece of upload memory holding a remap table, given back to
 /// [`HwRtManager::tables`] when let go (past the submissions that read it:
@@ -3307,6 +3606,23 @@ struct HwRtManager {
     compactions: Mutex<HashMap<u64, Arc<Ticket>>>,
     /// Compacted-size slots ([`SizeSlots`]).
     sizes: Mutex<SizeSlots>,
+    /// The card's record of use ([`usage_on`]).
+    usage: Option<Usage>,
+    /// Console addresses of the BLASes evicted ([`HwRtManager::evict`]):
+    /// their bytes and when they went, to know one named again.
+    evicted: Mutex<HashMap<u64, (u64, u64)>>,
+}
+
+/// The card's record of when a TLAS's instances last named each BLAS
+/// ([`REMAP_HLSL`]'s `g_used`) and its copy back.
+struct Usage {
+    buffer: ID3D12Resource,
+    readback: ID3D12Resource,
+    ptr: *const u32,
+    /// The misses' count at the last read.
+    misses: AtomicU64,
+    /// A copy back was recorded (the readback holds the card's record).
+    copied: AtomicBool,
 }
 
 // SAFETY: devices, roots, pipelines and the maps under locks are
@@ -3806,6 +4122,42 @@ pub(crate) fn report_line(frames: f64) {
             structure_blocks_words(&crate::pool::structures()[crate::pool::Lived::Updatable as usize]),
         );
     }
+    if mgr.usage.is_some() {
+        let ages = *USAGE_AGES.lock().unwrap_or_else(|e| e.into_inner());
+        let a = |i: usize| format!("{} ({} MB)", ages[i].0, ages[i].1 >> 20);
+        let e = |i: usize| EVICT[i].load(Ordering::Relaxed);
+        tracing::info!(
+            "hardware RT BLASes of the ledger by when a TLAS's instances last named them (VICTORY_HW_RT_USAGE): \
+             under 1 s {}, 1 to 10 s {}, 10 to 60 s {}, 1 to 5 min {}, longer or never {}; the card's memory host \
+             structures take {} MB (blocks whole); evicted (VICTORY_HW_RT_EVICT_MB {}, pressure {}, idle {} s now): \
+             {} ({} MB) at {} card points, card points over the cap or pressed with \
+             none idle enough {}, pressed {}, idle ones kept at the last look for a TLAS in use whose last build \
+             named them {}; misses the remap recorded {}, evicted BLASes named again {} ({} MB; first {:#x}), \
+             evicted ones remembered {}; card points' reading and choosing {} ms (longest {} us)",
+            a(0),
+            a(1),
+            a(2),
+            a(3),
+            a(4),
+            structures_on_card() >> 20,
+            evict_cap().map_or_else(|| "off".to_owned(), |b| (b >> 20).to_string()),
+            if evict_pressure() { "on" } else { "off" },
+            evict_idle_ms() / 1000,
+            e(0),
+            e(1) >> 20,
+            e(2),
+            e(4),
+            e(8),
+            e(3),
+            e(5),
+            e(6),
+            e(7) >> 20,
+            e(11),
+            mgr.evicted.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            e(9) / 1000,
+            e(10),
+        );
+    }
     tracing::info!(
         "hardware RT structure memory {} MB, buffers alive by what they hold: built not updatable {} ({} MB), \
          updatable {} ({} MB), rehydrated {} ({} MB), copy targets {} ({} MB), compacted {} ({} MB), TLAS {} ({} MB; \
@@ -4052,6 +4404,11 @@ fn host_tlas(device: &ID3D12Device, size: u64) -> windows::core::Result<Arc<Host
         uncaptured: AtomicU8::new(Uncaptured::NotBuilt as u8),
         born: AtomicU64::new(now_ms()),
         moved: AtomicU64::new(0),
+        use_id: AtomicU32::new(0),
+        seen: AtomicU64::new(0),
+        touched: AtomicU64::new(0),
+        stamped: AtomicU64::new(0),
+        bound: AtomicU64::new(0),
     }))
 }
 
@@ -4148,7 +4505,8 @@ impl HwRtManager {
             unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
             info.ResultDataMaxSizeInBytes.max(4096).next_power_of_two()
         };
-        // The remap's indirect command: the table, its mask, the dispatch.
+        // The remap's indirect command: the table, its mask and stamp, the
+        // dispatch.
         let remap_sig = {
             let args = [
                 D3D12_INDIRECT_ARGUMENT_DESC {
@@ -4163,7 +4521,7 @@ impl HwRtManager {
                         Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
                             RootParameterIndex: 0,
                             DestOffsetIn32BitValues: 1,
-                            Num32BitValuesToSet: 1,
+                            Num32BitValuesToSet: 2,
                         },
                     },
                 },
@@ -4206,6 +4564,50 @@ impl HwRtManager {
                     .then(|| (rb, ptr.cast::<u32>() as *const u32))
             });
 
+        let usage = if usage_on() {
+            let made = create_default_buffer(
+                device,
+                USAGE_BYTES,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )
+            .and_then(|buffer| {
+                let readback =
+                    create_cpu_buffer(device, D3D12_HEAP_TYPE_READBACK, USAGE_BYTES, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let mut ptr = std::ptr::null_mut();
+                // SAFETY: a readback buffer, mapped for good.
+                unsafe { readback.Map(0, None, Some(&mut ptr))? };
+                if ptr.is_null() {
+                    return Err(windows::core::Error::empty());
+                }
+                Ok(Usage {
+                    buffer,
+                    readback,
+                    ptr: ptr.cast::<u32>(),
+                    misses: AtomicU64::new(0),
+                    copied: AtomicBool::new(false),
+                })
+            });
+            match made {
+                Ok(u) => {
+                    tracing::info!(
+                        evict_mb = evict_cap().map(|b| b >> 20),
+                        idle_s = evict_idle_base_ms() / 1000,
+                        pressure = evict_pressure(),
+                        "hardware RT: the card records when a TLAS's instances name each BLAS (VICTORY_HW_RT_USAGE / \
+                         VICTORY_HW_RT_EVICT_MB / VICTORY_HW_RT_EVICT_PRESSURE)"
+                    );
+                    Some(u)
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "hwrt: no memory for the usage record; no BLAS is evicted");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         tracing::info!(
             tier = raytracing_tier(device).0,
             empty_tlas = format_args!("{:#x}", empty_tlas.gpu_va),
@@ -4237,6 +4639,8 @@ impl HwRtManager {
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
             sizes: Mutex::new(SizeSlots::default()),
+            usage,
+            evicted: Mutex::new(HashMap::new()),
         })
     }
 
@@ -4343,6 +4747,10 @@ impl HwRtManager {
     ) -> Option<Arc<HostAs>> {
         let (host, new) =
             tap_take(&self.registry, va, kind, need, avoid, made, write, &|k, n| self.new_as(k, n))?;
+        host.touched.store(now_ms(), Ordering::Relaxed);
+        if let Some(a) = avoid {
+            a.touched.store(now_ms(), Ordering::Relaxed);
+        }
         let Some(was) = new else { return Some(host) };
         if let (AsKind::Tlas, Some(mem)) = (kind, host.mem()) {
             // (A handful in a run: matched against the losses line's missed
@@ -4729,6 +5137,19 @@ impl HwRtManager {
     /// `seq`: the call's place ([`next_seq`]).
     fn plan(&self, seq: u64, builds: Vec<OwnedBuild>) -> Vec<Planned> {
         let refit_on = blas_refit_enabled();
+        // (The structures read as a source are touched: none goes while a
+        // call reading it may still be on its way to the card.)
+        if usage_on() {
+            let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
+            let now = now_ms();
+            for b in &builds {
+                if b.source_va != 0
+                    && let Some(e) = registry.get(&b.source_va)
+                {
+                    e.host.touched.store(now, Ordering::Relaxed);
+                }
+            }
+        }
         builds
             .into_iter()
             .map(|req| {
@@ -5217,6 +5638,188 @@ impl HwRtManager {
         done as usize
     }
 
+    /// The card's record of use at a card point ([`interlude`], under its
+    /// locks; `now`): what the last copy back holds read into the ledger's
+    /// BLASes ([`HostAs::seen`]) and the report's ages, the misses since
+    /// told against the evicted ([`EVICT`]), idle BLASes evicted when over
+    /// the cap or under pressure ([`HwRtManager::evict`]), and the record
+    /// copied back again into `l`. How many were recorded (1: the copy).
+    fn usage_point(
+        &self,
+        l: &ID3D12GraphicsCommandList4,
+        tickets: &HashMap<u64, Arc<Ticket>>,
+        registry: &mut HashMap<u64, TapEntry>,
+        ledger: &mut Ledger<Arc<HostAs>>,
+        now: u64,
+    ) -> usize {
+        let Some(usage) = self.usage.as_ref() else { return 0 };
+        let started = std::time::Instant::now();
+        USAGE_READ.store(now, Ordering::Relaxed);
+        if usage.copied.load(Ordering::Relaxed) {
+            // SAFETY: the readback buffer of `USAGE_BYTES`, mapped for good;
+            // the card's last copy into it was a second ago at least (a copy
+            // still going gives some slots their stamp of before: harmless).
+            let read = |i: u64| unsafe { usage.ptr.add(i as usize).read_volatile() };
+            let mut ages = [(0u64, 0u64); 5];
+            for (_, p) in ledger.map.iter().filter(|(_, p)| p.blas) {
+                let host = &p.host;
+                let id = host.use_id.load(Ordering::Relaxed);
+                if id != 0 {
+                    let stamp = read(u64::from(id));
+                    if stamp != 0 {
+                        host.seen.fetch_max(u64::from(stamp) * 100, Ordering::Relaxed);
+                    }
+                }
+                let seen = host.seen.load(Ordering::Relaxed);
+                let age = if seen == 0 { u64::MAX } else { now.saturating_sub(seen) };
+                let i = AGES_USE_MS.iter().position(|&limit| age < limit).unwrap_or(AGES_USE_MS.len());
+                ages[i].0 += 1;
+                ages[i].1 += host.mem().map_or(0, |m| m.size);
+            }
+            *USAGE_AGES.lock().unwrap_or_else(|e| e.into_inner()) = ages;
+            // The misses since the last read, the newest `MISS_RING` of
+            // them: those of an evicted BLAS.
+            let count = u64::from(read(MISS_AT / 4));
+            let before = usage.misses.swap(count, Ordering::Relaxed);
+            let new = count.wrapping_sub(before) & 0xffff_ffff;
+            if new > 0 {
+                EVICT[5].fetch_add(new, Ordering::Relaxed);
+                let mut evicted = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+                for k in count.saturating_sub(new.min(MISS_RING))..count {
+                    let at = MISS_AT / 4 + 2 + (k % MISS_RING) * 2;
+                    let va = u64::from(read(at)) | u64::from(read(at + 1)) << 32;
+                    if let Some((bytes, when)) = evicted.remove(&va) {
+                        if EVICT[6].fetch_add(1, Ordering::Relaxed) == 0 {
+                            EVICT[11].store(va, Ordering::Relaxed);
+                        }
+                        EVICT[7].fetch_add(bytes, Ordering::Relaxed);
+                        static SAID: AtomicU64 = AtomicU64::new(0);
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                            tracing::warn!(
+                                console = format_args!("{va:#x}"),
+                                bytes,
+                                gone_s = now.saturating_sub(when) / 1000,
+                                idle_s_now = evict_idle_ms() / 1000,
+                                "hwrt: a TLAS names a BLAS evicted before (its instances are left out of ray \
+                                 queries until the title builds it again; the idle time asked grows)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.evict(tickets, registry, ledger, now);
+        // The copy back for the next card point.
+        // SAFETY: an open list; both buffers live for good.
+        unsafe {
+            l.ResourceBarrier(&[crate::host::transition(
+                &usage.buffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            l.CopyBufferRegion(&usage.readback, 0, &usage.buffer, 0, USAGE_BYTES);
+            l.ResourceBarrier(&[crate::host::transition(
+                &usage.buffer,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        usage.copied.store(true, Ordering::Relaxed);
+        let us = started.elapsed().as_micros() as u64;
+        EVICT[9].fetch_add(us, Ordering::Relaxed);
+        EVICT[10].fetch_max(us, Ordering::Relaxed);
+        1
+    }
+
+    /// BLASes no TLAS's instances named, no tapped call touched and not made
+    /// for [`evict_idle_ms`], let go at a card point (under its locks) while
+    /// the host structures take more of the card than [`evict_cap`]
+    /// ([`structures_on_card`]; down to nine
+    /// tenths of it) or the card is pressed ([`evict_pressure`],
+    /// [`EVICT_PRESSURE_BYTES`] at most): those idle longest first
+    /// ([`evict_pick`]). Only one the ledger holds as the tap does, with no
+    /// write tapped and not in the card's order yet and no compaction
+    /// waiting. Dropped from the ledger (its version raised: the next remap
+    /// table leaves it out) and the tap's map; its bytes go when the lists
+    /// and tables naming it are past.
+    fn evict(
+        &self,
+        tickets: &HashMap<u64, Arc<Ticket>>,
+        registry: &mut HashMap<u64, TapEntry>,
+        ledger: &mut Ledger<Arc<HostAs>>,
+        now: u64,
+    ) {
+        let alive = structures_on_card();
+        let over = evict_cap().filter(|&cap| alive > cap).map(|cap| alive - cap / 10 * 9);
+        let pressed = evict_pressure() && over.is_none() && card_pressed();
+        if pressed {
+            EVICT[8].fetch_add(1, Ordering::Relaxed);
+        }
+        let need = match (over, pressed) {
+            (Some(n), _) => n,
+            (None, true) => EVICT_PRESSURE_BYTES,
+            (None, false) => return,
+        };
+        let idle = evict_idle_ms();
+        // The stamps of the TLASes in use (given to a lifted dispatch
+        // lately) as last built: a BLAS whose last stamp is one of them may
+        // be named by such a TLAS still, however long ago it was built, and
+        // stays.
+        let in_use: std::collections::HashSet<u64> = ledger
+            .map
+            .values()
+            .filter(|p| !p.blas && now.saturating_sub(p.host.bound.load(Ordering::Relaxed)) < EVICT_BOUND_MS)
+            .map(|p| p.host.stamped.load(Ordering::Relaxed) / 100)
+            .collect();
+        let mut due = Vec::new();
+        let mut kept = 0;
+        for (&va, p) in ledger.map.iter().filter(|(_, p)| p.blas) {
+            let Some(e) = registry.get(&va) else { continue };
+            if !Arc::ptr_eq(&e.host, &p.host) || p.seq != e.last_seq || tickets.contains_key(&va) {
+                continue;
+            }
+            let Some(mem) = p.host.mem() else { continue };
+            let last = last_use(&p.host);
+            if now.saturating_sub(last) < idle {
+                continue;
+            }
+            let seen = p.host.seen.load(Ordering::Relaxed);
+            if seen != 0 && in_use.contains(&(seen / 100)) {
+                kept += 1;
+                continue;
+            }
+            due.push((va, mem.size, last));
+        }
+        EVICT[3].store(kept, Ordering::Relaxed);
+        let picked = evict_pick(due, need);
+        if picked.is_empty() {
+            EVICT[4].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut evicted = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = 0;
+        for &va in &picked {
+            registry.remove(&va);
+            if let Some(p) = ledger.map.remove(&va) {
+                let size = p.host.mem().map_or(0, |m| m.size);
+                bytes += size;
+                evicted.insert(va, (size, now));
+            }
+        }
+        ledger.version += 1;
+        // (The oldest forgotten past a bound: told only as misses.)
+        if evicted.len() > 1 << 18 {
+            let mut by_age: Vec<(u64, u64)> = evicted.iter().map(|(&va, &(_, when))| (when, va)).collect();
+            by_age.sort_unstable();
+            for (_, va) in by_age.into_iter().take(1 << 16) {
+                evicted.remove(&va);
+            }
+        }
+        EVICT[0].fetch_add(picked.len() as u64, Ordering::Relaxed);
+        EVICT[1].fetch_add(bytes, Ordering::Relaxed);
+        EVICT[2].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The structure at `va`, one not updatable in a block being emptied,
     /// copied (a clone) into a structure of its own in a block that stays,
     /// recorded into `l`; that one put in its place in the ledger (the one
@@ -5299,6 +5902,8 @@ impl HwRtManager {
             self.arm(t, armed);
         }
         if dest.kind == AsKind::Tlas {
+            // (What it names was stamped when its source was built.)
+            dest.stamped.store(src.stamped.load(Ordering::Relaxed), Ordering::Relaxed);
             let refs = if ok { src.refs.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
             let old = std::mem::replace(&mut *dest.refs.lock().unwrap_or_else(|e| e.into_inner()), refs);
             if let Some(old) = old {
@@ -5314,14 +5919,18 @@ impl HwRtManager {
     /// the table names until its next build.
     fn tlas_step(&self, seq: u64, va: u64, dest: &Arc<HostAs>, remap: Option<(ArgsAt, &RemapCell)>) {
         let started = std::time::Instant::now();
+        // The usage record's stamp of this build: tenths of a second, never
+        // 0 ([`Usage`]; 0: no record kept).
+        let stamp = if self.usage.is_some() { (now_ms() / 100).max(1) } else { 0 };
         let named = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.catch_up(seq);
-            let named = remap.and_then(|(args, cell)| self.write_table(&ledger, args, cell));
+            let named = remap.and_then(|(args, cell)| self.write_table(&ledger, args, cell, stamp as u32));
             let placed = Placed::new(dest.serial, dest.clone(), false, 0, Vec::new());
             ledger.event(&Event::Set { va, placed });
             named
         };
+        dest.stamped.store(stamp * 100, Ordering::Relaxed);
         let old = std::mem::replace(&mut *dest.refs.lock().unwrap_or_else(|e| e.into_inner()), named);
         if let Some(old) = old {
             retire(old);
@@ -5336,7 +5945,13 @@ impl HwRtManager {
     /// list (the last run's go past the submissions that may read them).
     /// The BLASes it names; `None` if no memory (counted; the arguments keep
     /// naming what they named, which is alive).
-    fn write_table(&self, ledger: &Ledger<Arc<HostAs>>, args: ArgsAt, cell: &RemapCell) -> Option<Arc<BlasRefs>> {
+    fn write_table(
+        &self,
+        ledger: &Ledger<Arc<HostAs>>,
+        args: ArgsAt,
+        cell: &RemapCell,
+        stamp: u32,
+    ) -> Option<Arc<BlasRefs>> {
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
         if cached.version != ledger.version || cached.refs.is_none() {
             let mut live = Vec::new();
@@ -5344,17 +5959,34 @@ impl HwRtManager {
             // (A BLAS reaches the ledger only through a build or copy whose
             // translation made its buffer: one without is a bug, left out.)
             let mut unmade = 0;
+            let mut ids = self.usage.is_some().then(|| USE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()));
             for (c_va, host) in ledger.blases() {
                 if c_va != 0 {
                     match host.mem() {
                         Some(mem) => {
-                            live.push((c_va, mem.gpu_va));
+                            // (Its slot of the usage record in the address,
+                            // given the first time a table names it.)
+                            let id = match ids.as_mut() {
+                                Some(ids) => match host.use_id.load(Ordering::Relaxed) {
+                                    0 => {
+                                        let id = ids.take().unwrap_or(0);
+                                        host.use_id.store(id, Ordering::Relaxed);
+                                        id
+                                    }
+                                    id => id,
+                                },
+                                None => 0,
+                            };
+                            // (Without the record, the address as it is:
+                            // the remap takes it whole with no stamp.)
+                            live.push((c_va, if ids.is_some() { encode_use(mem.gpu_va, id) } else { mem.gpu_va }));
                             hosts.push(&mem.kept);
                         }
                         None => unmade += 1,
                     }
                 }
             }
+            drop(ids);
             // The table at its load factor of at most a half.
             let cap = ((live.len() + 1024) * 2).next_power_of_two().max(4096) as u32;
             let (entries, named) = table_entries(cap, &live);
@@ -5385,6 +6017,7 @@ impl HwRtManager {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), piece.ptr.cast::<[u64; 2]>(), cap as usize);
             args.0.cast::<u64>().write_unaligned(piece.gpu_va);
             args.0.add(8).cast::<u32>().write_unaligned(cap - 1);
+            args.0.add(12).cast::<u32>().write_unaligned(stamp);
         }
         let refs = cached.refs.clone();
         drop(cached);
@@ -5422,7 +6055,11 @@ impl HwRtManager {
 
     /// A lifted dispatch's step: it was given `va`'s host TLAS `serial`.
     fn bound_step(&self, va: u64, serial: u64) {
-        self.ledger.lock().unwrap_or_else(|e| e.into_inner()).bound(va, serial);
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.bound(va, serial);
+        if let Some(p) = ledger.map.get(&va).filter(|p| !p.blas) {
+            p.host.bound.store(now_ms(), Ordering::Relaxed);
+        }
     }
 
     /// The title's meshlet indices decoded into an upload buffer of their
@@ -6400,7 +7037,8 @@ impl HwRtManager {
             unsafe {
                 args_ptr.cast::<u64>().write_unaligned(self.zero_table.GetGPUVirtualAddress());
                 args_ptr.add(8).cast::<u32>().write_unaligned(4095);
-                args_ptr.add(12).cast::<[u32; 3]>().write_unaligned([x, y, 1]);
+                args_ptr.add(12).cast::<u32>().write_unaligned(0);
+                args_ptr.add(16).cast::<[u32; 3]>().write_unaligned([x, y, 1]);
             }
 
             let stats_buf = {
@@ -6408,8 +7046,18 @@ impl HwRtManager {
                 list.keep(&pool.stats);
                 pool.stats.clone()
             };
-            // (The mask, constant 1, comes with the arguments.)
-            let params: [u32; 4] = [n, 0, src_bias, x];
+            // The usage record (without it, the stamp is 0 and `u2` is never
+            // touched: the counts' buffer stands in).
+            let used_buf = match &self.usage {
+                Some(u) => {
+                    list.keep(&u.buffer);
+                    u.buffer.clone()
+                }
+                None => stats_buf.clone(),
+            };
+            // (The mask and stamp, constants 1 and 2, come with the
+            // arguments.)
+            let params: [u32; 5] = [n, 0, 0, src_bias, x];
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: instance remap, {n} instances (table from the step)"));
             let Some(l) = list4(list) else {
@@ -6422,10 +7070,11 @@ impl HwRtManager {
                 l.ResourceBarrier(&[uav_barrier()]);
                 l.SetComputeRootSignature(&self.remap_root);
                 l.SetPipelineState(&self.remap_pso);
-                l.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(0, 5, params.as_ptr().cast(), 0);
                 l.SetComputeRootShaderResourceView(1, src_aligned);
                 l.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
                 l.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(5, used_buf.GetGPUVirtualAddress());
                 l.ExecuteIndirect(&self.remap_sig, 1, &args_buf, args_at, None::<&ID3D12Resource>, 0);
                 l.ResourceBarrier(&[crate::host::transition(
                     &dst_inst_buf,
@@ -7049,6 +7698,7 @@ pub(crate) fn interlude_due() -> bool {
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
             || pack_due(now_ms())
+            || (mgr.usage.is_some() && usage_due(now_ms()))
             || mgr
                 .compactions
                 .lock()
@@ -7065,6 +7715,12 @@ fn demote_due(now: u64) -> bool {
     demote_on()
         && now.saturating_sub(DEMOTE_SCANNED.load(Ordering::Relaxed)) >= DEMOTE_SCAN_MS
         && ALIVE.read()[Origin::Updatable as usize].0 > 0
+}
+
+/// Whether the card's record of use is read back at a card point at `now`
+/// ([`HwRtManager::usage_point`]): [`USAGE_READ_MS`] since the last.
+fn usage_due(now: u64) -> bool {
+    now.saturating_sub(USAGE_READ.load(Ordering::Relaxed)) >= USAGE_READ_MS
 }
 
 /// Whether the blocks of long-lived structures are looked through at a card
@@ -7184,6 +7840,12 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
     let now = now_ms();
     if demote_due(now) {
         recorded += mgr.demote(&l, &mut tickets, &mut registry, &mut ledger, now);
+    }
+    // Then the card's record of use read back, the BLASes no TLAS names let
+    // go (before what stays is moved: a block emptied by them needs no
+    // move), and the record copied back again for the next card point.
+    if mgr.usage.is_some() && usage_due(now) {
+        recorded += mgr.usage_point(&l, &tickets, &mut registry, &mut ledger, now);
     }
     // Then what stays in sparse blocks, moved into fuller ones.
     if pack_due(now) {
@@ -7913,6 +8575,73 @@ mod tests {
         }
         assert_eq!(remap_lookup(&table, 0x1234_5678), None);
         assert_eq!(remap_lookup(&table, 0), None);
+    }
+
+    /// A table entry carries the BLAS's slot of the usage record in the
+    /// bits its address leaves free, and gives the address back whole, in
+    /// the low half of the card's addresses and the high one (bit 47 set,
+    /// copied up: this host's structures lie at `0xffff8...`).
+    #[test]
+    fn a_tables_host_address_carries_the_slot_and_gives_the_address_back() {
+        for va in [0x0000_1234_5678_9a00u64, 0xffff_8021_b141_0000, 0xffff_ffff_ffff_ff00, 0x100] {
+            for id in [1u32, 0xff, 0x100, 0x1_2345, (1 << 24) - 1] {
+                let e = encode_use(va, id);
+                assert_eq!(decode_use(e), (va, id), "{va:#x} {id:#x}");
+            }
+            // No slot: the address as it is, slot 0 (nothing stamped).
+            assert_eq!(decode_use(encode_use(va, 0)), (va, 0));
+            assert_eq!(decode_use(encode_use(va, 1 << 24)), (va, 0));
+        }
+        // A structure's address is always 256-byte aligned (DXR's rule; a
+        // piece of a block starts at a grain of it, a buffer at 64 KiB), so
+        // its low 8 bits are free.
+        assert_eq!(crate::pool::STRUCTURE_GRAIN % 256, 0);
+        assert_eq!(as_bytes(1) % 256, 0);
+        // The shader takes the same bits.
+        assert!(REMAP_HLSL.contains(&format!("#define USE_IDS {USE_IDS}u")));
+        assert!(REMAP_HLSL.contains(&format!("#define MISS_RING {MISS_RING}u")));
+        assert_eq!(USAGE_BYTES, u64::from(USE_IDS) * 4 + 8 + MISS_RING * 8);
+    }
+
+    /// With slots in the table's addresses, every live BLAS is still found
+    /// at its address.
+    #[test]
+    fn every_live_blas_is_found_with_its_slot_in_the_table() {
+        let live: Vec<(u64, u64)> = (1..=3000u64)
+            .map(|k| (k * 0x1_0000, encode_use(0xffff_8000_a000_0000 + k * 0x100, k as u32 * 77)))
+            .collect();
+        let cap = ((live.len() + 1024) * 2).next_power_of_two() as u32;
+        let (table, named) = table_entries(cap, &live);
+        assert_eq!(named.len(), live.len());
+        for (k, _) in &live {
+            let i = k / 0x1_0000;
+            assert_eq!(remap_lookup(&table, *k), Some(0xffff_8000_a000_0000 + i * 0x100));
+        }
+    }
+
+    /// The idle longest go first, until the bytes asked went (the one that
+    /// passes it included), and no more than [`EVICT_MOST`].
+    #[test]
+    fn eviction_takes_the_idle_longest_first_until_enough_went() {
+        let idle = vec![(1, 100, 50), (2, 100, 10), (3, 100, 30), (4, 100, 20)];
+        assert_eq!(evict_pick(idle.clone(), 150), vec![2, 4]);
+        assert_eq!(evict_pick(idle.clone(), 100), vec![2]);
+        assert_eq!(evict_pick(idle.clone(), 1), vec![2]);
+        assert_eq!(evict_pick(idle.clone(), 1000), vec![2, 4, 3, 1]);
+        assert!(evict_pick(idle, 0).is_empty());
+        let many: Vec<(u64, u64, u64)> = (0..10_000).map(|k| (k, 1, k)).collect();
+        assert_eq!(evict_pick(many, u64::MAX).len(), EVICT_MOST);
+    }
+
+    #[test]
+    fn usage_slots_are_given_once_and_taken_again() {
+        let mut ids = UseIds::new();
+        let (a, b) = (ids.take().unwrap(), ids.take().unwrap());
+        assert_eq!((a, b), (1, 2), "slot 0 is none");
+        ids.give(a);
+        assert_eq!(ids.take(), Some(a));
+        ids.next = USE_IDS;
+        assert_eq!(ids.take(), None, "past the record: none");
     }
 
     #[test]
