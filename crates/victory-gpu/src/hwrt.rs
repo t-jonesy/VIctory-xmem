@@ -829,25 +829,40 @@ fn groups_of(threads: u32) -> [u32; 2] {
 
 /// The smallest piece of scratch or instance memory handed out.
 const LEASE_MIN: u64 = 64 << 10;
-/// The most bytes of pieces given back kept for the next builds; past it a
-/// piece given back is let go.
+/// The most bytes of pieces given back kept for the next builds; past it
+/// the spare pieces given back the longest ago are let go.
 const LEASE_SPARE: u64 = 256 << 20;
+/// How long a spare piece nobody takes is kept (ms).
+const LEASE_IDLE_MS: u64 = 10_000;
 
 /// Pieces of card memory for the builds' scratch, instances and sanitised
 /// copies, by size (powers of two from [`LEASE_MIN`]). A piece taken is the
 /// taker's alone until it is given back, which happens when the list that
 /// used it is reset after its last execution ([`HostList::hold`]): two
 /// lists, or two executions in flight, never share one.
+///
+/// A request takes the piece of its size given back last, so the pieces in
+/// use stay in use and the others lie; one that has lain [`LEASE_IDLE_MS`]
+/// is let go, and past [`LEASE_SPARE`] the ones that have lain longest.
+/// (Before, the piece just given back went when the spare was full, and
+/// nothing went for lying: in a six minute run 207 MB of the 246 MB spare
+/// was large pieces nobody took, which held the bound while 7,055 smaller
+/// ones were made anew.)
 struct LeasePool<T> {
-    free: Vec<(u64, T)>,
+    /// Size, piece, when it was given back.
+    free: Vec<(u64, T, u64)>,
     free_bytes: u64,
     /// The least `free_bytes` was lately (info only).
     low: LowWater,
+    /// Spare pieces let go since the start: 0 for having lain
+    /// [`LEASE_IDLE_MS`], 1 their bytes, 2 for [`LEASE_SPARE`], 3 their
+    /// bytes (info only).
+    gone: [u64; 4],
 }
 
 impl<T> LeasePool<T> {
     const fn new() -> Self {
-        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new() }
+        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4] }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -855,32 +870,59 @@ impl<T> LeasePool<T> {
         bytes.max(LEASE_MIN).next_power_of_two()
     }
 
-    /// A free piece of size `bucket`, if one was given back.
-    fn take(&mut self, bucket: u64) -> Option<T> {
-        let i = self.free.iter().rposition(|(b, _)| *b == bucket)?;
-        let (b, piece) = self.free.swap_remove(i);
+    /// A free piece of size `bucket`, if one was given back: the one given
+    /// back last.
+    fn take(&mut self, bucket: u64, now: u64) -> Option<T> {
+        let (i, _) =
+            self.free.iter().enumerate().filter(|(_, (b, ..))| *b == bucket).max_by_key(|(_, (_, _, at))| *at)?;
+        let (b, piece, _) = self.free.swap_remove(i);
         self.free_bytes -= b;
-        self.low.see(now_ms(), self.free_bytes);
+        self.low.see(now, self.free_bytes);
         Some(piece)
     }
 
-    /// `piece` (of size `bucket`) given back; returned when the spare pieces
-    /// are at their most, to be let go.
-    fn give(&mut self, bucket: u64, piece: T) -> Option<T> {
-        if self.free_bytes + bucket > LEASE_SPARE {
-            return Some(piece);
-        }
+    /// `piece` (of size `bucket`) given back at `now`. Returns the spare
+    /// pieces to let go ([`LeasePool::trim`]).
+    fn give(&mut self, bucket: u64, piece: T, now: u64) -> Vec<T> {
         self.free_bytes += bucket;
-        self.free.push((bucket, piece));
-        self.low.see(now_ms(), self.free_bytes);
-        None
+        self.free.push((bucket, piece, now));
+        self.trim(now)
+    }
+
+    /// Takes out the spare pieces that have lain [`LEASE_IDLE_MS`] at `now`,
+    /// then, while there are more than [`LEASE_SPARE`] bytes of them, the
+    /// one given back the longest ago.
+    fn trim(&mut self, now: u64) -> Vec<T> {
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while i < self.free.len() {
+            if now.saturating_sub(self.free[i].2) >= LEASE_IDLE_MS {
+                let (b, piece, _) = self.free.swap_remove(i);
+                self.free_bytes -= b;
+                self.gone[0] += 1;
+                self.gone[1] += b;
+                gone.push(piece);
+            } else {
+                i += 1;
+            }
+        }
+        while self.free_bytes > LEASE_SPARE {
+            let Some((i, _)) = self.free.iter().enumerate().min_by_key(|(_, (_, _, at))| *at) else { break };
+            let (b, piece, _) = self.free.swap_remove(i);
+            self.free_bytes -= b;
+            self.gone[2] += 1;
+            self.gone[3] += b;
+            gone.push(piece);
+        }
+        self.low.see(now, self.free_bytes);
+        gone
     }
 
     /// For the report: how many spare pieces there are of each size, the
     /// smallest size first.
     fn by_bucket(&self) -> Vec<(u64, u64)> {
         let mut sizes = std::collections::BTreeMap::new();
-        for (bucket, _) in &self.free {
+        for (bucket, ..) in &self.free {
             *sizes.entry(*bucket).or_insert(0u64) += 1;
         }
         sizes.into_iter().collect()
@@ -960,28 +1002,54 @@ fn by_bucket_words(sizes: &[(u64, u64)]) -> String {
     sizes.iter().map(|&(bucket, n)| format!("{}: {n}", size_words(bucket))).collect::<Vec<_>>().join(", ")
 }
 
-/// A piece of [`LeasePool`] that a list holds until it is reset.
+/// A piece of [`LeasePool`] that a list holds until it is reset, or that an
+/// updatable structure's [`Inputs`] hold (`kept`).
 struct Lease {
     buffer: Option<ID3D12Resource>,
     bucket: u64,
     /// The bytes it was asked for ([`LEASED`]).
     asked: u64,
+    /// Counted in [`KEPT_INPUTS`], not in [`LEASED`].
+    kept: bool,
+    /// Taken from, and given back to, the pool of inputs' pieces
+    /// ([`HwRtManager::kept_leases`]).
+    of_inputs: bool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Lease {}
 
+impl Lease {
+    /// A list holds it from now on, not a structure's inputs.
+    fn to_list(&mut self) {
+        if std::mem::take(&mut self.kept) && self.buffer.is_some() {
+            KEPT_INPUTS[0].fetch_sub(1, Ordering::Relaxed);
+            KEPT_INPUTS[1].fetch_sub(self.bucket, Ordering::Relaxed);
+            LEASED[0].fetch_add(1, Ordering::Relaxed);
+            LEASED[1].fetch_add(self.bucket, Ordering::Relaxed);
+            LEASED[2].fetch_add(self.asked, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
-        LEASED[0].fetch_sub(1, Ordering::Relaxed);
-        LEASED[1].fetch_sub(self.bucket, Ordering::Relaxed);
-        LEASED[2].fetch_sub(self.asked, Ordering::Relaxed);
-        let over = match manager() {
-            Some(mgr) => mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer),
-            None => Some(buffer),
+        if self.kept {
+            KEPT_INPUTS[0].fetch_sub(1, Ordering::Relaxed);
+            KEPT_INPUTS[1].fetch_sub(self.bucket, Ordering::Relaxed);
+        } else {
+            LEASED[0].fetch_sub(1, Ordering::Relaxed);
+            LEASED[1].fetch_sub(self.bucket, Ordering::Relaxed);
+            LEASED[2].fetch_sub(self.asked, Ordering::Relaxed);
+        }
+        let gone = match manager() {
+            Some(mgr) => {
+                mgr.pool_of(self.of_inputs).lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer, now_ms())
+            }
+            None => vec![buffer],
         };
-        if let Some(buffer) = over {
+        for buffer in gone {
             retire_resource(buffer);
         }
     }
@@ -1011,6 +1079,203 @@ struct Work {
     /// The pieces written since the last flush: made readable by the builds
     /// before them, unordered access again after.
     touched: Vec<ID3D12Resource>,
+    /// The copies of one updatable build, kept apart for its [`Inputs`]:
+    /// each in a piece of its own that no list holds.
+    own: Option<Owned>,
+}
+
+/// What an updatable build's copies lie in ([`Work::own`]).
+#[derive(Default)]
+struct Owned {
+    leases: Vec<Lease>,
+    /// Decoded meshlet index buffers it names.
+    kept: Vec<ID3D12Resource>,
+}
+
+// ---------------------------------------------------------------------------
+// Updatable structures the title no longer updates
+// ---------------------------------------------------------------------------
+//
+// A structure the title updates again and again is built with `ALLOW_UPDATE`
+// ([`PROMOTE_MS`]), and stayed so for good: in 3.4 minutes of play 436 of
+// them, 1,485 MB, had not been updated for 10 s. On RADV an updatable
+// structure keeps a 128-byte leaf for every triangle at a fixed place (its
+// refit reads them there), about 177 bytes a triangle, which a compacting
+// copy cannot shrink; one built without `ALLOW_UPDATE` packs up to 16
+// triangles a leaf and compacts to about 46. The only way down is a build
+// in full, so (`VICTORY_HW_RT_DEMOTE=1`):
+//
+// - every build or refit of an updatable structure keeps the vertices and
+//   indices it was given ([`Inputs`]): the sanitised copies, made anyway,
+//   in pieces of their own. (The title's memory is not read again later:
+//   nothing says it still holds that pose.)
+// - at a card point ([`interlude`]), one not updated nor read by a refit
+//   for [`DEMOTE_MS`] is built in full from them without `ALLOW_UPDATE`
+//   and put in its place in the ledger and the tap's map, like a
+//   compaction ([`HwRtManager::demote`]); its ticket compacts it at a
+//   later card point.
+// - the title's next update of it finds a structure that is not updatable
+//   and is built in full, as any update of one is; a second within
+//   [`PROMOTE_MS`] makes it updatable again.
+
+/// What a structure's last build or refit with `ALLOW_UPDATE` was given, in
+/// memory the title does not write: enough to build it again in full.
+struct Inputs {
+    /// The pieces its copied vertices and indices lie in.
+    leases: Vec<Lease>,
+    /// Decoded meshlet index buffers its geometries name.
+    #[allow(dead_code)]
+    kept: Vec<ID3D12Resource>,
+    geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; the descriptions are plain
+// numbers.
+unsafe impl Send for Inputs {}
+// SAFETY: as above.
+unsafe impl Sync for Inputs {}
+
+/// `VICTORY_HW_RT_DEMOTE=1`: updatable structures the title stopped
+/// updating are built again compact. Off by default.
+fn demote_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_DEMOTE").is_some_and(|v| v == "1"))
+}
+
+/// How long an updatable structure goes without an update asked into it or
+/// a refit reading it before it is built again compact (ms): the report's
+/// own bound of "not updated for 10 s". Doubled for each time it was so
+/// built before and made updatable again, three times at most
+/// ([`demote_after`]).
+const DEMOTE_MS: u64 = 10_000;
+/// How often the updatable structures are looked through (ms).
+const DEMOTE_SCAN_MS: u64 = 250;
+/// The bytes of updatable structures built again at one card point at most
+/// (one at least): the builds run on the card before the frame's lists.
+const DEMOTE_BYTES: u64 = 16 << 20;
+/// The least an updatable structure's content for its inputs to be kept: a
+/// piece is 64 KiB at least, which under this is more than is gained.
+const DEMOTE_MIN: u64 = 256 << 10;
+
+/// How long a structure demoted `demotions` times before lies before it is
+/// again ([`DEMOTE_MS`]).
+fn demote_after(demotions: u64) -> u64 {
+    DEMOTE_MS << demotions.min(3)
+}
+
+/// Why an updatable structure's last build kept no [`Inputs`]
+/// ([`HostAs::uncaptured`]; the report's).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
+enum Uncaptured {
+    /// It kept them.
+    No = 0,
+    /// Smaller than [`DEMOTE_MIN`].
+    Small = 1,
+    /// A geometry decoded here into the list's upload memory (quant24
+    /// vertices, an unaligned transform).
+    Decoded = 2,
+    /// A geometry read from the title's memory in place (a packed vertex
+    /// format, a transform).
+    InPlace = 3,
+    /// Boxes.
+    Boxes = 4,
+    /// Not built or refit here: a copy, or built before the switch.
+    NotBuilt = 5,
+}
+
+const UNCAPTURED: usize = 6;
+
+/// Whether a build whose geometries were prepared as `staged` says
+/// ([`HwRtManager::prepare_triangles`]; `None`: boxes) keeps its inputs,
+/// for a structure of `content` bytes.
+fn capture_of(content: u64, staged: impl Iterator<Item = Option<u8>>) -> Uncaptured {
+    if content < DEMOTE_MIN {
+        return Uncaptured::Small;
+    }
+    let mut why = Uncaptured::No;
+    for s in staged {
+        why = match s {
+            None => return Uncaptured::Boxes,
+            Some(s) if s & STAGED_IN_PLACE != 0 => Uncaptured::InPlace,
+            Some(s) if s != 0 && why == Uncaptured::No => Uncaptured::Decoded,
+            Some(_) => why,
+        };
+    }
+    why
+}
+
+/// [`HwRtManager::prepare_triangles`]'s bit for a geometry that names the
+/// title's memory in place.
+const STAGED_IN_PLACE: u8 = 8;
+
+/// Pieces [`Inputs`] hold now, and their bytes.
+static KEPT_INPUTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Demotion, since the start: 0 builds or refits that kept their inputs, 1
+/// demoted (built again in full), 2 their updatable bytes, 3 their bytes as
+/// built again, 4 of those compacted since, 5 their updatable bytes, 6 their
+/// bytes compacted, 7 not done for no memory or size slot, 8 updates of a
+/// demoted structure (built in full, as any update of one not updatable),
+/// 9 structures demoted before made updatable again, 10 microseconds of the
+/// card points' looking and recording, 11 the longest, 12 the most demoted
+/// at one card point, 13 updatable builds that kept none.
+static DEMOTE: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// What the last look found ([`HwRtManager::demote`]): idle updatable
+/// structures not demoted, count and bytes, 0 waiting for a write tapped
+/// and not yet in the card's order, then by [`Uncaptured`] (its place + 1;
+/// place 1, kept: not in the ledger as the tap has it, or over the card
+/// point's bytes).
+static DEMOTE_LEFT: Mutex<[(u64, u64); UNCAPTURED + 1]> = Mutex::new([(0, 0); UNCAPTURED + 1]);
+
+/// When the updatable structures were last looked through ([`now_ms`]).
+static DEMOTE_SCANNED: AtomicU64 = AtomicU64::new(0);
+
+/// What is decided of an idle updatable structure at a card point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Demote {
+    Go,
+    /// A write of its address was tapped and is not in the card's order
+    /// yet.
+    Postpone,
+    /// The ledger holds another structure there than the tap, or one not
+    /// updatable.
+    NotThere,
+    /// Its last build kept no inputs.
+    NoInputs,
+}
+
+/// Whether the updatable structure `serial` the tap holds at an address,
+/// last written there by call `last_seq`, is built again compact at this
+/// card point: `placed`, what the ledger holds there.
+fn demote_verdict<T>(serial: u64, last_seq: u64, placed: Option<&Placed<T>>) -> Demote {
+    let Some(p) = placed.filter(|p| p.blas && p.serial == serial && p.flags & FLAG_ALLOW_UPDATE != 0) else {
+        return Demote::NotThere;
+    };
+    if p.seq != last_seq {
+        return Demote::Postpone;
+    }
+    if p.inputs.is_none() {
+        return Demote::NoInputs;
+    }
+    Demote::Go
+}
+
+/// The idle structures built again at one card point: `idle`, each one's
+/// key, bytes and when it was last used; the keys of the ones used longest
+/// ago whose bytes come to `budget` at most, one at least.
+fn demote_pick(mut idle: Vec<(u64, u64, u64)>, budget: u64) -> Vec<u64> {
+    idle.sort_by_key(|&(key, _, used)| (used, key));
+    let mut sum = 0;
+    idle.into_iter()
+        .take_while(|&(_, bytes, _)| {
+            let take = sum == 0 || sum + bytes <= budget;
+            sum += bytes;
+            take
+        })
+        .map(|(key, ..)| key)
+        .collect()
 }
 
 /// The remap table ([`REMAP_HLSL`]) of `cap` (a power of two) slots: `live`
@@ -1384,6 +1649,8 @@ struct PreparedBlas {
     /// The title's index buffer of each geometry ([`GeomKey`]).
     topology: Vec<u64>,
     patches: Vec<(usize, u8)>,
+    /// What it is given, kept for an updatable structure ([`Inputs`]).
+    inputs: Option<Arc<Inputs>>,
 }
 
 struct ReadyBlas {
@@ -1409,6 +1676,7 @@ struct ReadyBlas {
     source_va: u64,
     base_flags: i32,
     keys: Vec<GeomKey>,
+    inputs: Option<Arc<Inputs>>,
 }
 
 /// What the BLAS builds of one call leave for their list's step
@@ -1706,6 +1974,18 @@ struct HostAs {
     /// A BLAS: how many updates the title asked into what it holds, through
     /// the structures it was updated or copied from ([`HostAs::carry`]).
     updates: AtomicU64,
+    /// A BLAS: when the tap last planned a refit reading it into another
+    /// address ([`now_ms`]; 0: never): in use as an updatable structure
+    /// though no update is asked into it ([`HostAs::used`]).
+    read: AtomicU64,
+    /// A BLAS: how many times what it holds was built again compact for
+    /// not being updated ([`HwRtManager::demote`]; carried like `updates`).
+    demotions: AtomicU64,
+    /// A BLAS: it is such a build, or its compacted self.
+    asleep: AtomicBool,
+    /// A BLAS: why its last updatable build as translated kept no inputs
+    /// ([`Uncaptured`]; for the report only).
+    uncaptured: AtomicU8,
 }
 
 impl HostAs {
@@ -1714,6 +1994,14 @@ impl HostAs {
     fn carry(&self, from: &HostAs) {
         self.updated.store(from.updated.load(Ordering::Relaxed), Ordering::Relaxed);
         self.updates.store(from.updates.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.demotions.store(from.demotions.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.asleep.store(from.asleep.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// When it was last used as an updatable structure: an update asked
+    /// into it, or a refit reading it.
+    fn used(&self) -> u64 {
+        self.updated.load(Ordering::Relaxed).max(self.read.load(Ordering::Relaxed))
     }
 
     /// The title asked an update into it at `now`, after the `before` its
@@ -1877,11 +2165,17 @@ fn placement_waste(size: u64) -> u64 {
 /// made now, its content its buffer (a later write at its address takes it
 /// only for that tap bound, which then fits).
 fn compacted_blas(device: &ID3D12Device, size: u64) -> windows::core::Result<Arc<HostAs>> {
+    made_blas(device, size, Origin::Compacted)
+}
+
+/// A BLAS of `origin` whose buffer of `size` bytes is made now, its content
+/// its buffer.
+fn made_blas(device: &ID3D12Device, size: u64, origin: Origin) -> windows::core::Result<Arc<HostAs>> {
     let size = as_bytes(size);
-    let mem = host_mem(device, size, Origin::Compacted)?;
+    let mem = host_mem(device, size, origin)?;
     Ok(Arc::new(HostAs {
         kind: AsKind::Blas,
-        origin: AtomicU8::new(Origin::Compacted as u8),
+        origin: AtomicU8::new(origin as u8),
         serial: next_serial(),
         content: size,
         writes: Mutex::new(Writes::default()),
@@ -1890,6 +2184,10 @@ fn compacted_blas(device: &ID3D12Device, size: u64) -> windows::core::Result<Arc
         built: Mutex::new(None),
         updated: AtomicU64::new(0),
         updates: AtomicU64::new(0),
+        read: AtomicU64::new(0),
+        demotions: AtomicU64::new(0),
+        asleep: AtomicBool::new(false),
+        uncaptured: AtomicU8::new(Uncaptured::NotBuilt as u8),
     }))
 }
 
@@ -1907,6 +2205,10 @@ fn blas_identity(content: u64) -> Arc<HostAs> {
         built: Mutex::new(None),
         updated: AtomicU64::new(0),
         updates: AtomicU64::new(0),
+        read: AtomicU64::new(0),
+        demotions: AtomicU64::new(0),
+        asleep: AtomicBool::new(false),
+        uncaptured: AtomicU8::new(Uncaptured::NotBuilt as u8),
     })
 }
 
@@ -1981,6 +2283,28 @@ fn tap_take(
     Some((host, Some(before)))
 }
 
+/// Whether an update with `refit_flags` (its own, with `ALLOW_UPDATE`) and
+/// `layout` is planned as a refit of a structure whose last build the tap
+/// knows as `made`: that one updatable on the host, with the same flags
+/// (but compaction) and layout. One built again compact since
+/// ([`HwRtManager::demote`]) is not.
+fn refits(made: &TapMade, refit_flags: i32, layout: &[OwnedGeometry]) -> bool {
+    made.base_flags & FLAG_ALLOW_UPDATE != 0
+        && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
+        && made.layout == layout
+}
+
+/// The destination of a refit in place the tap plans at call `seq` from
+/// `src`, which it read as the structure of that address a moment before:
+/// `src` itself, the write noted on `entry` (what the tap holds there now),
+/// if that is still `src`. `None` when another structure stands there
+/// since: the update is not a refit of that one.
+fn refit_in_place(entry: Option<&mut TapEntry>, src: &Arc<HostAs>, seq: u64) -> Option<Arc<HostAs>> {
+    let e = entry.filter(|e| Arc::ptr_eq(&e.host, src))?;
+    e.last_seq = seq;
+    Some(src.clone())
+}
+
 /// What the tap knows of a console address: its host structure, and what
 /// the title's last build or copy there made, as its calls came (`None`: a
 /// TLAS a lifted dispatch asked for before the title built one).
@@ -2023,14 +2347,34 @@ struct Placed<T> {
     /// The ledger's count of writes when it was put ([`Ledger::put`]): a
     /// newer one means a write there since.
     generation: u64,
-    /// The clone it was compacted from ([`Event::Compacted`]): a copy
-    /// tapped before the compaction names that one as its source.
+    /// The structure it took the place of at a card point
+    /// ([`Event::Compacted`]: the clone it was compacted from, or the
+    /// updatable one it was built again from): a copy or refit tapped
+    /// before names that one as its source.
     alias: Option<u64>,
+    /// The flags `alias` was written with: what a refit or copy naming it
+    /// read (the same content; an updatable structure built again compact
+    /// has other flags).
+    alias_flags: i32,
+    /// What its build or refit with `ALLOW_UPDATE` was given ([`Inputs`]).
+    inputs: Option<Arc<Inputs>>,
 }
 
 impl<T> Placed<T> {
     fn new(serial: u64, host: T, blas: bool, flags: i32, keys: Vec<GeomKey>) -> Self {
-        Self { serial, host, blas, flags, keys, seq: 0, generation: 0, alias: None }
+        Self { serial, host, blas, flags, keys, seq: 0, generation: 0, alias: None, alias_flags: 0, inputs: None }
+    }
+
+    /// The flags of the structure `serial` here, if it is the one held or
+    /// the one that was in its place ([`Placed::alias`]).
+    fn flags_of(&self, serial: u64) -> Option<i32> {
+        if self.serial == serial {
+            Some(self.flags)
+        } else if self.alias == Some(serial) {
+            Some(self.alias_flags)
+        } else {
+            None
+        }
     }
 }
 
@@ -2156,12 +2500,16 @@ impl<T: Clone> Ledger<T> {
                 true
             }
             Event::Reads { va, serial, flags, keys } => {
+                // (The source as tapped, or the updatable one that was
+                // built again compact since: the refit read that one, kept
+                // by its list.)
                 let ok = self.map.get(va).is_some_and(|p| {
                     p.blas
-                        && p.serial == *serial
-                        && p.flags & FLAG_ALLOW_UPDATE != 0
-                        && (p.flags & !FLAG_ALLOW_COMPACT) == (*flags & !FLAG_ALLOW_COMPACT)
                         && p.keys == *keys
+                        && p.flags_of(*serial).is_some_and(|built| {
+                            built & FLAG_ALLOW_UPDATE != 0
+                                && (built & !FLAG_ALLOW_COMPACT) == (*flags & !FLAG_ALLOW_COMPACT)
+                        })
                 });
                 if !ok {
                     self.wrong_source += 1;
@@ -2169,13 +2517,14 @@ impl<T: Clone> Ledger<T> {
                 ok
             }
             Event::Copied { va, serial, host, blas, src, src_serial } => {
-                // (The source as tapped, or the clone a compaction since
-                // replaced it with: the same content.)
+                // (The source as tapped, or the one a card point since put
+                // in its place: the same content, and the flags of the one
+                // the copy read.)
                 let from = self
                     .map
                     .get(src)
-                    .filter(|p| (p.serial == *src_serial || p.alias == Some(*src_serial)) && p.blas == *blas)
-                    .map(|p| (p.flags, p.keys.clone()));
+                    .filter(|p| p.blas == *blas)
+                    .and_then(|p| Some((p.flags_of(*src_serial)?, p.keys.clone())));
                 if from.is_none() {
                     self.wrong_source += 1;
                 }
@@ -2187,12 +2536,11 @@ impl<T: Clone> Ledger<T> {
             }
             Event::Compacted { va, from, placed } => {
                 // (Decided against this map: never another structure.)
-                let ok = self.map.get(va).is_some_and(|p| p.serial == *from && p.blas);
-                if !ok {
+                let Some(was) = self.map.get(va).filter(|p| p.serial == *from && p.blas).map(|p| p.flags) else {
                     self.wrong_source += 1;
                     return false;
-                }
-                self.put(*va, Placed { alias: Some(*from), ..placed.clone() });
+                };
+                self.put(*va, Placed { alias: Some(*from), alias_flags: was, inputs: None, ..placed.clone() });
                 true
             }
         }
@@ -2370,6 +2718,10 @@ struct Ticket {
     slot: Slot,
     /// A rehydrate's (counted apart, [`COMPACT`]).
     rehydrate: bool,
+    /// Of an updatable structure built again compact
+    /// ([`HwRtManager::demote`]): that one's bytes (0: not one; counted
+    /// apart, [`DEMOTE`]).
+    demoted: u64,
     /// The ledger's generation of the clone at `va` after its call's step
     /// last ran ([`HwRtManager::copied_step`],
     /// [`HwRtManager::apply_events`]); 0 before.
@@ -2585,11 +2937,11 @@ impl Drop for TablePiece {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
         let piece = (buffer, self.gpu_va, self.ptr as usize);
-        let over = match manager() {
-            Some(mgr) => mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, piece),
-            None => Some(piece),
+        let gone = match manager() {
+            Some(mgr) => mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, piece, now_ms()),
+            None => vec![piece],
         };
-        if let Some((buffer, ..)) = over {
+        for (buffer, ..) in gone {
             retire_resource(buffer);
         }
     }
@@ -2743,6 +3095,14 @@ struct HwRtManager {
     /// its place, so the geometries after it keep their `GeometryIndex`.
     empty_geometry: ID3D12Resource,
     leases: Mutex<LeasePool<ID3D12Resource>>,
+    /// The pieces of updatable structures' [`Inputs`], apart from
+    /// `leases`: a piece comes back when its structure is refit again
+    /// (every frame, for one being updated) and is taken by the next
+    /// refit. In one pool with the builds' scratch, whose large pieces
+    /// fill the spare bound, they went past it as they came back and were
+    /// made anew (in five minutes of play 39,166 buffers made, 4.4 s, the
+    /// longest 209 ms; 2,107 without kept inputs).
+    kept_leases: Mutex<LeasePool<ID3D12Resource>>,
     /// A TLAS of no instances (kept for good).
     empty_tlas: HostMem,
     /// The empty TLAS build of a new host TLAS ([`OneOff`]).
@@ -3027,15 +3387,22 @@ pub(crate) fn report_line(frames: f64) {
              soon go: {short}; of the other bottom-level ones: {long}",
             if arena_on() { "on" } else { "off" },
         );
-        let (spare, sizes, low) = {
+        // (Here too, for when no list gives a piece back any more.)
+        let (spare, sizes, low, gone, idle) = {
             let mut leases = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
-            (leases.free_bytes, leases.by_bucket(), leases.low.read(now_ms()))
+            let idle = leases.trim(now_ms());
+            (leases.free_bytes, leases.by_bucket(), leases.low.read(now_ms()), leases.gone, idle)
         };
+        let idle_tables = mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).trim(now_ms());
+        for buffer in idle.into_iter().chain(idle_tables.into_iter().map(|(buffer, ..)| buffer)) {
+            retire_resource(buffer);
+        }
         let k = |i: usize| COST[i].load(Ordering::Relaxed);
         tracing::info!(
             "hardware RT build memory (scratch, instances and sanitised copies): lists hold now {} pieces, {} MB \
              asked for in {} MB of pieces; buffers made since the start {} ({} MB) in {} ms (longest {} us); spare {} \
-             pieces, {} MB, by size [{}]; of the spare, {} MB was never taken in the last {} to {} s",
+             pieces, {} MB, by size [{}]; of the spare, {} MB was never taken in the last {} to {} s; spare pieces let \
+             go since the start: {} ({} MB) nobody took for {} s, {} ({} MB) past the {} MB kept",
             LEASED[0].load(Ordering::Relaxed),
             LEASED[2].load(Ordering::Relaxed) >> 20,
             LEASED[1].load(Ordering::Relaxed) >> 20,
@@ -3049,6 +3416,12 @@ pub(crate) fn report_line(frames: f64) {
             low >> 20,
             LOW_HALF_MS / 1000,
             LOW_HALF_MS * 2 / 1000,
+            gone[0],
+            gone[1] >> 20,
+            LEASE_IDLE_MS / 1000,
+            gone[2],
+            gone[3] >> 20,
+            LEASE_SPARE >> 20,
         );
     }
     tracing::info!(
@@ -3145,6 +3518,68 @@ pub(crate) fn report_line(frames: f64) {
         ages[3].0,
         ages[3].1 >> 20,
     );
+    if demote_on() {
+        let d = |i: usize| DEMOTE[i].load(Ordering::Relaxed);
+        let left = *DEMOTE_LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        let l = |i: usize| format!("{} ({} MB)", left[i].0, left[i].1 >> 20);
+        // (Here too, for when no list gives a piece back any more.)
+        let (spare, sizes, gone, idle) = {
+            let mut pool = mgr.kept_leases.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = pool.trim(now_ms());
+            (pool.free_bytes, pool.by_bucket(), pool.gone, idle)
+        };
+        idle.into_iter().for_each(retire_resource);
+        tracing::info!(
+            "hardware RT pieces of kept inputs, a pool of their own: spare {} pieces, {} MB, by size [{}]; let go \
+             since the start: {} ({} MB) nobody took for {} s, {} ({} MB) past the {} MB kept",
+            sizes.iter().map(|s| s.1).sum::<u64>(),
+            spare >> 20,
+            by_bucket_words(&sizes),
+            gone[0],
+            gone[1] >> 20,
+            LEASE_IDLE_MS / 1000,
+            gone[2],
+            gone[3] >> 20,
+            LEASE_SPARE >> 20,
+        );
+        tracing::info!(
+            "hardware RT updatable structures the title stopped updating (VICTORY_HW_RT_DEMOTE; since the start): \
+             built again in full without ALLOW_UPDATE {} ({} MB -> {} MB as built), of them compacted since {} ({} \
+             MB updatable -> {} MB), not done for no memory or size slot {}; updates of one so built, built in \
+             full {}, structures so built before made updatable again {}; updatable builds and refits that kept \
+             their inputs {}, that kept none {}; inputs kept now {} pieces ({} MB); card points' looking and \
+             recording {} ms (longest {} us), the most built again at one {}; idle ones left at the last look: \
+             waiting for a write tapped and not on the card yet {}, with inputs but not in the ledger as tapped \
+             or over the card point's {} MB {}, without inputs for being under {} KiB {}, for a geometry decoded \
+             here {}, for a geometry read in the title's memory (a packed vertex format, a transform) {}, for \
+             boxes {}, for being a copy or never built here {}",
+            d(1),
+            d(2) >> 20,
+            d(3) >> 20,
+            d(4),
+            d(5) >> 20,
+            d(6) >> 20,
+            d(7),
+            d(8),
+            d(9),
+            d(0),
+            d(13),
+            KEPT_INPUTS[0].load(Ordering::Relaxed),
+            KEPT_INPUTS[1].load(Ordering::Relaxed) >> 20,
+            d(10) / 1000,
+            d(11),
+            d(12),
+            l(0),
+            DEMOTE_BYTES >> 20,
+            l(1 + Uncaptured::No as usize),
+            DEMOTE_MIN >> 10,
+            l(1 + Uncaptured::Small as usize),
+            l(1 + Uncaptured::Decoded as usize),
+            l(1 + Uncaptured::InPlace as usize),
+            l(1 + Uncaptured::Boxes as usize),
+            l(1 + Uncaptured::NotBuilt as usize),
+        );
+    }
     tracing::info!(
         "hardware RT structure memory {} MB, buffers alive by what they hold: built not updatable {} ({} MB), \
          updatable {} ({} MB), rehydrated {} ({} MB), copy targets {} ({} MB), compacted {} ({} MB), TLAS {} ({} MB; \
@@ -3385,6 +3820,10 @@ fn host_tlas(device: &ID3D12Device, size: u64) -> windows::core::Result<Arc<Host
         built: Mutex::new(None),
         updated: AtomicU64::new(0),
         updates: AtomicU64::new(0),
+        read: AtomicU64::new(0),
+        demotions: AtomicU64::new(0),
+        asleep: AtomicBool::new(false),
+        uncaptured: AtomicU8::new(Uncaptured::NotBuilt as u8),
     }))
 }
 
@@ -3555,6 +3994,7 @@ impl HwRtManager {
             copy_vb_pso,
             empty_geometry,
             leases: Mutex::new(LeasePool::new()),
+            kept_leases: Mutex::new(LeasePool::new()),
             empty_tlas,
             one_off: Mutex::new(one_off),
             tlas_floor,
@@ -3729,8 +4169,18 @@ impl HwRtManager {
     /// only `list` uses until it is reset after its last execution
     /// ([`LeasePool`]): its buffer and GPU address.
     fn lease(&self, list: &HostList, bytes: u64) -> Option<(ID3D12Resource, u64)> {
+        let (lease, buffer, gpu_va) = self.lease_for(bytes, false)?;
+        list.hold(Box::new(lease));
+        Some((buffer, gpu_va))
+    }
+
+    /// A piece of card memory of at least `bytes` (unordered access) that
+    /// is the holder's of the [`Lease`] alone until that is dropped, which
+    /// must be after the last submission using it has finished: with its
+    /// buffer and GPU address. `kept`: for a structure's [`Inputs`].
+    fn lease_for(&self, bytes: u64, kept: bool) -> Option<(Lease, ID3D12Resource, u64)> {
         let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
-        let spare = self.leases.lock().unwrap_or_else(|e| e.into_inner()).take(bucket);
+        let spare = self.pool_of(kept).lock().unwrap_or_else(|e| e.into_inner()).take(bucket, now_ms());
         let buffer = match spare {
             Some(buffer) => buffer,
             None => {
@@ -3750,17 +4200,35 @@ impl HwRtManager {
         };
         // SAFETY: a live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-        LEASED[0].fetch_add(1, Ordering::Relaxed);
-        LEASED[1].fetch_add(bucket, Ordering::Relaxed);
-        LEASED[2].fetch_add(bytes, Ordering::Relaxed);
-        list.hold(Box::new(Lease { buffer: Some(buffer.clone()), bucket, asked: bytes }));
-        Some((buffer, gpu_va))
+        if kept {
+            KEPT_INPUTS[0].fetch_add(1, Ordering::Relaxed);
+            KEPT_INPUTS[1].fetch_add(bucket, Ordering::Relaxed);
+        } else {
+            LEASED[0].fetch_add(1, Ordering::Relaxed);
+            LEASED[1].fetch_add(bucket, Ordering::Relaxed);
+            LEASED[2].fetch_add(bytes, Ordering::Relaxed);
+        }
+        Some((Lease { buffer: Some(buffer.clone()), bucket, asked: bytes, kept, of_inputs: kept }, buffer, gpu_va))
+    }
+
+    /// The pool a piece is taken from and given back to: that of inputs'
+    /// pieces, or the builds' own.
+    fn pool_of(&self, inputs: bool) -> &Mutex<LeasePool<ID3D12Resource>> {
+        if inputs { &self.kept_leases } else { &self.leases }
     }
 
     /// `bytes` of [`Work`] (16-byte aligned): a new piece when the one being
     /// filled is full. Its GPU address.
     fn work(&self, list: &HostList, work: &mut Work, bytes: u64) -> Option<u64> {
         let bytes = bytes.next_multiple_of(16);
+        if let Some(own) = work.own.as_mut() {
+            // (A piece of its own for each copy: what is kept with the
+            // structure is its copies and no more.)
+            let (lease, buffer, va) = self.lease_for(bytes, true)?;
+            own.leases.push(lease);
+            work.touched.push(buffer);
+            return Some(va);
+        }
         if let Some((buffer, va, cap)) = &work.piece
             && work.used + bytes <= *cap
         {
@@ -4077,38 +4545,44 @@ impl HwRtManager {
                 let (source, history) = if was_update_req && req.source_va != 0 {
                     let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
                     let e = registry.get(&req.source_va).filter(|e| e.host.kind == AsKind::Blas);
-                    let history = e.map_or((0, 0), |e| {
-                        (e.host.updates.load(Ordering::Relaxed), e.host.updated.load(Ordering::Relaxed))
+                    let history = e.map_or((0, 0, 0, false), |e| {
+                        (
+                            e.host.updates.load(Ordering::Relaxed),
+                            e.host.updated.load(Ordering::Relaxed),
+                            e.host.demotions.load(Ordering::Relaxed),
+                            e.host.asleep.load(Ordering::Relaxed),
+                        )
                     });
                     let source = e.filter(|_| refit_on).and_then(|e| {
                         let made = e.made.as_ref()?;
-                        (made.base_flags & FLAG_ALLOW_UPDATE != 0
-                            && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
-                            && made.layout == layout)
-                            .then(|| (e.host.clone(), made.clone()))
+                        refits(made, refit_flags, &layout).then(|| (e.host.clone(), made.clone()))
                     });
                     (source, history)
                 } else {
-                    (None, (0, 0))
+                    (None, (0, 0, 0, false))
                 };
-                let (updates, src_updated) = history;
+                let (updates, src_updated, demotions, asleep) = history;
                 if let Some((src, made)) = source {
                     // (Into another address: the source's content, the same
                     // layout and flags. In place: the source's own, which
                     // holds it.)
                     let dest = if req.dest_va == req.source_va {
-                        // (A write there all the same.)
+                        // (A write there all the same. `None`: a card point
+                        // put another structure there since the source was
+                        // read above, one not updatable
+                        // ([`HwRtManager::demote`]): built in full below,
+                        // as any update of such a one.)
                         let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
-                        if let Some(e) = registry.get_mut(&req.dest_va).filter(|e| Arc::ptr_eq(&e.host, &src)) {
-                            e.last_seq = seq;
-                        }
-                        Some(src.clone())
+                        refit_in_place(registry.get_mut(&req.dest_va), &src, seq)
                     } else {
+                        src.read.store(now, Ordering::Relaxed);
                         self.take(req.dest_va, AsKind::Blas, src.content, Some(&src), Some(made.clone()), Some(seq))
                     };
                     if let Some(dest) = dest {
                         dest.set_origin(Origin::Updatable);
                         dest.note_update(updates, now);
+                        dest.demotions.store(demotions, Ordering::Relaxed);
+                        dest.asleep.store(false, Ordering::Relaxed);
                         return Planned {
                             req,
                             dest: Some(dest),
@@ -4122,6 +4596,12 @@ impl HwRtManager {
                 let updatable = was_update_req && refit_on && promotes(src_updated, now);
                 if was_update_req {
                     COST[if updatable { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                    if asleep {
+                        DEMOTE[8].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if updatable && demotions > 0 {
+                        DEMOTE[9].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let base_flags = blas_base_flags(flags, updatable);
                 let need = self.tap_size(&req, base_flags);
@@ -4140,6 +4620,10 @@ impl HwRtManager {
                 match &dest {
                     Some(dest) => {
                         dest.set_origin(build_origin(req.is_rehydrate, base_flags));
+                        // (An identity taken again may be one that was
+                        // built again compact.)
+                        dest.asleep.store(false, Ordering::Relaxed);
+                        dest.demotions.store(if was_update_req { demotions } else { 0 }, Ordering::Relaxed);
                         if was_update_req {
                             dest.note_update(updates, now);
                         }
@@ -4226,6 +4710,207 @@ impl HwRtManager {
             }
             None => {}
         }
+    }
+
+    /// The updatable structures the title stopped updating, built again
+    /// compact at a card point ([`interlude`], under its locks; `now`): of
+    /// those of the tap's map not used for [`demote_after`], the ones the
+    /// ledger holds as the tap does with their inputs kept
+    /// ([`demote_verdict`]), longest unused first, [`DEMOTE_BYTES`] of them
+    /// at most ([`demote_pick`]). What stays is told for the report
+    /// ([`DEMOTE_LEFT`]). How many were recorded into `l`.
+    fn demote(
+        &self,
+        l: &ID3D12GraphicsCommandList4,
+        tickets: &mut HashMap<u64, Arc<Ticket>>,
+        registry: &mut HashMap<u64, TapEntry>,
+        ledger: &mut Ledger<Arc<HostAs>>,
+        now: u64,
+    ) -> usize {
+        let started = std::time::Instant::now();
+        DEMOTE_SCANNED.store(now, Ordering::Relaxed);
+        let mut left = [(0u64, 0u64); UNCAPTURED + 1];
+        let mut idle = Vec::new();
+        for (&va, e) in registry.iter() {
+            let host = &e.host;
+            let updatable = e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0);
+            let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas && updatable) else { continue };
+            let used = host.used();
+            if now.saturating_sub(used) < demote_after(host.demotions.load(Ordering::Relaxed)) {
+                continue;
+            }
+            let i = match demote_verdict(host.serial, e.last_seq, ledger.map.get(&va)) {
+                Demote::Go => {
+                    idle.push((va, mem.size, used));
+                    continue;
+                }
+                Demote::Postpone => 0,
+                Demote::NotThere => 1,
+                Demote::NoInputs => 1 + usize::from(host.uncaptured.load(Ordering::Relaxed)) % UNCAPTURED,
+            };
+            left[i].0 += 1;
+            left[i].1 += mem.size;
+        }
+        let (due, due_bytes) = (idle.len() as u64, idle.iter().map(|i| i.1).sum::<u64>());
+        let (mut done, mut done_bytes) = (0u64, 0u64);
+        for va in demote_pick(idle, DEMOTE_BYTES) {
+            match self.demote_one(l, tickets, registry, ledger, va) {
+                Some(bytes) => {
+                    done += 1;
+                    done_bytes += bytes;
+                }
+                None => {
+                    DEMOTE[7].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        left[1].0 += due - done;
+        left[1].1 += due_bytes - done_bytes;
+        *DEMOTE_LEFT.lock().unwrap_or_else(|e| e.into_inner()) = left;
+        let us = started.elapsed().as_micros() as u64;
+        DEMOTE[10].fetch_add(us, Ordering::Relaxed);
+        DEMOTE[11].fetch_max(us, Ordering::Relaxed);
+        DEMOTE[12].fetch_max(done, Ordering::Relaxed);
+        done as usize
+    }
+
+    /// The updatable structure at `va` built again in full from its kept
+    /// inputs, without `ALLOW_UPDATE` and with `ALLOW_COMPACTION`, into a
+    /// structure of its own recorded into `l`; that one put in its place in
+    /// the ledger (the updatable one its alias: what a refit or copy tapped
+    /// before read) and in the tap's map, where the address's last build is
+    /// from now on one that is not updatable, so the title's next update
+    /// of it is built in full ([`HwRtManager::plan`]). Its compacted size
+    /// is asked for, with a ticket armed here, compacted at a later card
+    /// point as a rehydrate's is. The updatable one, the inputs and the
+    /// build's scratch are let go past this submission. The updatable
+    /// one's bytes; `None` when there is no memory or size slot (nothing
+    /// recorded or changed).
+    fn demote_one(
+        &self,
+        l: &ID3D12GraphicsCommandList4,
+        tickets: &mut HashMap<u64, Arc<Ticket>>,
+        registry: &mut HashMap<u64, TapEntry>,
+        ledger: &mut Ledger<Arc<HostAs>>,
+        va: u64,
+    ) -> Option<u64> {
+        let p = ledger.map.get(&va)?.clone();
+        let inputs = p.inputs.clone()?;
+        let old = p.host.clone();
+        let old_size = old.mem()?.size;
+        let flags = blas_base_flags(p.flags, false);
+        let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
+            NumDescs: inputs.geoms.len() as u32,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: inputs.geoms.as_ptr() },
+        };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: valid inputs and out pointer.
+        unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&build, &mut info) };
+        if info.ResultDataMaxSizeInBytes == 0 {
+            return None;
+        }
+        let (scratch, _, scratch_va) = self.lease_for(info.ScratchDataSizeInBytes.max(256), false)?;
+        let temp = made_blas(&self.device, info.ResultDataMaxSizeInBytes, Origin::Built)
+            .inspect_err(|e| tracing::warn!(error = %e, "hwrt: no memory to build an idle updatable BLAS again"))
+            .ok()?;
+        let (to_va, to_size) = temp.mem().map(|m| (m.gpu_va, m.size))?;
+        let (slot, page, readback, at, off) = self.size_slot()?;
+        let pieces: Vec<ID3D12Resource> = inputs.leases.iter().filter_map(|lease| lease.buffer.clone()).collect();
+        let turn = |before, after| -> Vec<D3D12_RESOURCE_BARRIER> {
+            pieces.iter().map(|b| crate::host::transition(b, before, after)).collect()
+        };
+        let to_read = turn(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let to_uav = turn(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        // SAFETY: an open list. The inputs' pieces, written by the list of
+        // the structure's last build or refit, which went to the card in a
+        // submission before this one, are kept past this submission, as are
+        // the scratch and the updatable structure; the new structure is
+        // named by the ledger from here, and its size's slot is its
+        // ticket's.
+        unsafe {
+            if !to_read.is_empty() {
+                l.ResourceBarrier(&to_read);
+            }
+            l.ResourceBarrier(&[uav_barrier()]);
+            l.BuildRaytracingAccelerationStructure(
+                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: to_va,
+                    Inputs: build,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: scratch_va,
+                },
+                None,
+            );
+            l.ResourceBarrier(&[uav_barrier()]);
+            l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: at,
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                },
+                &[to_va],
+            );
+            l.ResourceBarrier(&[crate::host::transition(
+                &page,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            l.CopyBufferRegion(&readback, off, &page, off, 8);
+            l.ResourceBarrier(&[crate::host::transition(
+                &page,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            if !to_uav.is_empty() {
+                l.ResourceBarrier(&to_uav);
+            }
+        }
+        let placed = Placed { serial: temp.serial, host: temp.clone(), flags, ..p.clone() };
+        let event = Event::Compacted { va, from: old.serial, placed };
+        if !ledger.event(&event) {
+            // (Decided against this map under its lock: never.)
+            say_wrong_source(ledger, &event);
+        }
+        let generation = ledger.map.get(&va).map_or(0, |p| p.generation);
+        *temp.built.lock().unwrap_or_else(|e| e.into_inner()) = Some((flags, p.keys.clone()));
+        temp.carry(&old);
+        temp.demotions.fetch_add(1, Ordering::Relaxed);
+        temp.asleep.store(true, Ordering::Relaxed);
+        if let Some(e) = registry.get_mut(&va) {
+            e.host = temp.clone();
+            if let Some(made) = e.made.as_mut() {
+                made.base_flags = flags;
+            }
+        }
+        let ticket = Arc::new(Ticket {
+            va,
+            clone: temp,
+            seq: p.seq,
+            slot,
+            rehydrate: false,
+            demoted: old_size,
+            armed: AtomicU64::new(generation),
+            ran: AtomicBool::new(true),
+            list_done: AtomicBool::new(false),
+            size: AtomicU64::new(0),
+            compacted: Mutex::new(None),
+        });
+        if arm_into(tickets, va, &ticket) {
+            COMPACT[8].fetch_add(1, Ordering::Relaxed);
+        }
+        COMPACT[2].fetch_add(1, Ordering::Relaxed);
+        DEMOTE[1].fetch_add(1, Ordering::Relaxed);
+        DEMOTE[2].fetch_add(old_size, Ordering::Relaxed);
+        DEMOTE[3].fetch_add(to_size, Ordering::Relaxed);
+        // Past this submission: the size is read and the compacted
+        // structure made when the ticket's hold goes.
+        retire(TicketHold(ticket));
+        retire(scratch);
+        retire(inputs);
+        retire(old);
+        Some(old_size)
     }
 
     /// A copy's step: the destination holds what the source held here; a
@@ -4364,7 +5049,7 @@ impl HwRtManager {
     /// A piece of upload memory of at least `bytes` for a remap table.
     fn table_piece(&self, bytes: u64) -> Option<TablePiece> {
         let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
-        let spare = self.tables.lock().unwrap_or_else(|e| e.into_inner()).take(bucket);
+        let spare = self.tables.lock().unwrap_or_else(|e| e.into_inner()).take(bucket, now_ms());
         let (buffer, gpu_va, ptr) = match spare {
             Some(piece) => piece,
             None => {
@@ -4391,11 +5076,11 @@ impl HwRtManager {
         ib_va: u64,
         icount: u32,
         flip_winding: bool,
-    ) -> Result<(u64, u32, u32), &'static str> {
+    ) -> Result<(u64, u32, u32, ID3D12Resource), &'static str> {
         let key = (ib_va & !3, icount, flip_winding);
         if let Some(entry) = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
             list.keep(&entry.buffer);
-            return Ok((entry.gpu_va, entry.icount, entry.max_index));
+            return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone()));
         }
         let mut bytes = Vec::new();
         let decoded = decode_title_meshlet_ib(ib_va, icount, flip_winding, &mut bytes)?;
@@ -4414,7 +5099,7 @@ impl HwRtManager {
         };
         let entry = Arc::new(DecodedIb { buffer, gpu_va, icount: decoded.icount, max_index: decoded.max_index });
         list.keep(&entry.buffer);
-        let ret = (entry.gpu_va, entry.icount, entry.max_index);
+        let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone());
         self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Ok(ret)
@@ -4524,6 +5209,7 @@ impl HwRtManager {
                         seq: out.seq,
                         slot,
                         rehydrate: true,
+                        demoted: 0,
                         armed: AtomicU64::new(0),
                         ran: AtomicBool::new(false),
                         list_done: AtomicBool::new(false),
@@ -4542,7 +5228,10 @@ impl HwRtManager {
             let left = ticket_of_build(&mut out.tickets, r.dest_va, ticket);
             COMPACT[8].fetch_add(left as u64, Ordering::Relaxed);
             *r.dest_as.built.lock().unwrap_or_else(|e| e.into_inner()) = Some((r.base_flags, r.keys.clone()));
-            let placed = Placed::new(r.dest_as.serial, r.dest_as.clone(), true, r.base_flags, r.keys);
+            let placed = Placed {
+                inputs: r.inputs,
+                ..Placed::new(r.dest_as.serial, r.dest_as.clone(), true, r.base_flags, r.keys)
+            };
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
         if sized.is_empty() {
@@ -4788,6 +5477,8 @@ impl HwRtManager {
                 source_va: pb.source_va,
                 base_flags,
                 keys: geom_keys,
+                // (Of a structure written with `ALLOW_UPDATE` only.)
+                inputs: pb.inputs.filter(|_| base_flags & FLAG_ALLOW_UPDATE != 0),
             });
         }
         self.emit_blas_wave(list, &mut wave, wave_scratch, out);
@@ -4816,14 +5507,22 @@ impl HwRtManager {
             let mut topology: Vec<u64> = Vec::with_capacity(b.geometries.len());
             let mut patches: Vec<(usize, u8)> = Vec::new();
             let procedural = b.geometries.iter().any(|g| matches!(g, OwnedGeometry::Aabbs { .. }));
+            // An updatable structure's copies go into pieces of their own,
+            // kept with it if all it is given lies in them ([`Inputs`]).
+            let keeps = demote_on() && p.base_flags & FLAG_ALLOW_UPDATE != 0 && !b.is_rehydrate;
+            let mut own = Work { own: (keeps && dest.content >= DEMOTE_MIN).then(Owned::default), ..Work::default() };
+            // How each geometry was prepared ([`capture_of`]).
+            let mut how: Vec<Option<u8>> = Vec::with_capacity(b.geometries.len());
 
             // Every geometry keeps its place (`GeometryIndex`).
             for g in &b.geometries {
                 let gi = host_geoms.len();
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
-                        match self.prepare_triangles(list, bound, b, g, &mut stage, &mut work, was_update_req) {
+                        let work = if own.own.is_some() { &mut own } else { &mut work };
+                        match self.prepare_triangles(list, bound, b, g, &mut stage, work, was_update_req) {
                             Ok((desc, staged)) => {
+                                how.push(Some(staged));
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
                                         patches.push((gi, kind));
@@ -4835,12 +5534,14 @@ impl HwRtManager {
                                 topology.push(if indexed { index_buffer } else { 0 });
                             }
                             Err(why) => {
+                                how.push(Some(0));
                                 host_geoms.push(self.geometry_lost(b, true, gflags, why));
                                 topology.push(0);
                             }
                         }
                     }
                     OwnedGeometry::Aabbs { flags: gflags, count, start_address, stride } => {
+                        how.push(None);
                         let desc = match self.prepare_aabbs(list, gflags, count, start_address, stride) {
                             Ok(desc) => desc,
                             Err(why) => self.geometry_lost(b, false, gflags, why),
@@ -4851,9 +5552,30 @@ impl HwRtManager {
                     OwnedGeometry::Null => {
                         // The title's own null: nothing there to hit.
                         SANITY[7].fetch_add(1, Ordering::Relaxed);
+                        how.push(Some(0));
                         host_geoms.push(self.empty_geometry(!procedural, 0));
                         topology.push(0);
                     }
+                }
+            }
+            // Its own pieces are read by this batch's builds like the
+            // others; then they are its inputs', or the list's.
+            work.touched.append(&mut own.touched);
+            let mut inputs = None;
+            if keeps {
+                let why = capture_of(dest.content, how.into_iter());
+                dest.uncaptured.store(why as u8, Ordering::Relaxed);
+                let Owned { mut leases, kept } = own.own.take().unwrap_or_default();
+                if why == Uncaptured::No && !host_geoms.is_empty() {
+                    DEMOTE[0].fetch_add(1, Ordering::Relaxed);
+                    let kept_inputs = Arc::new(Inputs { leases, kept, geoms: host_geoms.clone() });
+                    // (The list's builds read them: kept by it too.)
+                    list.hold(Box::new(kept_inputs.clone()));
+                    inputs = Some(kept_inputs);
+                } else {
+                    DEMOTE[13].fetch_add(1, Ordering::Relaxed);
+                    leases.iter_mut().for_each(Lease::to_list);
+                    list.hold(Box::new(leases));
                 }
             }
 
@@ -4868,6 +5590,7 @@ impl HwRtManager {
                     geoms: host_geoms,
                     topology,
                     patches,
+                    inputs,
                 });
                 // Decoded geometry in pieces of at most 16 MiB of upload
                 // memory.
@@ -4989,7 +5712,12 @@ impl HwRtManager {
             let (ib, decoded_icount, max_index) = if !b.is_rehydrate {
                 // A skinned BLAS is built again every frame from the same
                 // indices: decoded once.
-                self.cached_meshlet_ib(list, index_buffer, index_count, flip_winding)?
+                let (ib, icount, max, buffer) =
+                    self.cached_meshlet_ib(list, index_buffer, index_count, flip_winding)?;
+                if let Some(own) = work.own.as_mut() {
+                    own.kept.push(buffer);
+                }
+                (ib, icount, max)
             } else {
                 // A rehydrated one is built once: into the batch's upload.
                 let d = decode_title_meshlet_ib(index_buffer, index_count, flip_winding, stage)?;
@@ -5123,6 +5851,11 @@ impl HwRtManager {
             if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
                 return Err("vertices: not aligned as DXR wants in their copy");
             }
+            // (A packed format is given the title's own bytes; floats are
+            // copied below.)
+            if !matches!(vfmt, DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT) {
+                staged |= STAGED_IN_PLACE;
+            }
             // The wider range, where a copy covers it at the same place.
             if widen
                 && let Some(sh_wide) = crate::shadow::find(vertex_buffer, bytes_of(need_vc))
@@ -5187,6 +5920,7 @@ impl HwRtManager {
             list.keep(&sh.buffer);
             let tx = sh.gpu(transform3x4);
             if tx.is_multiple_of(16) {
+                staged |= STAGED_IN_PLACE;
                 tx
             } else if let Some(matrix) = read_title(transform3x4, 48) {
                 let tx_off = align_stage(stage);
@@ -5530,6 +6264,7 @@ impl HwRtManager {
                 seq,
                 slot,
                 rehydrate: false,
+                demoted: 0,
                 armed: AtomicU64::new(0),
                 ran: AtomicBool::new(false),
                 list_done: AtomicBool::new(false),
@@ -5954,12 +6689,23 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 /// of its copy or rehydrate is done.
 pub(crate) fn interlude_due() -> bool {
     manager().is_some_and(|mgr| {
-        mgr.compactions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|t| t.list_done.load(Ordering::Acquire))
+        demote_due(now_ms())
+            || mgr
+                .compactions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|t| t.list_done.load(Ordering::Acquire))
     })
+}
+
+/// Whether the updatable structures are looked through at a card point at
+/// `now` ([`HwRtManager::demote`]): switched on, some alive, and
+/// [`DEMOTE_SCAN_MS`] since the last look.
+fn demote_due(now: u64) -> bool {
+    demote_on()
+        && now.saturating_sub(DEMOTE_SCANNED.load(Ordering::Relaxed)) >= DEMOTE_SCAN_MS
+        && ALIVE.read()[Origin::Updatable as usize].0 > 0
 }
 
 /// The compactions decided at a card point: `crate::host`'s submission,
@@ -6031,6 +6777,11 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
                     COMPACT[19].fetch_add(from.size, Ordering::Relaxed);
                     COMPACT[20].fetch_add(to.size, Ordering::Relaxed);
                 }
+                if t.demoted != 0 {
+                    DEMOTE[4].fetch_add(1, Ordering::Relaxed);
+                    DEMOTE[5].fetch_add(t.demoted, Ordering::Relaxed);
+                    DEMOTE[6].fetch_add(to.size, Ordering::Relaxed);
+                }
                 retire(t.clone.clone());
                 recorded += 1;
                 return false;
@@ -6058,6 +6809,12 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
     });
     COMPACT[9].store(waiting, Ordering::Relaxed);
     cost(3, started);
+    // Then the updatable structures the title stopped updating, built
+    // again compact (their tickets are for a later card point).
+    let now = now_ms();
+    if demote_due(now) {
+        recorded += mgr.demote(&l, &mut tickets, &mut registry, &mut ledger, now);
+    }
     recorded
 }
 
@@ -6648,15 +7405,53 @@ mod tests {
         assert_eq!(LeasePool::<u32>::bucket(1), LEASE_MIN);
         assert_eq!(LeasePool::<u32>::bucket(3 << 20), 4 << 20);
         let b = LeasePool::<u32>::bucket(1 << 20);
-        assert_eq!(pool.take(b), None);
-        assert_eq!(pool.give(b, 1), None);
-        assert_eq!(pool.take(LeasePool::<u32>::bucket(2 << 20)), None, "another size: not that piece");
-        assert_eq!(pool.take(b), Some(1));
-        assert_eq!(pool.take(b), None, "taken: not handed out again");
-        let big = LEASE_SPARE / 2;
-        assert_eq!(pool.give(big, 2), None);
-        assert_eq!(pool.give(big, 3), None);
-        assert_eq!(pool.give(b, 4), Some(4), "over the spare bound: let go");
+        assert_eq!(pool.take(b, 0), None);
+        assert!(pool.give(b, 1, 0).is_empty());
+        assert_eq!(pool.take(LeasePool::<u32>::bucket(2 << 20), 0), None, "another size: not that piece");
+        assert_eq!(pool.take(b, 0), Some(1));
+        assert_eq!(pool.take(b, 0), None, "taken: not handed out again");
+    }
+
+    /// Past the spare bound the piece that has lain longest goes, not the
+    /// one just given back (which the next build takes).
+    #[test]
+    fn past_the_spare_bound_the_piece_given_back_longest_ago_goes() {
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        let (small, big) = (LeasePool::<u32>::bucket(1 << 20), LEASE_SPARE / 2);
+        assert!(pool.give(big, 2, 10).is_empty());
+        assert!(pool.give(big, 3, 20).is_empty());
+        assert_eq!(pool.give(small, 4, 30), [2], "the oldest, not the new one");
+        assert_eq!(pool.free_bytes, big + small);
+        assert_eq!(pool.take(small, 31), Some(4));
+        assert_eq!(pool.take(big, 32), Some(3));
+        assert_eq!(pool.free_bytes, 0);
+    }
+
+    /// A piece nobody takes goes after the idle time; one taken and given
+    /// back again and again stays, and a request gets the one given back
+    /// last.
+    #[test]
+    fn spare_pieces_nobody_takes_go_and_those_in_use_stay() {
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        let (small, big) = (LeasePool::<u32>::bucket(1), 8u64 << 20);
+        assert!(pool.give(big, 1, 0).is_empty());
+        assert!(pool.give(small, 2, 0).is_empty());
+        assert!(pool.give(small, 3, 5).is_empty());
+        assert_eq!(pool.take(small, 6), Some(3), "the one given back last");
+        // In use every second: given back, taken again.
+        let mut gone = Vec::new();
+        for t in (1000..=LEASE_IDLE_MS + 1000).step_by(1000) {
+            gone.extend(pool.give(small, 3, t));
+            assert_eq!(pool.take(small, t + 1), Some(3));
+        }
+        gone.sort_unstable();
+        assert_eq!(gone, [1, 2], "the two that lay all the while, whatever their size");
+        assert_eq!(pool.free_bytes, 0);
+        // With no list giving anything back, the report's trim does it.
+        assert!(pool.give(small, 3, 20_000).is_empty());
+        assert!(pool.trim(20_000 + LEASE_IDLE_MS - 1).is_empty());
+        assert_eq!(pool.trim(20_000 + LEASE_IDLE_MS), [3]);
+        assert_eq!((pool.free_bytes, pool.free.len()), (0, 0));
     }
 
     #[test]
@@ -6664,11 +7459,11 @@ mod tests {
         let mut pool: LeasePool<u32> = LeasePool::new();
         assert_eq!(by_bucket_words(&pool.by_bucket()), "none");
         for (i, bytes) in [32u64 << 20, 4 << 20, 1, 4 << 20, 3 << 20].into_iter().enumerate() {
-            assert_eq!(pool.give(LeasePool::<u32>::bucket(bytes), i as u32), None);
+            assert!(pool.give(LeasePool::<u32>::bucket(bytes), i as u32, 0).is_empty());
         }
         assert_eq!(pool.by_bucket(), [(LEASE_MIN, 1), (4 << 20, 3), (32 << 20, 1)]);
         assert_eq!(by_bucket_words(&pool.by_bucket()), "64 KiB: 1, 4 MiB: 3, 32 MiB: 1");
-        assert!(pool.take(4 << 20).is_some());
+        assert!(pool.take(4 << 20, 0).is_some());
         assert_eq!(by_bucket_words(&pool.by_bucket()), "64 KiB: 1, 4 MiB: 2, 32 MiB: 1");
     }
 
@@ -7002,6 +7797,239 @@ mod tests {
         assert!(!ledger.event(&Event::Copied { va: 0x6000, serial: 20, host: 2000, blas: true, src: VA, src_serial: 5 }));
         assert_eq!(ledger.wrong_source, 1);
         assert_eq!(ledger.out_of_order, 0);
+    }
+
+    /// Small pieces that come back every frame go past the spare bound in
+    /// a pool whose bound large pieces fill, and are made anew; in a pool
+    /// of their own they are taken again.
+    #[test]
+    fn pieces_given_back_every_frame_are_kept_in_a_pool_of_their_own() {
+        let (small, big) = (LeasePool::<u32>::bucket(100 << 10), 32u64 << 20);
+        // One pool: eight 32 MiB pieces of scratch come back each frame
+        // after the small ones, which are then the ones given back longest
+        // ago.
+        let mut one: LeasePool<u32> = LeasePool::new();
+        let mut gone = 0;
+        for frame in 0..4u64 {
+            for i in 0..20 {
+                one.take(small, frame);
+                gone += one.give(small, i, frame).len();
+            }
+            // (All of a frame's scratch is out at once.)
+            for _ in 0..8 {
+                one.take(big, frame);
+            }
+            for i in 0..8 {
+                gone += one.give(big, 100 + i, frame).len();
+            }
+        }
+        assert!(gone > 0, "the bound is filled by the large pieces");
+        assert!(one.gone[2] > 0);
+
+        // Two pools: the same small pieces alone never pass the bound, and
+        // each frame takes the ones the frame before gave back.
+        let mut kept: LeasePool<u32> = LeasePool::new();
+        let mut made = 0;
+        for frame in 0..4u64 {
+            let taken: Vec<Option<u32>> = (0..20).map(|_| kept.take(small, frame)).collect();
+            made += taken.iter().filter(|t| t.is_none()).count();
+            for i in 0..20 {
+                assert!(kept.give(small, i, frame).is_empty());
+            }
+        }
+        assert_eq!(made, 20, "made once, in the first frame");
+        assert_eq!(kept.gone, [0; 4]);
+    }
+
+    // --- Updatable structures the title stopped updating ---
+
+    const UPDATABLE: i32 = FLAG_ALLOW_UPDATE | REHYDRATE_FLAGS;
+
+    fn kept_inputs() -> Option<Arc<Inputs>> {
+        Some(Arc::new(Inputs { leases: Vec::new(), kept: Vec::new(), geoms: Vec::new() }))
+    }
+
+    /// `VA`'s structure 5 (host 500) built updatable by call 2 with its
+    /// inputs kept, its step run.
+    fn updatable() -> Ledger<u64> {
+        let mut ledger: Ledger<u64> = Ledger::new();
+        let placed = Placed { inputs: kept_inputs(), ..Placed::new(5, 500, true, UPDATABLE, layout()) };
+        ledger.apply(2, &[Event::Set { va: VA, placed }]);
+        ledger
+    }
+
+    /// The card point's swap of `VA`'s updatable structure 5 for serial 9,
+    /// host 900, as [`HwRtManager::demote_one`] puts it.
+    fn demote(ledger: &mut Ledger<u64>) -> bool {
+        let old = ledger.map[&VA].clone();
+        let placed = Placed { serial: 9, host: 900, flags: blas_base_flags(old.flags, false), ..old };
+        ledger.event(&Event::Compacted { va: VA, from: 5, placed })
+    }
+
+    /// An idle updatable structure is built again only when the ledger
+    /// holds the very structure the tap does, updatable, with every write
+    /// tapped there in the card's order and its inputs kept.
+    #[test]
+    fn an_idle_updatable_structure_is_built_again_only_as_the_tap_and_the_card_agree() {
+        let ledger = updatable();
+        let placed = ledger.map.get(&VA);
+        assert_eq!(demote_verdict(5, 2, placed), Demote::Go);
+        assert_eq!(demote_verdict(5, 3, placed), Demote::Postpone, "a write tapped at call 3 has not landed");
+        assert_eq!(demote_verdict(6, 2, placed), Demote::NotThere, "the tap holds another structure");
+        assert_eq!(demote_verdict::<u64>(5, 2, None), Demote::NotThere);
+
+        let without = Placed::new(5, 500u64, true, UPDATABLE, layout());
+        assert_eq!(demote_verdict(5, 0, Some(&without)), Demote::NoInputs);
+        let compact = Placed { inputs: kept_inputs(), ..Placed::new(5, 500u64, true, FLAG_ALLOW_COMPACT, layout()) };
+        assert_eq!(demote_verdict(5, 0, Some(&compact)), Demote::NotThere, "not updatable");
+        let tlas = Placed { inputs: kept_inputs(), ..Placed::new(5, 500u64, false, UPDATABLE, layout()) };
+        assert_eq!(demote_verdict(5, 0, Some(&tlas)), Demote::NotThere);
+    }
+
+    /// The swap puts a structure that is not updatable in the ledger: the
+    /// remap names it from the card point on, it is armed for compaction
+    /// as a rehydrate is, and it is not built again a second time.
+    #[test]
+    fn a_structure_built_again_compact_takes_the_updatable_ones_place_at_its_card_point() {
+        let mut ledger = updatable();
+        let before = ledger.version;
+        assert!(demote(&mut ledger));
+        assert_eq!(named(&ledger, VA), Some(900));
+        assert!(ledger.version > before, "the remap table is made again");
+        let p = &ledger.map[&VA];
+        assert_eq!((p.alias, p.alias_flags), (Some(5), UPDATABLE));
+        assert_eq!(p.flags, REHYDRATE_FLAGS | FLAG_ALLOW_COMPACT);
+        assert!(p.inputs.is_none(), "the inputs were the updatable one's");
+        assert_eq!(p.seq, 2, "written by no call since");
+        assert_eq!((ledger.out_of_order, ledger.wrong_source), (0, 0));
+        assert_eq!(demote_verdict(9, 2, ledger.map.get(&VA)), Demote::NotThere);
+
+        // Its ticket, armed at the swap: compacted once its size is read,
+        // unless a write was tapped or landed since.
+        let armed = arm_generation(ledger.map.get(&VA), 9).expect("armed");
+        let t = TicketView {
+            serial: 9,
+            seq: 2,
+            armed,
+            clone_size: 64 << 10,
+            size: 20 << 10,
+            has_compacted: true,
+            done: true,
+        };
+        assert_eq!(verdict(Some((true, 2)), ledger.map.get(&VA), &t), Verdict::Compact);
+        assert_eq!(verdict(Some((true, 3)), ledger.map.get(&VA), &t), Verdict::Postpone);
+        ledger.apply(3, &[built(VA, 9, 900, FLAG_ALLOW_COMPACT)]);
+        assert_eq!(verdict(Some((true, 3)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
+
+        // As lists: a TLAS before the card point and one after.
+        let build = [Step::Blas { seq: 1, va: VA, serial: 5, host: 500 }];
+        let tlas = [Step::Tlas { seq: 2, va: 0x9000, serial: 3 }];
+        let point = [Step::Interlude { va: VA, from: 5, serial: 9, host: 900 }];
+        let later = [Step::Tlas { seq: 3, va: 0x9000, serial: 3 }];
+        let seen = in_card_order(&[&build, &tlas, &point, &later], &[]);
+        assert_eq!((seen[&2][&VA], seen[&3][&VA]), (500, 900));
+    }
+
+    /// A refit or copy tapped before the swap read the updatable structure
+    /// (its list keeps it): right, and not counted; the copy is updatable
+    /// as what it read was. One naming the new structure as a refit's
+    /// source is counted: it is not updatable.
+    #[test]
+    fn refits_and_copies_tapped_before_the_swap_read_the_updatable_one() {
+        let mut ledger = updatable();
+        assert!(demote(&mut ledger));
+        let reads = |va, serial| Event::<u64>::Reads { va, serial, flags: UPDATABLE, keys: layout() };
+        let copied = |va, serial, src_serial| Event::Copied { va, serial, host: 2000, blas: true, src: VA, src_serial };
+        assert!(ledger.event(&reads(VA, 5)), "the updatable one, through the alias");
+        assert!(ledger.event(&copied(0x6000, 20, 5)));
+        assert_eq!(ledger.map[&0x6000].flags, UPDATABLE, "a clone of the updatable one");
+        assert!(ledger.event(&reads(0x6000, 20)));
+        assert!(ledger.event(&copied(0x7000, 21, 9)));
+        assert_eq!(ledger.map[&0x7000].flags, REHYDRATE_FLAGS | FLAG_ALLOW_COMPACT, "a clone of the new one");
+        assert_eq!(ledger.wrong_source, 0);
+
+        assert!(!ledger.event(&reads(VA, 9)));
+        assert!(!ledger.event(&reads(0x7000, 21)));
+        assert!(!ledger.event(&Event::Reads { va: VA, serial: 5, flags: UPDATABLE, keys: Vec::new() }));
+        assert_eq!(ledger.wrong_source, 3);
+    }
+
+    /// After the swap the tap knows the address's last build as one not
+    /// updatable: the title's next update of it is not planned as a refit.
+    /// One planned in place while the swap happened finds another structure
+    /// there and is not a refit of the old one either.
+    #[test]
+    fn an_update_after_the_swap_is_not_a_refit() {
+        let made = TapMade { base_flags: UPDATABLE, layout: Vec::new() };
+        let refit_flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
+        assert!(refits(&made, refit_flags, &[]));
+        let demoted = TapMade { base_flags: blas_base_flags(made.base_flags, false), ..made.clone() };
+        assert!(!refits(&demoted, refit_flags, &[]));
+        assert!(!refits(&made, refit_flags, &[OwnedGeometry::Null]), "another layout");
+        assert!(!refits(&made, refit_flags | 0x10, &[]), "other flags");
+
+        let old = blas_identity(4096);
+        let mut entry = TapEntry { host: old.clone(), made: Some(made), last_seq: 3 };
+        let dest = refit_in_place(Some(&mut entry), &old, 7).expect("still there");
+        assert!(Arc::ptr_eq(&dest, &old));
+        assert_eq!(entry.last_seq, 7, "the write is noted");
+        entry.host = blas_identity(4096);
+        assert!(refit_in_place(Some(&mut entry), &old, 9).is_none(), "another structure stands there");
+        assert_eq!(entry.last_seq, 7, "no write of the old one is noted");
+        assert!(refit_in_place(None, &old, 9).is_none(), "freed");
+    }
+
+    /// Inputs are kept only when everything the build was given lies in
+    /// memory the title does not write, and the structure is large enough
+    /// to gain by it.
+    #[test]
+    fn inputs_are_kept_only_for_geometry_in_memory_of_our_own() {
+        let big = DEMOTE_MIN;
+        assert_eq!(capture_of(big, [Some(0), Some(0)].into_iter()), Uncaptured::No);
+        assert_eq!(capture_of(big - 1, [Some(0)].into_iter()), Uncaptured::Small);
+        assert_eq!(capture_of(big, [Some(0), Some(1)].into_iter()), Uncaptured::Decoded);
+        assert_eq!(capture_of(big, [Some(4), Some(0)].into_iter()), Uncaptured::Decoded);
+        assert_eq!(capture_of(big, [Some(2), Some(STAGED_IN_PLACE)].into_iter()), Uncaptured::InPlace);
+        assert_eq!(capture_of(big, [Some(STAGED_IN_PLACE), Some(1)].into_iter()), Uncaptured::InPlace);
+        assert_eq!(capture_of(big, [Some(0), None].into_iter()), Uncaptured::Boxes);
+        assert_eq!(capture_of(big, std::iter::empty()), Uncaptured::No);
+    }
+
+    /// The structures unused longest go first, within the card point's
+    /// bytes, one at least; one built again before waits twice as long each
+    /// time, eight times at most.
+    #[test]
+    fn the_longest_unused_are_built_again_first_within_the_card_points_bytes() {
+        let idle = vec![(0xA, 6, 300), (0xB, 6, 100), (0xC, 6, 200), (0xD, 1, 400)];
+        assert_eq!(demote_pick(idle.clone(), 12), vec![0xB, 0xC]);
+        assert_eq!(demote_pick(idle.clone(), 13), vec![0xB, 0xC], "0xA does not fit, and 0xD waits behind it");
+        assert_eq!(demote_pick(idle.clone(), 19), vec![0xB, 0xC, 0xA, 0xD]);
+        assert_eq!(demote_pick(idle, 1), vec![0xB], "one at least");
+        assert_eq!(demote_pick(Vec::new(), 1), Vec::<u64>::new());
+
+        assert_eq!(demote_after(0), DEMOTE_MS);
+        assert_eq!(demote_after(1), 2 * DEMOTE_MS);
+        assert_eq!(demote_after(3), 8 * DEMOTE_MS);
+        assert_eq!(demote_after(40), 8 * DEMOTE_MS);
+    }
+
+    /// A structure's history goes with what it holds: its compacted self
+    /// is still one built again compact, and a refit reading it counts as
+    /// a use.
+    #[test]
+    fn a_structures_demotions_go_with_what_it_holds() {
+        let old = blas_identity(4096);
+        old.note_update(3, 500);
+        old.demotions.store(2, Ordering::Relaxed);
+        old.asleep.store(true, Ordering::Relaxed);
+        let new = blas_identity(4096);
+        new.carry(&old);
+        assert_eq!(new.updates.load(Ordering::Relaxed), 4);
+        assert_eq!(new.demotions.load(Ordering::Relaxed), 2);
+        assert!(new.asleep.load(Ordering::Relaxed));
+        assert_eq!(new.used(), 500);
+        new.read.store(900, Ordering::Relaxed);
+        assert_eq!(new.used(), 900, "read by a refit into another address");
     }
 
     /// Only structures that allow compaction and no update are compacted,
