@@ -831,8 +831,12 @@ enum MaskData {
     /// Pixel and vertex programs: ballots over the host's wave, whatever its
     /// size. Only uses that mean the same on any wave are allowed: counts,
     /// the first lane, the count below a lane, equality (the HLSL wave
-    /// operations the console compiler expands). Lane numbers stay host
-    /// lanes throughout (`v_mbcnt`, `v_readlane` at a computed lane).
+    /// operations the console compiler expands). A wave32 program's masks are
+    /// one dword, its ballots two all the same ([`Lower::wide_ballot`]): the
+    /// host may run it in waves of 64 (RADV does so with both stages, and
+    /// neither can declare its wave size). Lanes taken out of a mask are host
+    /// lanes (`s_ff1`, then `v_readlane`); the lane's own number (`v_mbcnt` of
+    /// all lanes) stays in the console's wave.
     Host,
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
@@ -6023,6 +6027,78 @@ impl<'a> Lower<'a> {
         Ok(if high { y } else { x })
     }
 
+    /// The mask `op` reads, if the program is wave32 and takes it as a ballot
+    /// of the host's wave ([`MaskData::Host`]): lanes 32 and up, of a host
+    /// wave of 64, are in a dword the console's mask does not have
+    /// ([`Self::upper_lanes`]).
+    fn wide_ballot(&self, inst: &Inst, op: &Operand) -> Option<Value> {
+        let &Operand::Scalar { code, .. } = op else {
+            return None;
+        };
+        if self.mask_data != MaskData::Host || self.x.native.wave64 || !self.mask_ok {
+            return None;
+        }
+        // As `get` decides it: a mask some path holds as a number is read as one.
+        let v = inst.read(Reg::S(code))?;
+        let number = matches!(self.vals.get(&v), Some(Val::I32(_) | Val::Bit(_)));
+        (self.x.st.masks.contains_key(&v) && !number).then_some(v)
+    }
+
+    /// Lanes 32 and up of a ballot ([`Self::wide_ballot`]); none where the
+    /// host's waves have 32.
+    fn upper_lanes(&mut self, mask: Value) -> Result<V, Why> {
+        self.mask_dword(mask)?;
+        Ok(self.ballots[&mask].1)
+    }
+
+    /// What lanes 32 and up of a ballot are compared with: those of `op`, if
+    /// it is a ballot too. Of numbers, 0 is "no lane" and all ones "every
+    /// lane" of a wave, the host's as well: in a host wave of 64 its upper
+    /// half is compared with them too. Any other number is a mask of the
+    /// console's 32 lanes, which the two console waves in such a host wave
+    /// cannot both be asked for with the one answer a scalar is: it is
+    /// compared with the lower half alone, as before lanes were counted in
+    /// the console's wave (the upper half is given its own lanes, those of
+    /// `against`, the ballot on the other side). In a host wave of 32 there
+    /// is no upper half, and its dword is 0 whatever the number.
+    fn upper_compared(
+        &mut self,
+        inst: &Inst,
+        op: &Operand,
+        against: Option<&Operand>,
+    ) -> Result<V, Why> {
+        if let Some(mask) = self.wide_ballot(inst, op) {
+            return self.upper_lanes(mask);
+        }
+        let x = self.operand(inst, op)?;
+        let z = self.s.m.i32(0);
+        if x == z {
+            return Ok(z);
+        }
+        let ones = self.s.m.i32(u32::MAX);
+        let mut whole = x;
+        if x != ones {
+            // Not known here: 0 and all ones as above, the rest left out.
+            let other = against
+                .and_then(|op| self.wide_ballot(inst, op))
+                .ok_or(LANE_MASK)?;
+            let upper = self.upper_lanes(other)?;
+            let c = self.cur;
+            let none = self.s.m.cmp(c, pred::EQ, x, z);
+            let every = self.s.m.cmp(c, pred::EQ, x, ones);
+            let rest = self.s.m.select(c, every, x, upper);
+            whole = self.s.m.select(c, none, x, rest);
+        }
+        let (c, i32t) = (self.cur, self.s.t.i32);
+        let lanes = self
+            .s
+            .op(c, "waveGetLaneCount", Attr::ReadNone, i32t, 112, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let k32 = self.s.m.i32(32);
+        let two = self.s.m.cmp(c, pred::IUGT, lanes, k32);
+        Ok(self.s.m.select(c, two, whole, z))
+    }
+
     // ---- operands ----
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Result<V, Why> {
@@ -9497,7 +9573,16 @@ impl<'a> Lower<'a> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
         };
-        let name = inst.name();
+        // A ballot of the host's wave takes the 64-bit form of what reads it.
+        let wide_form = match inst.name() {
+            "s_bcnt1_i32_b32" => Some("s_bcnt1_i32_b64"),
+            "s_ff1_i32_b32" => Some("s_ff1_i32_b64"),
+            "s_cmp_eq_u32" => Some("s_cmp_eq_u64"),
+            "s_cmp_lg_u32" => Some("s_cmp_lg_u64"),
+            _ => None,
+        }
+        .filter(|_| src.iter().any(|op| self.wide_ballot(inst, op).is_some()));
+        let name = wide_form.unwrap_or(inst.name());
         let scc = inst.write(Reg::Scc);
         let dst_code = match dst {
             Some(Operand::Scalar { code, .. }) => Some(*code),
@@ -9543,6 +9628,9 @@ impl<'a> Lower<'a> {
         // Dword `h` of 64-bit source `k` (inline constants sign-extend).
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
+                Some(op) if h == 1 && wide_form.is_some() => {
+                    l.upper_compared(inst, op, src.get(k ^ 1))
+                }
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
@@ -16054,51 +16142,80 @@ impl<'a> Lower<'a> {
             }
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 // Bits of the mask's low (high) half below this lane, plus src1:
-                // with an all-ones mask, the lane index.
+                // with an all-ones mask, the lane index. A wave32 program's
+                // lanes are all in the low half, whatever its stage: the high
+                // one adds nothing.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let wave64 = self.x.native.wave64;
+                if name == "v_mbcnt_hi_u32_b32" && !wave64 {
+                    return Ok(b);
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
-                if self.mask_data == MaskData::Host {
+                let host = self.mask_data == MaskData::Host;
+                let mut ballot = None;
+                if host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
-                    let host = match v.src.first() {
+                    let known = match v.src.first() {
                         Some(&Operand::Const(193)) => true,
-                        Some(&Operand::Scalar { code, .. }) => {
+                        Some(op @ &Operand::Scalar { code, .. }) => {
+                            ballot = self.wide_ballot(inst, op);
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
                             })
                         }
                         _ => false,
                     };
-                    if !host {
+                    if !known {
                         return Err("v_mbcnt of a mask that is no ballot (console lane layout)");
                     }
                     self.s.flags |= flags::WAVE_OPS;
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if host && !wave64 && ballot.is_none() {
+                    // The lane's own number is 0 to 31 in a wave32 program, and a
+                    // host wave of 64 is two of its waves. A pixel program
+                    // dithers with it (which cell of the light grid to read):
+                    // the upper half of the wave got 32 in every lane, and
+                    // glass showed bands of the same cell.
+                    lane = m31(self, lane);
+                }
+                // The set bits of `word` below bit `below`, all from 32 on.
+                let count = |l: &mut Self, word: V, below: V| {
+                    let (one, k32, ones) = (k(l, 1), k(l, 32), k(l, u32::MAX));
+                    let sh = m31(l, below);
+                    let m = l.s.m.bin(c, Bin::Shl, one, sh);
+                    let m = l.s.m.bin(c, Bin::Sub, m, one);
+                    let full = l.s.m.cmp(c, pred::IUGE, below, k32);
+                    let m = l.s.m.select(c, full, ones, m);
+                    let x = l.s.m.bin(c, Bin::And, word, m);
+                    l.s.op(c, "unaryBits.i32", Attr::ReadNone, l.s.t.i32, 31, &[x])
+                };
+                // This lane's place past the low half, 0 in that half.
+                let past_low = |l: &mut Self| {
+                    let (k32, z) = (k(l, 32), k(l, 0));
+                    let t = l.s.m.bin(c, Bin::Sub, lane, k32);
+                    let low = l.s.m.cmp(c, pred::IULT, lane, k32);
+                    l.s.m.select(c, low, z, t)
+                };
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
-                    let (k32, z) = (k(self, 32), k(self, 0));
-                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
-                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
-                    self.s.m.select(c, low, z, t)
+                    past_low(self)
                 };
-                // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
-                let x = self.s.m.bin(c, Bin::And, a, m);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                let mut n = count(self, a, below);
+                if let Some(mask) = ballot {
+                    // Counted over the host's wave, as the ballot is.
+                    let upper = self.upper_lanes(mask)?;
+                    let below = past_low(self);
+                    let m = count(self, upper, below);
+                    n = self.s.m.bin(c, Bin::Add, n, m);
+                }
                 self.s.m.bin(c, Bin::Add, n, b)
             }
             _ => return Err(name),
