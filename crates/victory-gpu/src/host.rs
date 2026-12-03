@@ -187,12 +187,38 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
 }
 
+/// What one look for textures to let go does (`resource::let_go_idle`).
 pub(crate) struct Keep {
+    /// How long a host copy must have been idle to count as idle at all:
+    /// for the blocks that go back to the card whole and the textures
+    /// outside blocks, by what the card holds.
     pub(crate) idle_ms: u64,
+    /// Bytes to give back to the card.
     pub(crate) back: u64,
+    /// Bytes of room to make inside the blocks that stay (`u64::MAX`: none
+    /// is wanted, textures are kept for minutes).
     pub(crate) room: u64,
+    /// How long a host copy must have been idle to go for that room: never
+    /// under `idle_ms`.
+    pub(crate) room_ms: u64,
 }
 
+/// The look's plan from the card's memory: `used` of `budget`, `kept` free
+/// for render targets not made yet, `coming_back` already let go and on its
+/// way to the card, `free` in our own texture blocks that still take
+/// textures, and whether more textures are admitted (`open`).
+///
+/// What goes back to the card (`back`, `idle_ms`) follows what the card
+/// holds, free space of our blocks included: that space is the card's only
+/// once its block is given back, and giving blocks back is what keeps the
+/// card under the line where admissions close.
+///
+/// What goes for room inside the blocks (`room`, `room_ms`) follows what
+/// textures hold, as [`vram_keep`] says of its `used`: free space in a block
+/// is room already. By the card's share alone, a card at 88 % with 12 % of
+/// it free in our blocks let textures go after 2 s idle at each look that
+/// found them over 80 %, where 4 s is meant up to 86 % (201,938 let go and
+/// 18.4 GB uploaded again in the 500 s of play-20261202-0250).
 pub(crate) fn vram_plan(
     budget: u64,
     used: u64,
@@ -208,6 +234,7 @@ pub(crate) fn vram_plan(
             idle_ms,
             back: 0,
             room: u64::MAX,
+            room_ms: idle_ms,
         };
     }
     if !open {
@@ -216,16 +243,18 @@ pub(crate) fn vram_plan(
             idle_ms,
             back,
             room,
+            room_ms: idle_ms,
         };
     }
-    let room = match vram_keep(budget, settled.saturating_sub(free) + kept) {
-        (_, u64::MAX) => 0,
-        (_, room) => room,
+    let (room_ms, room) = match vram_keep(budget, settled.saturating_sub(free) + kept) {
+        (_, u64::MAX) => (idle_ms, 0),
+        (room_ms, room) => (room_ms.max(idle_ms), room),
     };
     Keep {
         idle_ms,
         back,
         room,
+        room_ms,
     }
 }
 
@@ -1132,7 +1161,9 @@ fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
     if let Some(BatchBuf(buf)) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
         return Some(buf);
     }
-    let made = host()?.uav_buffer(size)?;
+    // 64 KiB: placed together (`crate::card_pool`), not 256 KiB of the card each.
+    let host = host()?;
+    let made = crate::card_pool::buffer(&host.device, size).or_else(|| host.uav_buffer(size))?;
     name(&made, || format!("indirect batches {size:#x}"));
     Some(made)
 }
@@ -5462,9 +5493,22 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
-        if !crate::texback::wanted(resource) {
-            return;
+        if crate::texback::wanted(resource) {
+            self.register_texture_back(resource);
         }
+    }
+
+    /// A draw or clear writes title render target `resource`: if it is the
+    /// phone camera's photo target ([`crate::texback::render_target_wanted`]),
+    /// the list copies it when it closes. The title's CPU encodes the photo
+    /// from that texture's title memory.
+    pub(crate) fn render_target_written(&self, resource: crate::object::This) {
+        if crate::texback::render_target_wanted(resource) {
+            self.register_texture_back(resource);
+        }
+    }
+
+    fn register_texture_back(&self, resource: crate::object::This) {
         let mut deferred = self.deferred();
         if !deferred
             .back_wanted
@@ -5476,8 +5520,8 @@ impl HostList {
         }
     }
 
-    /// Before the list closes: the textures its shaders wrote that are copied
-    /// back go into read-back buffers ([`crate::texback::record`]).
+    /// Before the list closes: the textures it wrote that are copied back go
+    /// into read-back buffers ([`crate::texback::record`]).
     fn textures_back(&self) {
         const COPY_SOURCE: u32 = 0x800;
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
@@ -6089,7 +6133,9 @@ impl HostList {
     /// the list can zero them itself (`WriteBufferImmediate`).
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        // 256 bytes per list: placed together (`crate::card_pool`).
+        let host = host()?;
+        let buffer = crate::card_pool::buffer(&host.device, 256).or_else(|| host.uav_buffer(256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -6170,7 +6216,8 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let host = host()?;
+        let buffer = crate::card_pool::buffer(&host.device, alloc).or_else(|| host.uav_buffer(alloc))?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -7712,6 +7759,7 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        long_frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -9468,6 +9516,37 @@ mod batch {
     }
 
     #[test]
+    fn room_in_blocks_goes_by_what_textures_hold() {
+        use super::vram_plan;
+        let gib = 1u64 << 30;
+        let plan = |used: u64, free: u64, open: bool| {
+            let k = vram_plan(100 * gib, used * gib, 0, 0, free * gib, open);
+            (k.idle_ms, k.back, k.room_ms, k.room)
+        };
+        // Under 80 % of the card: kept for minutes, nothing goes back.
+        assert_eq!(plan(79, 0, true), (600_000, 0, 600_000, u64::MAX));
+        // The card at 88 %, textures at 76 %: blocks go back as before, no
+        // texture goes for room.
+        assert_eq!(plan(88, 12, true), (2_000, 384 << 20, 2_000, 0));
+        // Textures at 82 %: room is made of what was idle 4 s, not 2.
+        assert_eq!(plan(88, 6, true), (2_000, 384 << 20, 4_000, 192 << 20));
+        // No free space in blocks: the card's share and the textures' agree.
+        assert_eq!(plan(88, 0, true), (2_000, 384 << 20, 2_000, 384 << 20));
+        // Admissions closed: by the card alone, free space or not.
+        assert_eq!(plan(88, 12, false), (2_000, 384 << 20, 2_000, 384 << 20));
+        assert_eq!(plan(95, 12, false), (1_200, 512 << 20, 1_200, 512 << 20));
+        // Never sooner for room than for the card, whatever is asked.
+        for used in 70..100 {
+            for free in 0..30 {
+                for open in [false, true] {
+                    let (idle_ms, _, room_ms, _) = plan(used, free, open);
+                    assert!(room_ms >= idle_ms, "{used} {free} {open}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ram_idle_ms_scales_with_pressure() {
         let ram_idle_ms = super::ram_idle_for;
         assert_eq!(ram_idle_ms(Some(12 << 30)), 300_000);
@@ -9484,5 +9563,44 @@ mod batch {
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+/// A frame that took 50 ms or more from the present before it, with what
+/// its own time went to (counters the second's line takes and clears are
+/// read here as they stand: a frame across that take shows less): to find
+/// what the hitches are, by the lines around them.
+fn long_frame() {
+    static LAST: Mutex<Option<(crate::clock::Instant, [u64; 6])>> = Mutex::new(None);
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::clock::Instant::now();
+    let counts = [
+        SUBMISSION_US[0].load(Ordering::Relaxed),
+        SUBMISSION_US[1].load(Ordering::Relaxed),
+        PREPARING[0].load(Ordering::Relaxed),
+        PREPARING[1].load(Ordering::Relaxed),
+        PREPARING[2].load(Ordering::Relaxed),
+        PREPARING[3].load(Ordering::Relaxed),
+    ];
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, before)) = last.replace((now, counts)) {
+        let ms = now.duration_since(at).as_secs_f64() * 1000.0;
+        if ms >= 50.0 && TOLD.fetch_add(1, Ordering::Relaxed) < 5000 {
+            let d: Vec<u64> = counts
+                .iter()
+                .zip(before)
+                .map(|(&c, b)| if c >= b { c - b } else { c })
+                .collect();
+            tracing::info!(
+                ms = crate::two(ms),
+                preparing_ms = crate::two(d[0] as f64 / 1000.0),
+                gpu_wait_ms = crate::two(d[1] as f64 / 1000.0),
+                copy_ms = crate::two(d[2] as f64 / 1000.0),
+                copy_mb = crate::two(d[3] as f64 / 1e6),
+                texture_ms = crate::two(d[4] as f64 / 1000.0),
+                texture_mb = crate::two(d[5] as f64 / 1e6),
+                "long frame"
+            );
+        }
     }
 }

@@ -318,11 +318,16 @@ pub(super) fn pipeline(
     Ok(pso)
 }
 
+/// Processes that make the pipelines before the game: two thirds of the
+/// logical processors, as `victory warm` takes by itself, at most 16 and as
+/// many as the memory takes (768 MiB each beside 8 GiB). Half of them, at
+/// most 10, left a 24-thread i7-13700K 38% idle for the half hour a new
+/// translator takes (2026-12-02: 7,000 of 94,839 in 170 s, workers at 100%).
 pub(super) fn jobs() -> usize {
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     let memory = crate::host::available_physical_ram()
         .map_or(4, |n| (n.saturating_sub(8 << 30) / (768 << 20)) as usize);
-    memory.min(cpus / 2).clamp(1, 10)
+    memory.min(cpus * 2 / 3).clamp(1, 16)
 }
 
 pub(super) fn warm() -> io::Result<()> {

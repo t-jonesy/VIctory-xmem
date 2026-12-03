@@ -322,6 +322,11 @@ fn in_place_alone(kind: u32) -> bool {
 fn in_place_indirect(arguments: u64, kind: u32) {
     IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
     IN_PLACE_INDIRECT[1].fetch_add(u64::from(true), Ordering::Relaxed);
+    // The range histogram only feeds this module's INFO report. In normal
+    // play several recording threads can hit this lock thousands of times per frame.
+    if !tracing::event_enabled!(tracing::Level::INFO) {
+        return;
+    }
     let slot = match kind {
         2 => 1,
         10 => 2,
@@ -1243,6 +1248,11 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            // A drawn target of a kind copied back goes to title memory as
+            // one a shader writes through unordered access does
+            // ([`crate::texback`]): the phone camera's photo is drawn, and
+            // the title's CPU encodes it from memory (it stored zeros).
+            list.render_target_written(record.resource);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
