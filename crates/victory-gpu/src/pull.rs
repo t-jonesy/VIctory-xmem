@@ -47,8 +47,9 @@ pub(crate) static PULLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// by the processor, as before).
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_PULL").is_none_or(|v| v != "0"))
-        && !OFF.load(Ordering::Relaxed)
+    crate::live::CARD_PULL.on(|| {
+        *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_PULL").is_none_or(|v| v != "0"))
+    }) && !OFF.load(Ordering::Relaxed)
 }
 
 /// A copy queue of our own, beside the host's: a copy waits for nothing the
