@@ -3781,9 +3781,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     key[1] = 0;
     key[13] = 0;
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(Placed::retain(r as This));
+    let known = || {
+        PLACED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(address, *desc))
+            .map(|&r| Placed::retain(r as This))
+    };
+    if let Some(found) = known() {
+        return Some(found);
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3794,11 +3800,23 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     if address == 0 {
         return None;
     }
+    // The resource is made outside the table's lock: the list threads look
+    // up textures in it all the time, and while one was made under it they
+    // all waited (a timeline of a busy scene: ~40% of the list calls of
+    // 5 ms or more was waiting, most of it for this lock). Those that make
+    // one take turns by `MAKING` and look again under it, so no texture is
+    // made twice (a twin would take the first one's place in `TARGETS_AT`).
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = known() {
+        return Some(found);
+    }
     let backing = Backing::Viewed(address as *mut u8);
     let made = hand_out_at(d, backing, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
     if made != S_OK {
         return None;
     }
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
