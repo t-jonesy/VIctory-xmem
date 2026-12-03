@@ -2275,6 +2275,53 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // (`VICTORY_HW_RT=1`, only there in a
+                        // translation): the host structure of the console
+                        // structure whose address is in the descriptor the
+                        // title's table holds there (the empty one, counted,
+                        // if none was built). (Port of VIctory-NVIDIA PR #3706.)
+                        let source = t.ray_queries.tlas_srvs.iter().find(|&&(s, _, _)| s == slot);
+                        let console_va =
+                            source.map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        // (Diagnostics, logged once per missed address: the
+                        // program, and the descriptor the address came from.)
+                        let describe = || {
+                            let view = source.and_then(|&(_, table, dword)| {
+                                match self.roots_ref(compute).get(usize::from(table)) {
+                                    Some(&Root::Table(at)) => crate::descriptor::view(at + u64::from(dword) * 4),
+                                    _ => None,
+                                }
+                            });
+                            format!(
+                                "program {} slot {slot} source (table, dword) {:?} view {view:?}",
+                                stage.shader.hash,
+                                source.map(|&(_, table, dword)| (table, dword)),
+                            )
+                        };
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va, describe);
+                        if gpu == 0 {
+                            once!(
+                                slot,
+                                "a lifted ray query, but no hardware ray tracing on the card (no DXR 1.1): its \
+                                 dispatches are dropped; run without VICTORY_HW_RT=1"
+                            );
+                            return false;
+                        }
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
+                        }
+                        continue;
+                    }
                     let tabled = srv;
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -4359,6 +4406,8 @@ impl State {
         use crate::host::rtstamps::Kind;
         if crate::pipeline::is_builder(self.pipeline as This) {
             Kind::Builder
+        } else if p.stages.iter().any(|s| s.translated().ray_queries.lifted() > 0) {
+            Kind::Lifted
         } else if p.stages.iter().any(|s| {
             s.translated()
                 .host
@@ -4471,12 +4520,17 @@ impl State {
                 };
             }
         }
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().ray_queries);
+        }
         #[cfg(feature = "diagnostics")]
         let probed = self.probe_before(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
         #[cfg(feature = "diagnostics")]
-        let stamp = crate::host::rtstamps::before(&list.list);
+        let stamp = crate::host::rtstamps::before(&list.list, || self.stamp_kind(p));
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
@@ -5867,6 +5921,14 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // (The title's traversal programs run indirect too: counted as a
+        // direct dispatch is.)
+        if kind == DISPATCH
+            && crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().ray_queries);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(
@@ -5882,7 +5944,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH {
-            crate::host::rtstamps::before(&list.list)
+            crate::host::rtstamps::before(&list.list, || self.stamp_kind(p))
         } else {
             None
         };

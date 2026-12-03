@@ -165,6 +165,56 @@ pub(crate) fn with_state(
     crate::copystat::recorded(started);
 }
 
+/// Work of ours at a place in a title list (the hardware ray-tracing
+/// structure operations, [`record_hwrt`]): it is given the host list there
+/// and says whether it recorded into it; if it did, the title's pipeline
+/// and roots are set again before its next draw or dispatch. (After
+/// VIctory-NVIDIA PR #3706, as ported by MJ26 365fad515.)
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+
+/// Runs `work` at this place of title list `this`: now, or, with thin
+/// lists, when the list's calls are translated (in their order), without
+/// waiting for them. False if the list records nowhere.
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let work = match thin::put_external(this, work) {
+        Ok(()) => return true,
+        Err(work) => work,
+    };
+    if host_list(this).is_none() {
+        return false;
+    }
+    run_external(this, work);
+    true
+}
+
+/// [`external`]'s work on the list that records `this`'s calls.
+#[cfg(windows)]
+fn run_external(this: This, work: External) {
+    with_state(this, |host, state| {
+        if work(host) {
+            state.external_compute();
+        }
+    });
+}
+
+/// A hardware ray-tracing structure operation (`VICTORY_HW_RT=1`,
+/// [`crate::hwrt`]) at this place of title list `this`, after the title's
+/// own builder recorded the same request there ([`external`] work).
+#[cfg(windows)]
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    if !external(this, Box::new(move |host| crate::hwrt::execute_op(host, op))) {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!("hwrt: a structure operation on a list that records nowhere is dropped (a bug)");
+        }
+    }
+}
+
 /// The host list behind a title list, if there is a host GPU.
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
