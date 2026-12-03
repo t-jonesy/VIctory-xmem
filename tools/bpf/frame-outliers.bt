@@ -1,52 +1,89 @@
 // frame-outliers.bt: per-frame (present to present) report of what the game,
 // its threads and its GPU jobs did, to explain the rare slow frames behind the
-// 1% lows.  Run it through frame-outliers.sh, which finds the game and splits
-// the output; by hand:
+// 1% lows.  This file is a TEMPLATE: frame-outliers.sh picks the sections that
+// work on the running kernel (lines between "//#if NAME" and "//#endif" are
+// kept only when NAME is enabled), fills in the Mesa library path and runs it.
+// To get a runnable script for use by hand:
 //
-//   sudo bpftrace frame-outliers.bt GAME_TGID FACTOR_PCT ABS_US STACKS
+//   tools/bpf/frame-outliers.sh --print-script [--pid PID] > fo.bt
+//   sudo bpftrace fo.bt GAME_TGID FACTOR_PCT ABS_US STACKS PP_FRAMES BIG_MB FEAT
 //     GAME_TGID   tgid of the game process (comm "main" with victory-* threads)
 //     FACTOR_PCT  slow if interval > FACTOR_PCT/100 x rolling median (e.g. 160)
 //     ABS_US      ... or if interval > ABS_US microseconds (e.g. 45000)
 //     STACKS      1 = keep a short kernel stack at each key-thread switch-out
 //                 so a slow frame shows where its longest sleep was; 0 = off
+//     PP_FRAMES   a BO moved out of VRAM and back (or back and out again)
+//                 within this many frames counts as a ping-pong (e.g. 30)
+//     BIG_MB      a frame whose evictions (all processes) exceed this many MiB
+//                 gets a "big-evict" event and big_evict=1 (e.g. 256)
+//     FEAT        feature mask written to the CSV (1 typed, 2 VA tracepoints)
+//
+// Sections:
+//   TYPED  gpu_scheduler / amdgpu functions through fentry (BTF types): job
+//          push (drm_sched_entity_push_job), run (amdgpu_job_run), done
+//          (drm_sched_fence_finished), dependencies (raw tracepoint
+//          drm_sched_job_add_dep with the job and fence pointers) and BO moves
+//          (amdgpu_bo_move_notify).  Gives the ring by scheduler pointer, the
+//          kernel's own submit timestamp (job->submit_ts), ring credits
+//          (sched->credit_count / credit_limit, job->credits), whether a
+//          dependency fence had already signaled, and the BO's owner (its VM's
+//          task) for moves.
+//   TEXT   the same from the format tracepoints (gpu_scheduler:drm_sched_job_*,
+//          amdgpu:amdgpu_bo_move) for kernels where TYPED doesn't load: ring by
+//          name, queue time taken at the queue tracepoint, ring empty =
+//          hw_job_count <= 1, moves counted in game threads only (owner = mover).
+//   VA     amdgpu:amdgpu_gem_va2 / amdgpu_gem_va_legacy / amdgpu_vm_unmap_sync
+//          (only on the VA2 test kernel, linux-cachyos-rc-vabind).
+//   RADV   uprobes on radv_queue_submit (off when testing with FO_FRAME_FUNC
+//          against a process without our Mesa).
 //
 // Output: "F,"-prefixed CSV line per frame (header "F,frame,...") and, for
 // slow frames, a human-readable block (other lines).
 //
 // How the game's GPU work is told apart from other processes' (the streaming
 // host makes most of the system's amdgpu events):
-//  * a scheduler job is the game's if it is pushed (gpu_scheduler:
-//    drm_sched_job_queue) from a game thread (CS ioctl, GEM_VA ioctl, BO
-//    create/validate), or if it is a page-table update job of the game's VM
-//    (amdgpu_vm_sdma_prepare/commit with vm->task_info->tgid == game, wherever
-//    it runs).  The job's finished fence (context, seqno) is remembered until
-//    drm_sched_job_done.
+//  * a scheduler job is the game's if it is pushed from a game thread (CS
+//    ioctl, GEM_VA ioctl, BO create/validate), or if it is a page-table update
+//    job of the game's VM (amdgpu_vm_sdma_prepare/commit with
+//    vm->task_info->tgid == game, wherever it runs).  The job's finished fence
+//    (context, seqno) is remembered until the job is done.
 //  * kinds: 1 gfx ring, 2 compute ring, 3 PT = page-table update of the game
 //    VM (SDMA), 4 TTM = other SDMA job pushed by a game thread (buffer
-//    clear/move), 5 other ring.
-//  * dependencies (drm_sched_job_add_dep, added by the pushing thread just
-//    before the push, so kept per thread until it pushes) are classed by the
+//    clear/move), 5 other ring.  A PT job pushed inside amdgpu_vm_clear_freed
+//    right after amdgpu_vm_unmap_sync (VA section) is also tagged with how the
+//    unmap was synchronized: implicit (waits for all the VM's work) or
+//    explicit (waits only for the syncobjs userspace passed).
+//  * dependencies (drm_sched_job_add_dep, emitted when the job is pushed, after
+//    its fence is armed) are attributed to that job and classed by the
 //    dependency fence: an in-flight game PT/TTM job, an in-flight game
-//    gfx/compute job, or other (another process's, or already signaled).
-//    A PT job with a dependency on in-flight game gfx/compute work is
-//    "clear-like" (amdgpu_vm_clear_freed after an unmap/replace).
+//    gfx/compute job, or other (TYPED splits "other" into already signaled
+//    and another process's/unknown fence still pending).  A PT job with a
+//    dependency on in-flight game gfx/compute work is "clear-like" (an
+//    implicit unmap/replace waiting for the GPU).
 //  * VM flushes and pipe syncs are tied to the job the scheduler thread is
 //    running (they are emitted inside run_job).
 //  * PTE updates are the game VM's (amdgpu_vm_update_ptes pid field); bo
-//    map/unmap/move, ioctls and page faults are counted in game threads.
-//  * gfx ring idle: a job runs with hw_job_count 1 (the ring was empty) ->
-//    gap since the ring's previous done, clipped to the frame start.  The job
-//    that ends the gap names the cause: pt-gated (a game job that waited on a
-//    game PT/TTM job finishing in the gap), cpu-late (a game job pushed after
-//    the ring drained), dep-wait (a game job queued before the gap that waited
-//    on something else), foreign (another process's job ended the gap).
+//    map/unmap, ioctls and page faults are counted in game threads.
+//  * gfx ring idle: a job starts on an empty ring (TYPED: credit_count ==
+//    job credits; TEXT: hw_job_count <= 1) -> gap since the ring's previous
+//    done, clipped to the frame start.  The job that ends the gap names the
+//    cause: pt-gated (a game job that waited on a game PT/TTM job finishing in
+//    the gap), cpu-late (a game job pushed after the ring drained), dep-wait
+//    (a game job queued before the gap that waited on something else),
+//    foreign (another process's job ended the gap).
+//  * BO moves (amdgpu_bo_move_notify): allocations (no old placement) and
+//    releases (TYPED: bo deleted / refcount 0) are not moves.  evict = out of
+//    VRAM, restore = into VRAM, other = the rest (GTT<->system).  TYPED counts
+//    the game's BOs (owner VM's tgid) wherever the move runs, plus other
+//    processes' BOs; TEXT only sees moves made by game threads.
 //
 // Job "exec" is done - max(run, previous done on the same ring): the job's GPU
 // time, as a ring runs its jobs in order.  Job "wait" is run - push
 // (queued -> handed to the ring): dependency waits, VMID waits and the
-// hw_submission credit limit together.  "PT-gated" starts: jobs with a PT/TTM
-// dependency whose wait ended after a game PT/TTM job finished (wait counted
-// up to that done).
+// hw_submission credit limit together.  "PT-gated" starts: game gfx/compute
+// jobs with a game PT/TTM dependency whose wait ended after such a job
+// finished (wait counted up to that done), split by the class of the PT job
+// that finished last (implicit unmap / explicit unmap / other).
 //
 // Per-frame counters live in @f[index] (one map, so a program stays under the
 // 64-maps-per-program limit):
@@ -56,11 +93,22 @@
 //   70-71 gfx/comp job wait ns/max   72-74 deps PT/game/other   75 PT clear-like
 //   76-78 PT-gated n/ns/max   80-82 gfx idle ns/n/max   90+c gfx idle by cause
 //   100-101 VM flush all/gfx   102 pipe sync   103-104 PTE updates/ptes
-//   105-107 bo map/unmap/unmapped pages   108-109 TTM moves n/bytes
-//   110 user page faults   120+s on-CPU ns, 130+s off-CPU ns, 140+s run-queue
-//   max ns (s = slot)   150-152 longest key-thread sleep ns/tid/end time
-//   153-154 longest run-queue wait ns/cpu   155 involuntary switches
-//   156 switch-ins on CCD1   157 migrations
+//   105-107 bo map/unmap/unmapped pages   108-109 BO moves by game threads
+//   n/bytes (incl. allocations)   110 user page faults   120+s on-CPU ns,
+//   130+s off-CPU ns, 140+s run-queue max ns (s = slot)   150-152 longest
+//   key-thread sleep ns/tid/end time   153-154 longest run-queue wait ns/cpu
+//   155 involuntary switches   156 switch-ins on CCD1   157 migrations
+//   160 game gfx jobs ahead in the ring at start (sum)  161 credit-gated
+//   starts  162-163 other deps signaled/pending  164 game jobs done with error
+//   170-179 VA2 calls/map/unmap/replace/clear/prt/explicit-unmap calls/ns/max
+//   ns/errors   180-183 legacy GEM_VA map/unmap/clear/replace  184-185 ns/max
+//   186-187 implicit unmaps n/pages  188-189 explicit unmaps n/pages
+//   190 implicit-unmap deps  191 delayed unmaps  192-193 PT jobs of implicit/
+//   explicit unmaps  194-197 PT-gated implicit n/ns, explicit n/ns
+//   200-205 game BO evict/restore/other n/bytes  206-211 other processes' BOs
+//   evict/restore/other n/bytes  212-213 game BOs evicted by other processes
+//   n/bytes  214-215 game allocations n/bytes  216-217 game ping-pong n/bytes
+//   218 others' ping-pong n  219 largest move bytes  220 big-evict frame
 // Counters are plain map updates (not atomic); a rare race can lose a count.
 
 config = { print_maps_on_exit = false }
@@ -97,17 +145,178 @@ macro addev(@ev, @evn, kind, a, b, s1, s2) {
   }
 }
 
-let @f = hash(256);           // per-frame counters, index legend below
-let @gjob = lruhash(16384);    // (ctx, seqno) -> kind, game jobs in flight
-let @gq = lruhash(16384);      // (ctx, seqno) -> queue (push) time
+// A game job is pushed: kind from the ring class c (or PT), plus the unmap
+// sync class of a PT job (1 implicit, 2 explicit) in bits 4-5.
+macro queuejob(@f, @gjob, @ptcls, fctx, fseq, c, pt) {
+  $k = pt ? 3 : (c == 3 ? 4 : (c == 4 ? 5 : c));
+  $pc = 0;
+  if (pt) {
+    $pc = @ptcls[tid];
+    if ($pc) { @f[191 + $pc] += 1; }
+  }
+  @gjob[fctx, fseq] = $k | ($pc << 4);
+  @f[20 + $k] += 1;
+}
+
+// Dependency of the job (jctx, jseq) on the fence (dctx, dseq), only if the
+// job is the game's.  sig: 1 fence already signaled, 0 pending, 2 unknown.
+// @jpt bits: 1/2/4 = depends on a game PT job of class other/implicit/explicit
+// (gfx/compute jobs), 16 = clear-like already counted (PT jobs).
+macro depacct(@f, @gjob, @jpt, @ev, @evn, jctx, jseq, dctx, dseq, sig) {
+  $jv = @gjob[jctx, jseq];
+  if ($jv != 0) {
+    $dv = @gjob[dctx, dseq];
+    if ($dv == 0) { $dv = @gjob[dctx + 1, dseq]; }   // scheduled fence of a job
+    $jk = $jv & 15;
+    $dk = $dv & 15;
+    if ($dk == 3 || $dk == 4) {
+      @f[72] += 1;
+      if ($jk <= 2) { @jpt[jctx, jseq] |= 1 << ($dv >> 4); }
+    } else if ($dk != 0) {
+      @f[73] += 1;
+      if ($jk == 3 && (@jpt[jctx, jseq] & 16) == 0) {
+        @jpt[jctx, jseq] |= 16;
+        @f[75] += 1;
+        addev(@ev, @evn, "pt-waits-gpu", $jv >> 4, $dk, comm, "");
+      }
+    } else {
+      @f[74] += 1;
+      if (sig == 1) { @f[162] += 1; } else if (sig == 0) { @f[163] += 1; }
+    }
+  }
+}
+
+// A job (any process) is handed to its ring.  jv = @gjob value (0: not the
+// game's), sub = its push time, isgfx/empty: gfx ring that had nothing in
+// flight, since0 = the ring's previous done.
+macro runjob(@f, @grun, @jpt, @ptdone, @ev, @evn, @fstart, fctx, fseq, jv, sub, isgfx, empty, since0, now) {
+  $k = jv & 15;
+  $ptdep = 0;
+  if ($k != 0 && $k <= 2) { $ptdep = @jpt[fctx, fseq] & 7; }
+
+  if (isgfx && empty) {
+    $since = since0;
+    if ($since > 0 && $since < @fstart) { $since = @fstart; }
+    if ($since > 0 && $since < now) {
+      $gap = now - $since;
+      $cause = 4;
+      if ($k) {
+        if (sub > $since) { $cause = 2; }
+        else if ($ptdep && @ptdone[3] >= $since) { $cause = 1; }
+        else { $cause = 3; }
+      }
+      @f[80] += $gap; @f[81] += 1; @f[90 + $cause] += $gap;
+      if ($gap > @f[82]) { @f[82] = $gap; }
+      if ($gap >= 300000) {
+        addev(@ev, @evn, "gfx-idle", $gap / 1000, $k,
+          $cause == 1 ? "pt-gated" : ($cause == 2 ? "cpu-late" : ($cause == 3 ? "dep-wait" : "foreign")), "");
+      }
+    }
+  }
+
+  if ($k && sub) {
+    @grun[fctx, fseq] = now;
+    $w = now - sub;
+    @f[30 + $k] += 1;
+    if ($k <= 2) {
+      @f[70] += $w;
+      if ($w > @f[71]) { @f[71] = $w; }
+      if ($w >= 2000000) { addev(@ev, @evn, "job-wait", $w / 1000, $k, $ptdep ? "pt-dep" : "", ""); }
+    }
+    if ($ptdep) {
+      delete(@jpt[fctx, fseq]);
+      // the PT class that finished last among the job's PT dependencies
+      $c = 0; $ld = (uint64)0;
+      if (($ptdep & 1) && @ptdone[0] > $ld) { $ld = @ptdone[0]; $c = 0; }
+      if (($ptdep & 2) && @ptdone[1] > $ld) { $ld = @ptdone[1]; $c = 1; }
+      if (($ptdep & 4) && @ptdone[2] > $ld) { $ld = @ptdone[2]; $c = 2; }
+      if ($ld > sub) {
+        $g = $ld - sub;
+        if ($g > $w) { $g = $w; }
+        @f[76] += 1; @f[77] += $g;
+        if ($g > @f[78]) { @f[78] = $g; }
+        if ($c == 1) { @f[194] += 1; @f[195] += $g; }
+        else if ($c == 2) { @f[196] += 1; @f[197] += $g; }
+      }
+    }
+  }
+}
+
+// A job (any process) is done; prevd = its ring's previous done.
+macro donejob(@f, @gjob, @grun, @jpt, @ptdone, @ev, @evn, fctx, fseq, prevd, now, err) {
+  $v = @gjob[fctx, fseq];
+  if ($v) {
+    delete(@gjob[fctx, fseq]);
+    $k = $v & 15;
+    $r = @grun[fctx, fseq];
+    @f[40 + $k] += 1;
+    if (err) { @f[164] += 1; }
+    if ($r) {
+      delete(@grun[fctx, fseq]);
+      $st = $r > prevd ? $r : prevd;
+      $ex = now - $st;
+      @f[50 + $k] += $ex;
+      if ($ex > @f[60 + $k]) { @f[60 + $k] = $ex; }
+      if ($ex >= 10000000 && $k <= 2) { addev(@ev, @evn, "long-job", $ex / 1000, $k, "", ""); }
+    }
+    if ($k == 3 || $k == 4) {
+      @ptdone[3] = now;
+      @ptdone[$v >> 4] = now;
+      if ($k == 3) { delete(@jpt[fctx, fseq]); }
+    }
+  }
+}
+
+// A BO move.  old < 0: allocation.  own: the BO is the game's; mine: a game
+// thread moves it.  ppwin = ping-pong window (frames), bigb = big-evict bytes.
+macro mvacct(@f, @bolast, @n, @ev, @evn, bo, old, new, size, own, mine, ppwin, bigb) {
+  if (mine) { @f[108] += 1; @f[109] += size; }
+  if (old < 0) {
+    if (mine) { @f[214] += 1; @f[215] += size; }
+  } else {
+    $dir = 3;
+    if (old == 2 && new != 2) { $dir = 1; } else if (old != 2 && new == 2) { $dir = 2; }
+    if (own) {
+      @f[198 + 2 * $dir] += 1; @f[199 + 2 * $dir] += size;
+      if ($dir == 1 && !mine) { @f[212] += 1; @f[213] += size; }
+    } else {
+      @f[204 + 2 * $dir] += 1; @f[205 + 2 * $dir] += size;
+    }
+    if (size > @f[219]) { @f[219] = size; }
+    if ($dir != 3) {
+      $fr = @n;
+      $prev = @bolast[bo];
+      if ($prev != 0 && ($prev & 3) != $dir && $fr - ($prev >> 2) <= ppwin) {
+        if (own) {
+          @f[216] += 1; @f[217] += size;
+          if (size >= 1048576) {
+            addev(@ev, @evn, "ping-pong", size / 1024, $fr - ($prev >> 2), comm, $dir == 2 ? "back-in" : "out-again");
+          }
+        } else {
+          @f[218] += 1;
+        }
+      }
+      @bolast[bo] = ($fr << 2) | $dir;
+    }
+    if (size >= 8388608 || (own && size >= 1048576)) {
+      addev(@ev, @evn, $dir == 1 ? "evict" : ($dir == 2 ? "restore" : "bo-move"), size / 1024, old * 10 + new,
+        comm, own ? "game-bo" : "other-bo");
+    }
+    if ($dir == 1 && @f[220] == 0 && @f[201] + @f[207] > bigb) {
+      @f[220] = 1;
+      addev(@ev, @evn, "big-evict", (@f[201] + @f[207]) / 1048576, @f[201] / 1048576, comm, own ? "game-bo" : "other-bo");
+    }
+  }
+}
+
+let @f = hash(256);           // per-frame counters, index legend above
+let @gjob = lruhash(16384);    // (ctx, seqno) -> kind | PT unmap class << 4, game jobs in flight
 let @grun = lruhash(16384);    // (ctx, seqno) -> run time
-let @jpt = lruhash(16384);     // (ctx, seqno) -> 1: has an in-flight PT/TTM dep
-let @pdpt = lruhash(4096);     // tid -> deps on game PT/TTM jobs, until the tid pushes the job
-let @pdg = lruhash(4096);      // tid -> deps on game gfx/compute jobs
-let @pdo = lruhash(4096);      // tid -> other deps
-let @ptnext = lruhash(4096);   // tid -> 1: the next job it pushes is a game VM page-table update
-let @ctxring = lruhash(8192);  // fence context -> ring name (all processes)
-let @ldone = hash(256);        // ring name -> last job done time (all processes)
+let @jpt = lruhash(16384);     // (ctx, seqno) -> PT dependency bits (see depacct)
+let @ptdone = hash(8);         // PT class (0 other, 1 implicit unmap, 2 explicit unmap, 3 any) -> last game PT/TTM done
+let @ptnext = lruhash(4096);   // tid -> 1: the job it pushes is a game VM page-table update
+let @ptcls = lruhash(4096);    // tid -> unmap sync class of the PT jobs it pushes now (VA)
+let @bolast = lruhash(65536);  // bo -> frame << 2 | last move direction (1 out of VRAM, 2 into VRAM)
 let @slot = lruhash(4096);     // tid -> key-thread slot
 let @tin = lruhash(4096);      // tid -> last switch-in
 let @tout = lruhash(4096);     // tid -> last switch-out
@@ -119,19 +328,36 @@ let @csin = lruhash(1024);     // tid -> ioctl / call entry times
 let @vain = lruhash(1024);
 let @crin = lruhash(1024);
 let @swin = lruhash(1024);
-let @qsin = lruhash(1024);
 let @pin = lruhash(64);
+//#if RADV
+let @qsin = lruhash(1024);
+//#endif
+//#if TYPED
+let @schedcls = lruhash(256);  // drm_gpu_scheduler * -> ring class
+let @ldone_t = lruhash(256);   // drm_gpu_scheduler * -> last job done time (all processes)
+//#endif
+//#if TEXT
+let @gq = lruhash(16384);      // (ctx, seqno) -> queue (push) time
+let @ctxring = lruhash(8192);  // fence context -> ring name (all processes)
+let @ldone = hash(256);        // ring name -> last job done time (all processes)
+//#endif
 
 BEGIN {
   @t0 = nsecs;
-  printf("# frame-outliers: game tgid %d, slow = interval > %d%% of rolling median or > %d us, stacks %d\n", $1, $2, $3, $4);
-  printf("# events: gfx-idle a=us b=kind | job-wait a=us b=kind | long-job a=exec us b=kind | rq-wait a=us b=cpu, thread, preempted by | cs-ioctl/va-ioctl a=us b=ret | ttm-move a=KiB b=placement | pt-waits-gpu a=deps on game gfx/comp b=deps on PT/TTM  (kind 1 gfx 2 comp 3 PT 4 TTM 5 other)\n");
+  printf("# frame-outliers: game tgid %d, slow = interval > %d%% of rolling median or > %d us, stacks %d, ping-pong window %d frames, big-evict > %d MiB, features %d (1 typed, 2 VA)\n",
+    $1, $2, $3, $4, $5, $6, $7);
+  printf("# events: gfx-idle a=us b=kind | job-wait a=us b=kind | long-job a=exec us b=kind | rq-wait a=us b=cpu, thread, preempted by | cs-ioctl/va-ioctl/va2-ioctl a=us b=ret | evict/restore/bo-move a=KiB b=old*10+new placement (0 sys 1 gtt 2 vram), mover, owner | ping-pong a=KiB b=frames since the opposite move | big-evict a=MiB evicted this frame b=of it game MiB | pt-waits-gpu a=unmap class b=dep kind  (kind 1 gfx 2 comp 3 PT 4 TTM 5 other)\n");
   printf("F,frame,t_ms,mono_ns,iv_us,med_us,slow,pres_us,qs_n,qs_us,qs_max_us,cs_n,cs_us,cs_max_us,cs_err,va_n,va_us,bocreate_n,bocreate_us,sw_n,sw_us,sw_max_us,");
   printf("q_gfx,r_gfx,d_gfx,ex_gfx_us,exm_gfx_us,q_comp,r_comp,d_comp,ex_comp_us,exm_comp_us,q_pt,r_pt,d_pt,ex_pt_us,exm_pt_us,q_ttm,r_ttm,d_ttm,ex_ttm_us,exm_ttm_us,q_oth,");
   printf("jw_us,jw_max_us,dep_pt,dep_game,dep_other,pt_clear,ptg_n,ptg_us,ptg_max_us,gidle_us,gidle_n,gidle_max_us,gi_pt_us,gi_cpu_us,gi_dep_us,gi_foreign_us,");
   printf("vmflush,vmflush_gfx,pipesync,pte_upd,ptes,bomap,bounmap,unmap_pages,bomove,bomove_kb,upf,");
   printf("sub_on_us,sub_off_us,sub_rq_us,rel_on_us,rel_off_us,rel_rq_us,list_on_us,list_off_us,list_rq_us,late_on_us,late_off_us,late_rq_us,vq_on_us,vq_off_us,vq_rq_us,pres_on_us,pres_off_us,pres_rq_us,");
-  printf("maxoff_us,maxoff_comm,rqmax_us,rqmax_comm,invol,ccd1_ins,migr,sub_cpu,nev\n");
+  printf("maxoff_us,maxoff_comm,rqmax_us,rqmax_comm,invol,ccd1_ins,migr,sub_cpu,nev,");
+  printf("feat,gq_ahead,cred_gated,dep_sig,dep_pend,job_err,");
+  printf("va2_n,va2_map,va2_unmap,va2_replace,va2_clear,va2_prt,va2_expl,va2_us,va2_max_us,va2_err,");
+  printf("val_map,val_unmap,val_clear,val_replace,val_us,val_max_us,");
+  printf("us_imp_n,us_imp_pages,us_exp_n,us_exp_pages,us_imp_deps,us_delayed,pt_imp,pt_exp,ptg_imp_n,ptg_imp_us,ptg_exp_n,ptg_exp_us,");
+  printf("mv_ev_n,mv_ev_kb,mv_rs_n,mv_rs_kb,mv_oth_n,mv_oth_kb,o_ev_n,o_ev_kb,o_rs_n,o_rs_kb,o_oth_n,o_oth_kb,mv_ev_byoth_n,mv_ev_byoth_kb,alloc_n,alloc_kb,pp_n,pp_kb,pp_o_n,mv_max_kb,big_evict\n");
 }
 
 // ---------------------------------------------------------------- frames --
@@ -170,8 +396,20 @@ uprobe:/games/VIctory-xmem/deps/mesa-inst/lib/libvulkan_radeon.so:wsi_common_que
       @f[121] / 1000, @f[131] / 1000, @f[141] / 1000, @f[122] / 1000, @f[132] / 1000, @f[142] / 1000,
       @f[123] / 1000, @f[133] / 1000, @f[143] / 1000, @f[124] / 1000, @f[134] / 1000, @f[144] / 1000,
       @f[125] / 1000, @f[135] / 1000, @f[145] / 1000, @f[126] / 1000, @f[136] / 1000, @f[146] / 1000);
-    printf("%d,%s,%d,%s,%d,%d,%d,%d,%d\n",
+    printf("%d,%s,%d,%s,%d,%d,%d,%d,%d,",
       @f[150] / 1000, @fs[1], @f[153] / 1000, @fs[2], @f[155], @f[156], @f[157], @sub_cpu, @evn);
+    printf("%d,%d,%d,%d,%d,%d,", $7, @f[160], @f[161], @f[162], @f[163], @f[164]);
+    printf("%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,",
+      @f[170], @f[171], @f[172], @f[173], @f[174], @f[175], @f[176], @f[177] / 1000, @f[178] / 1000, @f[179]);
+    printf("%d,%d,%d,%d,%d,%d,", @f[180], @f[181], @f[182], @f[183], @f[184] / 1000, @f[185] / 1000);
+    printf("%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,",
+      @f[186], @f[187], @f[188], @f[189], @f[190], @f[191], @f[192], @f[193],
+      @f[194], @f[195] / 1000, @f[196], @f[197] / 1000);
+    printf("%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+      @f[200], @f[201] / 1024, @f[202], @f[203] / 1024, @f[204], @f[205] / 1024,
+      @f[206], @f[207] / 1024, @f[208], @f[209] / 1024, @f[210], @f[211] / 1024,
+      @f[212], @f[213] / 1024, @f[214], @f[215] / 1024, @f[216], @f[217] / 1024, @f[218],
+      @f[219] / 1024, @f[220]);
 
     if ($slow) {
       printf("\n=== SLOW frame %d at +%d.%03d s: %d.%02d ms (median %d.%02d ms, x%d.%02d) present tid %d ===\n",
@@ -183,12 +421,24 @@ uprobe:/games/VIctory-xmem/deps/mesa-inst/lib/libvulkan_radeon.so:wsi_common_que
       printf(" gpu jobs  queued/run/done  exec us total/max:  gfx %d/%d/%d %d/%d | comp %d/%d/%d %d/%d | PT %d/%d/%d %d/%d | TTM %d/%d/%d %d/%d | other %d\n",
         @f[21], @f[31], @f[41], @f[51] / 1000, @f[61] / 1000, @f[22], @f[32], @f[42], @f[52] / 1000, @f[62] / 1000,
         @f[23], @f[33], @f[43], @f[53] / 1000, @f[63] / 1000, @f[24], @f[34], @f[44], @f[54] / 1000, @f[64] / 1000, @f[25]);
-      printf(" gfx/comp job wait (queued->run): %d us total, max %d us | deps: game PT/TTM %d, game gfx/comp %d, other %d | PT jobs waiting on in-flight game work (clear-like) %d | PT-gated starts %d: %d us (max %d)\n",
-        @f[70] / 1000, @f[71] / 1000, @f[72], @f[73], @f[74], @f[75], @f[76], @f[77] / 1000, @f[78] / 1000);
-      printf(" gfx ring idle %d us in %d gaps (max %d): pt-gated %d, cpu-late %d, dep %d, foreign %d us\n",
-        @f[80] / 1000, @f[81], @f[82] / 1000, @f[91] / 1000, @f[92] / 1000, @f[93] / 1000, @f[94] / 1000);
-      printf(" vm: flushes %d (gfx %d), pipe syncs %d, PTE updates %d (%d ptes), bo map %d, unmap %d (%d pages), TTM moves %d (%d KiB) | user page faults %d\n",
-        @f[100], @f[101], @f[102], @f[103], @f[104], @f[105], @f[106], @f[107], @f[108], @f[109] / 1024, @f[110]);
+      printf(" gfx/comp job wait (queued->run): %d us total, max %d us | deps: game PT/TTM %d, game gfx/comp %d, other %d (signaled %d, pending %d) | PT jobs waiting on in-flight game work (clear-like) %d | PT-gated starts %d: %d us (max %d)\n",
+        @f[70] / 1000, @f[71] / 1000, @f[72], @f[73], @f[74], @f[162], @f[163], @f[75], @f[76], @f[77] / 1000, @f[78] / 1000);
+      printf(" gfx ring idle %d us in %d gaps (max %d): pt-gated %d, cpu-late %d, dep %d, foreign %d us | gfx jobs ahead in ring at start %d.%02d avg, credit-gated starts %d, job errors %d\n",
+        @f[80] / 1000, @f[81], @f[82] / 1000, @f[91] / 1000, @f[92] / 1000, @f[93] / 1000, @f[94] / 1000,
+        @f[160] / (@f[31] + (@f[31] == 0)), (@f[160] * 100 / (@f[31] + (@f[31] == 0))) % 100, @f[161], @f[164]);
+      printf(" vm: flushes %d (gfx %d), pipe syncs %d, PTE updates %d (%d ptes), bo map %d, unmap %d (%d pages) | user page faults %d\n",
+        @f[100], @f[101], @f[102], @f[103], @f[104], @f[105], @f[106], @f[107], @f[110]);
+      if (($7 & 2) != 0) {
+        printf(" va: VA2 %d calls (map %d unmap %d replace %d clear %d prt %d, explicit-unmap calls %d, err %d) %d us (max %d) | legacy GEM_VA map %d unmap %d clear %d replace %d: %d us (max %d)\n",
+          @f[170], @f[171], @f[172], @f[173], @f[174], @f[175], @f[176], @f[179], @f[177] / 1000, @f[178] / 1000,
+          @f[180], @f[181], @f[182], @f[183], @f[184] / 1000, @f[185] / 1000);
+        printf(" unmap sync: implicit %d (%d pages, %d deps), explicit %d (%d pages), delayed %d | PT jobs implicit/explicit %d/%d | PT-gated starts implicit %d: %d us, explicit %d: %d us\n",
+          @f[186], @f[187], @f[190], @f[188], @f[189], @f[191], @f[192], @f[193], @f[194], @f[195] / 1000, @f[196], @f[197] / 1000);
+      }
+      printf(" bo moves (MiB): game BOs evict %d (%d), restore %d (%d), other %d (%d), evicted by other processes %d (%d) | other BOs evict %d (%d), restore %d (%d) | game allocations %d (%d) | ping-pong game %d (%d), other %d | largest %d KiB%s\n",
+        @f[200], @f[201] / 1048576, @f[202], @f[203] / 1048576, @f[204], @f[205] / 1048576, @f[212], @f[213] / 1048576,
+        @f[206], @f[207] / 1048576, @f[208], @f[209] / 1048576, @f[214], @f[215] / 1048576,
+        @f[216], @f[217] / 1048576, @f[218], @f[219] / 1024, @f[220] ? " BIG EVICTION" : "");
       printf(" threads on/off/rq-max us: submit %d/%d/%d relay %d/%d/%d list %d/%d/%d late-wait %d/%d/%d vkd3d_queue %d/%d/%d present %d/%d/%d\n",
         @f[121] / 1000, @f[131] / 1000, @f[141] / 1000, @f[122] / 1000, @f[132] / 1000, @f[142] / 1000,
         @f[123] / 1000, @f[133] / 1000, @f[143] / 1000, @f[124] / 1000, @f[134] / 1000, @f[144] / 1000,
@@ -219,7 +469,7 @@ uprobe:/games/VIctory-xmem/deps/mesa-inst/lib/libvulkan_radeon.so:wsi_common_que
   }
 
   // reset the frame accumulators
-  for ($i : 0..160) { @f[$i] = (uint64)0; }
+  for ($i : 0..221) { @f[$i] = (uint64)0; }
   @fs[1] = ""; @fs[2] = ""; @fs[3] = "";
   @evn = 0;
   @fstart = $now;
@@ -231,6 +481,7 @@ uretprobe:/games/VIctory-xmem/deps/mesa-inst/lib/libvulkan_radeon.so:wsi_common_
   if ($s) { @pres_dur = nsecs - $s; }
 }
 
+//#if RADV
 uprobe:/games/VIctory-xmem/deps/mesa-inst/lib/libvulkan_radeon.so:radv_queue_submit /pid == $1/
 {
   @qsin[tid] = nsecs;
@@ -245,6 +496,7 @@ uretprobe:/games/VIctory-xmem/deps/mesa-inst/lib/libvulkan_radeon.so:radv_queue_
     if ($d > @f[3]) { @f[3] = $d; }
   }
 }
+//#endif
 
 // ---------------------------------------------------- game ioctls (CPU) --
 
@@ -311,43 +563,102 @@ fexit:amdgpu:amdgpu_vm_sdma_commit
   delete(@ptnext[tid]);
 }
 
-// Dependencies are added by the pushing thread just before it pushes the job
-// (the job's fence may not be armed yet), so they are kept per thread.
-tracepoint:gpu_scheduler:drm_sched_job_add_dep
+//#if TYPED
+// Push: the job is armed (fence known); ring by scheduler pointer.  (The ring
+// name is read as $j->sched->name: through a "$s = $j->sched" variable,
+// bpftrace 0.27 fails to resolve the field once the script has many probes.)
+fentry:gpu_sched:drm_sched_entity_push_job
 /pid == $1 || @ptnext[tid]/
 {
-  $k = @gjob[args.ctx, args.seqno];
-  if ($k == 0) { $k = @gjob[args.ctx + 1, args.seqno]; }   // scheduled fence of a job
-  if ($k == 3 || $k == 4) { @pdpt[tid] += 1; }
-  else if ($k != 0) { @pdg[tid] += 1; }
-  else { @pdo[tid] += 1; }
+  $j = args.sched_job;
+  $s = $j->sched;
+  $sc = (uint64)$s;
+  $cls = @schedcls[$sc];
+  if ($cls == 0) { $cls = ringcls(str($j->sched->name, 8)); @schedcls[$sc] = $cls; }
+  $sf = $j->s_fence;
+  queuejob(@f, @gjob, @ptcls, $sf->finished.context, $sf->finished.seqno, $cls, @ptnext[tid]);
 }
 
+// Dependencies, emitted in push_job (after the job's fence is armed), with
+// the job and fence pointers: the dependency's signaled state is known.
+rawtracepoint:gpu_sched:drm_sched_job_add_dep
+/pid == $1 || @ptnext[tid]/
+{
+  $j = args.sched_job;
+  $d = args.fence;
+  if ($j != 0 && $d != 0) {
+    $sf = $j->s_fence;
+    depacct(@f, @gjob, @jpt, @ev, @evn, $sf->finished.context, $sf->finished.seqno, $d->context, $d->seqno, $d->flags & 1);
+  }
+}
+
+// Run (scheduler thread, any process): the kernel's submit timestamp and the
+// ring's credits (credit_count already includes this job).
+fentry:amdgpu:amdgpu_job_run
+{
+  $now = nsecs;
+  $j = args.sched_job;
+  $s = $j->sched;
+  $sc = (uint64)$s;
+  $cls = @schedcls[$sc];
+  if ($cls == 0) { $cls = ringcls(str($j->sched->name, 8)); @schedcls[$sc] = $cls; }
+  $sf = $j->s_fence;
+  $ctx = $sf->finished.context;
+  $seq = $sf->finished.seqno;
+  $v = @gjob[$ctx, $seq];
+  @curg[tid] = $v & 15;
+  $cr = (int64)$j->credits;
+  $ahead = (int64)$s->credit_count.counter - $cr;
+  $prevd = @ldone_t[$sc];
+  if (($v & 15) == 1) {
+    @f[160] += $ahead;
+    // ring full again with this job, started right after a job finished: it waited for a credit
+    if ($ahead + $cr >= (int64)$s->credit_limit && $prevd > 0 && $now - $prevd < 100000) { @f[161] += 1; }
+  }
+  $sub = (uint64)0;
+  if ($v) { $sub = (uint64)$j->submit_ts; }
+  runjob(@f, @grun, @jpt, @ptdone, @ev, @evn, @fstart, $ctx, $seq, $v, $sub, $cls == 1, $ahead <= 0, $prevd, $now);
+}
+
+// Done (any process): the finished fence is signaled; -ESRCH = killed, never ran.
+fentry:gpu_sched:drm_sched_fence_finished
+{
+  $now = nsecs;
+  $sf = args.fence;
+  $sc = (uint64)$sf->sched;
+  $prevd = @ldone_t[$sc];
+  if (args.result != -3) { @ldone_t[$sc] = $now; }
+  donejob(@f, @gjob, @grun, @jpt, @ptdone, @ev, @evn, $sf->finished.context, $sf->finished.seqno, $prevd, $now, args.result != 0);
+}
+
+// BO moves, owner by the BO's VM (its most recently added one).
+fentry:amdgpu:amdgpu_bo_move_notify
+{
+  $b = args.bo;
+  if ($b->deleted || $b->kref.refcount.refs.counter == 0) { return; }   // release, not a move
+  $o = $b->resource;
+  $old = $o != 0 ? (int64)$o->mem_type : -1;
+  $abo = (struct amdgpu_bo *)((uint64)$b - offsetof(struct amdgpu_bo, tbo));
+  $vb = $abo->vm_bo;
+  $own = $vb != 0 ? ($vb->vm->task_info->tgid == $1) : (pid == $1);
+  mvacct(@f, @bolast, @n, @ev, @evn, (uint64)$b, $old, (int64)args.new_mem->mem_type, $b->base.size,
+    $own, pid == $1, $5, $6 * 1048576);
+}
+//#endif
+
+//#if TEXT
 tracepoint:gpu_scheduler:drm_sched_job_queue
 /pid == $1 || @ptnext[tid]/
 {
-  $now = nsecs;
-  $pt = @ptnext[tid];
-  $c = ringcls(str(args.name, 8));
-  $k = $pt ? 3 : ($c == 3 ? 4 : ($c == 4 ? 5 : $c));
-  $ctx = args.fence_context;
-  $seq = args.fence_seqno;
-  @gjob[$ctx, $seq] = $k;
-  @gq[$ctx, $seq] = $now;
-  @f[20 + $k] += 1;
-  $np = @pdpt[tid]; $ng = @pdg[tid]; $no = @pdo[tid];
-  if ($np + $ng + $no > 0) {
-    @f[72] += $np; @f[73] += $ng; @f[74] += $no;
-    delete(@pdpt[tid]); delete(@pdg[tid]); delete(@pdo[tid]);
-    if ($np) { @jpt[$ctx, $seq] = 1; }
-  }
-  if ($pt) {
-    delete(@ptnext[tid]);
-    if ($ng) {
-      @f[75] += 1;
-      addev(@ev, @evn, "pt-waits-gpu", $ng, $np, comm, "");
-    }
-  }
+  queuejob(@f, @gjob, @ptcls, args.fence_context, args.fence_seqno, ringcls(str(args.name, 8)), @ptnext[tid]);
+  @gq[args.fence_context, args.fence_seqno] = nsecs;
+}
+
+// Emitted in push_job right after the queue tracepoint of the same job.
+tracepoint:gpu_scheduler:drm_sched_job_add_dep
+/pid == $1 || @ptnext[tid]/
+{
+  depacct(@f, @gjob, @jpt, @ev, @evn, args.fence_context, args.fence_seqno, args.ctx, args.seqno, 2);
 }
 
 tracepoint:gpu_scheduler:drm_sched_job_run
@@ -357,80 +668,76 @@ tracepoint:gpu_scheduler:drm_sched_job_run
   $ctx = args.fence_context;
   $seq = args.fence_seqno;
   if (@ctxring[$ctx] != $nm) { @ctxring[$ctx] = $nm; }
-  $k = @gjob[$ctx, $seq];
-  @curg[tid] = $k;
-  $sub = @gq[$ctx, $seq];
-  $ptdep = 0;
-  if ($k) { $ptdep = @jpt[$ctx, $seq]; }
-
-  // gfx ring was empty before this job (hw_job_count includes it): idle gap
-  if (args.hw_job_count <= 1 && strncmp($nm, "gfx", 3) == 0) {
-    $since = @ldone[$nm];
-    if ($since > 0 && $since < @fstart) { $since = @fstart; }
-    if ($since > 0 && $since < $now) {
-      $gap = $now - $since;
-      $cause = 4;
-      if ($k) {
-        if ($sub > $since) { $cause = 2; }
-        else if ($ptdep && @last_gsdma_done >= $since) { $cause = 1; }
-        else { $cause = 3; }
-      }
-      @f[80] += $gap; @f[81] += 1; @f[90 + $cause] += $gap;
-      if ($gap > @f[82]) { @f[82] = $gap; }
-      if ($gap >= 300000) {
-        addev(@ev, @evn, "gfx-idle", $gap / 1000, $k,
-          $cause == 1 ? "pt-gated" : ($cause == 2 ? "cpu-late" : ($cause == 3 ? "dep-wait" : "foreign")), "");
-      }
-    }
-  }
-
-  if ($k && $sub) {
-    @grun[$ctx, $seq] = $now;
+  $v = @gjob[$ctx, $seq];
+  @curg[tid] = $v & 15;
+  $sub = (uint64)0;
+  if ($v) {
+    $sub = @gq[$ctx, $seq];
     delete(@gq[$ctx, $seq]);
-    $w = $now - $sub;
-    @f[30 + $k] += 1;
-    if ($k <= 2) {
-      @f[70] += $w;
-      if ($w > @f[71]) { @f[71] = $w; }
-      if ($w >= 2000000) { addev(@ev, @evn, "job-wait", $w / 1000, $k, $ptdep ? "pt-dep" : "", ""); }
-    }
-    if ($ptdep) {
-      delete(@jpt[$ctx, $seq]);
-      $ld = @last_gsdma_done;
-      if ($ld > $sub) {
-        $g = $ld - $sub;
-        if ($g > $w) { $g = $w; }
-        @f[76] += 1; @f[77] += $g;
-        if ($g > @f[78]) { @f[78] = $g; }
-      }
-    }
   }
+  runjob(@f, @grun, @jpt, @ptdone, @ev, @evn, @fstart, $ctx, $seq, $v, $sub,
+    strncmp($nm, "gfx", 3) == 0, args.hw_job_count <= 1, @ldone[$nm], $now);
 }
 
 tracepoint:gpu_scheduler:drm_sched_job_done
 {
   $now = nsecs;
-  $ctx = args.fence_context;
-  $seq = args.fence_seqno;
-  $nm = @ctxring[$ctx];
+  $nm = @ctxring[args.fence_context];
   $prevd = @ldone[$nm];
   @ldone[$nm] = $now;
-  $k = @gjob[$ctx, $seq];
-  if ($k) {
-    delete(@gjob[$ctx, $seq]);
-    $r = @grun[$ctx, $seq];
-    @f[40 + $k] += 1;
-    if ($r) {
-      delete(@grun[$ctx, $seq]);
-      $st = $r > $prevd ? $r : $prevd;
-      $ex = $now - $st;
-      @f[50 + $k] += $ex;
-      if ($ex > @f[60 + $k]) { @f[60 + $k] = $ex; }
-      if ($ex >= 10000000 && $k <= 2) { addev(@ev, @evn, "long-job", $ex / 1000, $k, "", ""); }
-    }
-    if ($k == 3 || $k == 4) { @last_gsdma_done = $now; }
-  }
+  donejob(@f, @gjob, @grun, @jpt, @ptdone, @ev, @evn, args.fence_context, args.fence_seqno, $prevd, $now, 0);
 }
+
+tracepoint:amdgpu:amdgpu_bo_move /pid == $1/
+{
+  $old = args.old_placement == 0xffffffff ? -1 : (int64)args.old_placement;
+  mvacct(@f, @bolast, @n, @ev, @evn, (uint64)args.bo, $old, (int64)args.new_placement, args.bo_size,
+    1, 1, $5, $6 * 1048576);
+}
+//#endif
+
+//#if VA
+// Explicit-sync VA experiment (VA2 kernel): per call accounting, and the
+// unmap sync class for the PT jobs amdgpu_vm_clear_freed pushes next.
+tracepoint:amdgpu:amdgpu_vm_unmap_sync /args.pid == $1/
+{
+  if (args.explicit_sync) {
+    @f[188] += 1; @f[189] += args.pages;
+    @ptcls[tid] = 2;
+  } else {
+    @f[186] += 1; @f[187] += args.pages; @f[190] += args.n_fences;
+    @ptcls[tid] = 1;
+  }
+  if (args.delayed) { @f[191] += 1; }
+}
+
+fexit:amdgpu:amdgpu_vm_clear_freed /pid == $1/
+{
+  delete(@ptcls[tid]);
+}
+
+tracepoint:amdgpu:amdgpu_gem_va2 /args.pid == $1/
+{
+  @f[170] += 1;
+  @f[171] += args.n_map; @f[172] += args.n_unmap; @f[173] += args.n_replace;
+  @f[174] += args.n_clear; @f[175] += args.n_prt;
+  if (args.flags & 2) { @f[176] += 1; }
+  $d = args.duration_ns;
+  @f[177] += $d;
+  if ($d > @f[178]) { @f[178] = $d; }
+  if (args.ret != 0) { @f[179] += 1; }
+  if ($d >= 1000000) { addev(@ev, @evn, "va2-ioctl", $d / 1000, args.ret, comm, (args.flags & 2) ? "explicit-unmap" : ""); }
+}
+
+tracepoint:amdgpu:amdgpu_gem_va_legacy /args.pid == $1/
+{
+  $op = args.op;
+  if ($op >= 1 && $op <= 4) { @f[179 + $op] += 1; }   // 1 map, 2 unmap, 3 clear, 4 replace
+  $d = args.duration_ns;
+  @f[184] += $d;
+  if ($d > @f[185]) { @f[185] = $d; }
+}
+//#endif
 
 // VM flushes and pipe syncs are emitted while the scheduler thread runs a job.
 tracepoint:amdgpu:amdgpu_vm_flush
@@ -459,13 +766,6 @@ tracepoint:amdgpu:amdgpu_vm_bo_unmap /pid == $1/
 {
   @f[106] += 1;
   @f[107] += args.last - args.start + 1;
-}
-
-tracepoint:amdgpu:amdgpu_bo_move /pid == $1/
-{
-  $b = args.bo_size;
-  @f[108] += 1; @f[109] += $b;
-  if ($b >= 1048576) { addev(@ev, @evn, "ttm-move", $b / 1024, args.new_placement, comm, ""); }
 }
 
 // ------------------------------------------------- game threads (CPU) --
