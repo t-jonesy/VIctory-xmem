@@ -1414,26 +1414,32 @@ fn pack_pick(due: Vec<(u64, u64, u64)>, budget: u64, most: usize) -> Vec<u64> {
 //   report then tells the BLASes by when an instance last named them.
 // - `VICTORY_HW_RT_EVICT_MB=<n>` (and the record): at a card point with
 //   host structures taking more than `n` MB of the card (their blocks whole,
-//   [`structures_on_card`]), the BLASes no instance named,
-//   no tapped call wrote or read, and that were not made, for
-//   `VICTORY_HW_RT_EVICT_IDLE_S` (30 s) are dropped from the ledger and the
-//   tap's map, those idle longest first, down to nine tenths of `n`
-//   ([`evict_pick`]). `VICTORY_HW_RT_EVICT_PRESSURE=1`: also while the card's
-//   memory in use is past `crate::resource::room_cap_percent` of its
-//   budget, [`EVICT_PRESSURE_BYTES`] a card point.
+//   [`structures_on_card`], less what is held), the BLASes no instance
+//   named, no tapped call wrote or read, and that were not made, for
+//   `VICTORY_HW_RT_EVICT_IDLE_S` (30 s) of the RT clock ([`RtClock`]: it
+//   stands while no TLAS is built, in menus and loading) are evicted, those
+//   idle longest first, down to nine tenths of `n` ([`evict_pick`]).
+//   `VICTORY_HW_RT_EVICT_PRESSURE=1`: also while the card is pressed
+//   ([`card_pressed`]: amdgpu's fdinfo, the memory asked for near all the
+//   card has or pushed out to the PC's), up to [`EVICT_PRESSURE_BYTES`] held
+//   at once.
+// - An evicted BLAS leaves the ledger and the tap's map but is held for
+//   `VICTORY_HW_RT_EVICT_HOLD_S` (15 s of the RT clock): named again
+//   meanwhile (the remap's ring of misses), it is put back at the next card
+//   point, its instances missing a second or two. Then its bytes go.
 //
-// A BLAS dropped so that the title names again gets no host one: its
-// instances are left out of the walk (address and mask 0, as for a BLAS
-// never built), counted on the losses line, and each such BLAS doubles the
-// idle time asked from then on (sixteen times at most). The layer under us
-// can neither keep a structure in the PC's memory nor serialise one, so
-// there is no way back but the title's own next build there.
+// A BLAS named again after its bytes went gets no host one: its instances
+// are left out of the walk (address and mask 0, as for a BLAS never built),
+// counted on the losses line, and every 16 such double the idle time asked
+// (four times at most). The layer under us can neither keep a structure in
+// the PC's memory nor serialise one, so there is no way back but the
+// title's own next build there.
 //
-// Kept: a BLAS whose last stamp is that of a TLAS given to a lifted
-// dispatch in the last 2 s, as that TLAS was last built (one built once
-// and used on does not stamp what it names again). A TLAS already built
-// never loses a BLAS: its build holds the bytes of all it may name; only
-// its next build would miss one gone.
+// Kept: a BLAS whose last stamp is that of a TLAS in use (given to a lifted
+// dispatch or a descriptor in the last 2 s), as that TLAS was last built
+// (one built once and used on does not stamp what it names again). A TLAS
+// already built never loses a BLAS: its build holds the bytes of all it may
+// name; only its next build would miss one gone.
 
 /// `VICTORY_HW_RT_USAGE=1`, or any eviction switch: the card's record of
 /// when a TLAS's instances last named each BLAS.
@@ -1479,15 +1485,80 @@ fn evict_idle_base_ms() -> u64 {
 }
 
 /// The idle time asked now: the base, doubled for every
-/// [`EVICT_REHIT_STEP`] BLASes named again after they went, sixteen times
-/// at most.
+/// [`EVICT_REHIT_STEP`] BLASes named again after their bytes went (past
+/// [`evict_hold_ms`]; one named again while held is put back, no loss),
+/// four times at most.
 fn evict_idle_ms() -> u64 {
     let rehits = EVICT[6].load(Ordering::Relaxed);
-    evict_idle_base_ms() << (rehits / EVICT_REHIT_STEP).min(4)
+    evict_idle_base_ms() << (rehits / EVICT_REHIT_STEP).min(2)
 }
 
-/// BLASes named again after they went, per doubling of the idle time.
-const EVICT_REHIT_STEP: u64 = 4;
+/// BLASes named again after their bytes went, per doubling of the idle
+/// time. (Drive B, 2026-12-03: 21 BLASes made while the world loaded and
+/// named 2 s after they went took the idle time to its sixteen-fold at
+/// once; the clock then counted the loading, [`RtClock`].)
+const EVICT_REHIT_STEP: u64 = 16;
+
+/// `VICTORY_HW_RT_EVICT_HOLD_S` (0 to 600; 15): how long (of the RT clock,
+/// [`RtClock`]) an evicted BLAS is held, out of the ledger, before its bytes
+/// go. Named again meanwhile (the remap's ring of misses), it is put back at
+/// the next card point: its instances miss a second or two, then are there.
+fn evict_hold_ms() -> u64 {
+    static ON: OnceLock<u64> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HW_RT_EVICT_HOLD_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(15, |s| s.min(600))
+            * 1000
+    })
+}
+
+/// The clock idle times are counted on: it runs only while TLASes are
+/// built (between two card points that saw a TLAS build, at most three
+/// reads' time a step), so a menu, a map or loading makes nothing idle. In
+/// drive A the TLAS builds stopped for 47 s in a menu, and every BLAS aged
+/// by that much on the wall's clock.
+struct RtClock {
+    /// `(wall ms, RT ms)` at each card point, oldest first.
+    log: Vec<(u64, u64)>,
+    rt: u64,
+    wall: u64,
+    builds: u64,
+}
+
+impl RtClock {
+    const fn new() -> Self {
+        Self { log: Vec::new(), rt: 0, wall: 0, builds: 0 }
+    }
+
+    /// A card point at `now` (wall), with `builds` TLAS builds so far: the
+    /// RT clock now.
+    fn tick(&mut self, now: u64, builds: u64) -> u64 {
+        if self.wall != 0 && builds > self.builds {
+            self.rt += now.saturating_sub(self.wall).min(3 * USAGE_READ_MS);
+        }
+        self.wall = now;
+        self.builds = builds;
+        self.log.push((now, self.rt));
+        if self.log.len() > 20_000 {
+            self.log.drain(..4_000);
+        }
+        self.rt
+    }
+
+    /// The RT clock at wall time `wall`: as at the first card point at or
+    /// after it (now's if none yet), so a time between two points counts as
+    /// the later one: idle times come out short, never long.
+    fn at(&self, wall: u64) -> u64 {
+        match self.log.get(self.log.partition_point(|e| e.0 < wall)) {
+            Some(e) => e.1,
+            None => self.rt,
+        }
+    }
+}
+
+static RT_CLOCK: Mutex<RtClock> = Mutex::new(RtClock::new());
 
 /// How often the card's record is read back and evictions decided (ms).
 const USAGE_READ_MS: u64 = 1_000;
@@ -1497,31 +1568,37 @@ const USE_IDS: u32 = 1 << 18;
 /// Where the record of addresses the remap found no host BLAS for lies in
 /// the usage buffer: a count, then a ring of [`MISS_RING`] addresses.
 const MISS_AT: u64 = USE_IDS as u64 * 4;
-const MISS_RING: u64 = 256;
+const MISS_RING: u64 = 4096;
 /// The usage buffer's bytes.
 const USAGE_BYTES: u64 = MISS_AT + 8 + MISS_RING * 8;
 /// At most this many BLASes go at one card point.
 const EVICT_MOST: usize = 4096;
-/// Under pressure only, at most this many bytes go at one card point.
-const EVICT_PRESSURE_BYTES: u64 = 256 << 20;
+/// Under pressure only, at most this many bytes are evicted and held at
+/// once ([`evict_hold_ms`]): the more held, the fewer go at a card point.
+const EVICT_PRESSURE_BYTES: u64 = 512 << 20;
 /// A TLAS given to a lifted dispatch this recently counts as in use (ms).
 const EVICT_BOUND_MS: u64 = 2_000;
 
 /// Eviction since the start: 0 BLASes evicted, 1 their bytes, 2 card points
 /// that evicted, 3 (at the last look) idle BLASes kept for a TLAS in use
-/// whose last build stamped them, 4
-/// card points over the cap or under pressure with nothing idle enough, 5
-/// misses the remap recorded, 6 distinct evicted BLASes named again, 7
-/// their bytes, 8 card points under pressure, 9 microseconds of the card
-/// points' looking, 10 the longest, 11 the first evicted BLAS named again.
-static EVICT: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// whose last build stamped them, 4 card points over the cap or under
+/// pressure with nothing idle enough, 5 misses the remap recorded, 6
+/// distinct BLASes named again after their bytes went (lost until the title
+/// builds them), 7 their bytes, 8 card points under pressure, 9 microseconds
+/// of the card points' looking, 10 the longest, 11 the first lost one, 12
+/// BLASes put back (named again while held), 13 their bytes, 14 held BLASes
+/// whose bytes went, 15 to 17 lost ones by the RT time from eviction to
+/// being named again: under 60 s, 1 to 5 min, longer, 18 bytes held now.
+static EVICT: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 /// The BLASes of the ledger at the last read of the card's record, by when
 /// an instance last named them ([`AGES_USE_MS`]; the last place: longer ago
 /// or never): count and bytes.
 static USAGE_AGES: Mutex<[(u64, u64); 5]> = Mutex::new([(0, 0); 5]);
-/// The report's ages of last use.
-const AGES_USE_MS: [u64; 4] = [1_000, 10_000, 60_000, 300_000];
+/// The report's ages of last use, on the RT clock ([`RtClock`]). The record
+/// read at a card point is the one copied back at the one before (a second
+/// earlier): a BLAS named every frame shows an age of one read or so.
+const AGES_USE_MS: [u64; 4] = [2_500, 10_000, 60_000, 300_000];
 
 /// When the card's record was last read ([`now_ms`]).
 static USAGE_READ: AtomicU64 = AtomicU64::new(0);
@@ -1619,13 +1696,158 @@ fn structures_on_card() -> u64 {
     blocks * crate::pool::BLOCK + STATS[14].load(Ordering::Relaxed).saturating_sub(held)
 }
 
-/// The card's memory in use past `crate::resource::room_cap_percent` of its
-/// budget (asked of the system at most once a card point).
+/// The card under pressure, asked at most once a card point. From the
+/// kernel's own account of this process (amdgpu's `fdinfo`, [`AmdFdinfo`]):
+/// the card's memory it asked for within `VICTORY_HW_RT_PRESSURE_HEADROOM_MB`
+/// (1,024) of all the card has, or buffers that want the card's memory
+/// sitting in the PC's past 256 MB (the eviction storm's state). Without it,
+/// the system's budget (DXGI) past `crate::resource::room_cap_percent`: in
+/// drive B that never fired once the storms began.
 fn card_pressed() -> bool {
+    static FD: Mutex<Option<AmdFdinfo>> = Mutex::new(None);
+    let mut fd = FD.lock().unwrap_or_else(|e| e.into_inner());
+    let fd = fd.get_or_insert_with(AmdFdinfo::new);
+    if let Some(m) = fd.read() {
+        *LAST_FDINFO.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+        return m.pressed(pressure_headroom());
+    }
     host()
         .and_then(|h| h.video_memory())
         .is_some_and(|[budget, used, ..]| used >= budget / 100 * crate::resource::room_cap_percent())
 }
+
+/// `VICTORY_HW_RT_PRESSURE_HEADROOM_MB` (0 to 8,192; 1,024), in bytes.
+fn pressure_headroom() -> u64 {
+    static ON: OnceLock<u64> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HW_RT_PRESSURE_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(1024, |mb| mb.min(8192))
+            << 20
+    })
+}
+
+/// The last `fdinfo` read, for the report.
+static LAST_FDINFO: Mutex<Option<CardMemory>> = Mutex::new(None);
+
+/// What amdgpu says this process holds of the card, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CardMemory {
+    /// `amd-requested-vram`: asked for in the card's memory.
+    requested: u64,
+    /// `amd-evicted-vram`: of that, sitting in the PC's memory.
+    evicted: u64,
+    /// `drm-memory-vram`: in the card's memory.
+    resident: u64,
+    /// `mem_info_vram_total` of the card (0: unknown).
+    total: u64,
+}
+
+impl CardMemory {
+    fn pressed(&self, headroom: u64) -> bool {
+        (self.total != 0 && self.requested + headroom > self.total) || self.evicted > 256 << 20
+    }
+}
+
+/// One `fdinfo` text's amdgpu client: its id, PCI device and memory (KiB
+/// values in bytes). `None` for another driver's or a plain file's.
+fn parse_fdinfo(text: &str) -> Option<(u64, String, CardMemory)> {
+    let mut driver = false;
+    let (mut id, mut pdev, mut m) = (None, String::new(), CardMemory::default());
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        let kib = || value.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).map(|n| n << 10);
+        match key.trim() {
+            "drm-driver" => driver = value == "amdgpu",
+            "drm-client-id" => id = value.parse::<u64>().ok(),
+            "drm-pdev" => value.clone_into(&mut pdev),
+            "amd-requested-vram" => m.requested = kib().unwrap_or(0),
+            "amd-evicted-vram" => m.evicted = kib().unwrap_or(0),
+            "drm-memory-vram" => m.resident = kib().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if !driver {
+        return None;
+    }
+    Some((id?, pdev, m))
+}
+
+/// The places `/proc/self/fdinfo` may be read at from inside Wine.
+const FDINFO_ROOTS: [&str; 2] = [r"\\?\unix\proc\self\fdinfo", r"Z:\proc\self\fdinfo"];
+
+/// This process's amdgpu clients in `/proc/self/fdinfo` ([`FDINFO_ROOTS`]):
+/// which descriptors they are is looked up again every 30 s; only theirs
+/// are read in between.
+struct AmdFdinfo {
+    root: Option<&'static str>,
+    fds: Vec<std::path::PathBuf>,
+    total: u64,
+    scanned: u64,
+    failed: bool,
+}
+
+impl AmdFdinfo {
+    fn new() -> Self {
+        let root = FDINFO_ROOTS.into_iter().find(|r| std::fs::read_dir(r).is_ok());
+        if root.is_none() {
+            tracing::warn!("hwrt: /proc/self/fdinfo cannot be read from here; card pressure from the system's budget");
+        }
+        Self { root, fds: Vec::new(), total: 0, scanned: 0, failed: false }
+    }
+
+    /// The memory of all amdgpu clients (each client once), summed.
+    fn read(&mut self) -> Option<CardMemory> {
+        let root = self.root?;
+        let now = now_ms();
+        if self.fds.is_empty() || now.saturating_sub(self.scanned) >= 30_000 {
+            self.scanned = now;
+            self.fds = std::fs::read_dir(root)
+                .ok()?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| parse_fdinfo(&t).is_some()))
+                .collect();
+            if self.total == 0 {
+                let pdev = self.fds.iter().find_map(|p| Some(parse_fdinfo(&std::fs::read_to_string(p).ok()?)?.1));
+                self.total = pdev
+                    .and_then(|pdev| {
+                        let top = root.trim_end_matches(r"proc\self\fdinfo");
+                        let path = format!(r"{top}sys\bus\pci\devices\{pdev}\mem_info_vram_total");
+                        std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+                    })
+                    .unwrap_or(0);
+                tracing::info!(
+                    root,
+                    clients = self.fds.len(),
+                    vram_total_mb = self.total >> 20,
+                    "hwrt: card pressure from amdgpu's fdinfo"
+                );
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut sum = CardMemory { total: self.total, ..Default::default() };
+        for p in &self.fds {
+            let Some((id, _, m)) = std::fs::read_to_string(p).ok().and_then(|t| parse_fdinfo(&t)) else { continue };
+            if seen.insert(id) {
+                sum.requested += m.requested;
+                sum.evicted += m.evicted;
+                sum.resident += m.resident;
+            }
+        }
+        if seen.is_empty() {
+            if !self.failed {
+                self.failed = true;
+                tracing::warn!("hwrt: no amdgpu client in /proc/self/fdinfo; card pressure from the system's budget");
+            }
+            self.fds.clear();
+            return None;
+        }
+        Some(sum)
+    }
+}
+
 
 /// The remap table ([`REMAP_HLSL`]) of `cap` (a power of two) slots: `live`
 /// (console BLAS, host BLAS) by linear probing. The places in `live` of the
@@ -1690,7 +1912,7 @@ const REMAP_HLSL: &str = r#"
 #define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 #define USE_IDS 262144u
 #define MISS_AT (USE_IDS * 4u)
-#define MISS_RING 256u
+#define MISS_RING 4096u
 
 cbuffer Params : register(b0) {
     uint num_instances;
@@ -3608,9 +3830,24 @@ struct HwRtManager {
     sizes: Mutex<SizeSlots>,
     /// The card's record of use ([`usage_on`]).
     usage: Option<Usage>,
-    /// Console addresses of the BLASes evicted ([`HwRtManager::evict`]):
-    /// their bytes and when they went, to know one named again.
-    evicted: Mutex<HashMap<u64, (u64, u64)>>,
+    /// Console addresses of the BLASes evicted ([`HwRtManager::evict`]),
+    /// each held for a while ([`Gone`]), to know one named again.
+    evicted: Mutex<HashMap<u64, Gone>>,
+}
+
+/// An evicted BLAS: its bytes, when it went (RT clock, [`RtClock`]) and,
+/// for [`evict_hold_ms`], what the ledger and the tap's map held for it, to
+/// be put back if a TLAS names it again ([`HwRtManager::put_back`]).
+struct Gone {
+    bytes: u64,
+    rt: u64,
+    held: Option<Held>,
+}
+
+/// What an evicted BLAS is held as until its bytes go.
+struct Held {
+    placed: Placed<Arc<HostAs>>,
+    entry: TapEntry,
 }
 
 /// The card's record of when a TLAS's instances last named each BLAS
@@ -4126,26 +4363,40 @@ pub(crate) fn report_line(frames: f64) {
         let ages = *USAGE_AGES.lock().unwrap_or_else(|e| e.into_inner());
         let a = |i: usize| format!("{} ({} MB)", ages[i].0, ages[i].1 >> 20);
         let e = |i: usize| EVICT[i].load(Ordering::Relaxed);
+        let fd = LAST_FDINFO.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
         tracing::info!(
-            "hardware RT BLASes of the ledger by when a TLAS's instances last named them (VICTORY_HW_RT_USAGE): \
-             under 1 s {}, 1 to 10 s {}, 10 to 60 s {}, 1 to 5 min {}, longer or never {}; the card's memory host \
-             structures take {} MB (blocks whole); evicted (VICTORY_HW_RT_EVICT_MB {}, pressure {}, idle {} s now): \
-             {} ({} MB) at {} card points, card points over the cap or pressed with \
-             none idle enough {}, pressed {}, idle ones kept at the last look for a TLAS in use whose last build \
-             named them {}; misses the remap recorded {}, evicted BLASes named again {} ({} MB; first {:#x}), \
-             evicted ones remembered {}; card points' reading and choosing {} ms (longest {} us)",
+            "hardware RT BLASes of the ledger by when a TLAS's instances last named them (VICTORY_HW_RT_USAGE; RT \
+             clock {} s, which stands while no TLAS is built): at the last record (under 2.5 s) {}, 2.5 to 10 s {}, \
+             10 to 60 s {}, 1 to 5 min {}, longer or never {}; the card's memory host structures take {} MB (blocks \
+             whole), {} MB of it held after eviction; amdgpu fdinfo at the last look: asked for {} MB of the card's \
+             {} MB, {} MB of it in the PC's; evicted (VICTORY_HW_RT_EVICT_MB {}, pressure {}, idle {} s now, held \
+             {} s): {} ({} MB) at {} card points, put back when named while held {} ({} MB), let go after the hold \
+             {}, card points over the cap or pressed with none idle enough {}, pressed {}, idle ones kept at the \
+             last look for a TLAS in use whose last build named them {}; misses the remap recorded {}, named again \
+             after they were let go (lost until the title builds them) {} ({} MB; first {:#x}; by RT time from \
+             eviction: under 1 min {}, 1 to 5 min {}, longer {}), evicted ones remembered {}; card points' reading \
+             and choosing {} ms (longest {} us)",
+            RT_CLOCK.lock().unwrap_or_else(|e| e.into_inner()).rt / 1000,
             a(0),
             a(1),
             a(2),
             a(3),
             a(4),
             structures_on_card() >> 20,
+            e(18) >> 20,
+            fd.requested >> 20,
+            fd.total >> 20,
+            fd.evicted >> 20,
             evict_cap().map_or_else(|| "off".to_owned(), |b| (b >> 20).to_string()),
             if evict_pressure() { "on" } else { "off" },
             evict_idle_ms() / 1000,
+            evict_hold_ms() / 1000,
             e(0),
             e(1) >> 20,
             e(2),
+            e(12),
+            e(13) >> 20,
+            e(14),
             e(4),
             e(8),
             e(3),
@@ -4153,6 +4404,9 @@ pub(crate) fn report_line(frames: f64) {
             e(6),
             e(7) >> 20,
             e(11),
+            e(15),
+            e(16),
+            e(17),
             mgr.evicted.lock().unwrap_or_else(|e| e.into_inner()).len(),
             e(9) / 1000,
             e(10),
@@ -5639,11 +5893,14 @@ impl HwRtManager {
     }
 
     /// The card's record of use at a card point ([`interlude`], under its
-    /// locks; `now`): what the last copy back holds read into the ledger's
-    /// BLASes ([`HostAs::seen`]) and the report's ages, the misses since
-    /// told against the evicted ([`EVICT`]), idle BLASes evicted when over
-    /// the cap or under pressure ([`HwRtManager::evict`]), and the record
-    /// copied back again into `l`. How many were recorded (1: the copy).
+    /// locks; `now`): the RT clock ticked ([`RtClock`]); what the last copy
+    /// back holds read into the ledger's BLASes ([`HostAs::seen`]) and the
+    /// report's ages; the misses since told against the evicted (one held
+    /// put back, [`HwRtManager::put_back`]; one whose bytes went counted as
+    /// lost); held ones past [`evict_hold_ms`] let go; idle BLASes evicted
+    /// when over the cap or under pressure ([`HwRtManager::evict`]); and the
+    /// record copied back again into `l`. How many were recorded (1: the
+    /// copy).
     fn usage_point(
         &self,
         l: &ID3D12GraphicsCommandList4,
@@ -5655,6 +5912,9 @@ impl HwRtManager {
         let Some(usage) = self.usage.as_ref() else { return 0 };
         let started = std::time::Instant::now();
         USAGE_READ.store(now, Ordering::Relaxed);
+        let mut clock = RT_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = clock.tick(now, STATS[2].load(Ordering::Relaxed));
+        let mut evicted = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
         if usage.copied.load(Ordering::Relaxed) {
             // SAFETY: the readback buffer of `USAGE_BYTES`, mapped for good;
             // the card's last copy into it was a second ago at least (a copy
@@ -5671,44 +5931,71 @@ impl HwRtManager {
                     }
                 }
                 let seen = host.seen.load(Ordering::Relaxed);
-                let age = if seen == 0 { u64::MAX } else { now.saturating_sub(seen) };
+                let age = if seen == 0 { u64::MAX } else { rt.saturating_sub(clock.at(seen)) };
                 let i = AGES_USE_MS.iter().position(|&limit| age < limit).unwrap_or(AGES_USE_MS.len());
                 ages[i].0 += 1;
                 ages[i].1 += host.mem().map_or(0, |m| m.size);
             }
             *USAGE_AGES.lock().unwrap_or_else(|e| e.into_inner()) = ages;
             // The misses since the last read, the newest `MISS_RING` of
-            // them: those of an evicted BLAS.
+            // them: an evicted BLAS held is put back, one whose bytes went
+            // is lost (each counted once: it leaves the map).
             let count = u64::from(read(MISS_AT / 4));
             let before = usage.misses.swap(count, Ordering::Relaxed);
             let new = count.wrapping_sub(before) & 0xffff_ffff;
             if new > 0 {
                 EVICT[5].fetch_add(new, Ordering::Relaxed);
-                let mut evicted = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+                let mut named = std::collections::HashSet::new();
                 for k in count.saturating_sub(new.min(MISS_RING))..count {
                     let at = MISS_AT / 4 + 2 + (k % MISS_RING) * 2;
-                    let va = u64::from(read(at)) | u64::from(read(at + 1)) << 32;
-                    if let Some((bytes, when)) = evicted.remove(&va) {
-                        if EVICT[6].fetch_add(1, Ordering::Relaxed) == 0 {
-                            EVICT[11].store(va, Ordering::Relaxed);
-                        }
-                        EVICT[7].fetch_add(bytes, Ordering::Relaxed);
-                        static SAID: AtomicU64 = AtomicU64::new(0);
-                        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
-                            tracing::warn!(
-                                console = format_args!("{va:#x}"),
-                                bytes,
-                                gone_s = now.saturating_sub(when) / 1000,
-                                idle_s_now = evict_idle_ms() / 1000,
-                                "hwrt: a TLAS names a BLAS evicted before (its instances are left out of ray \
-                                 queries until the title builds it again; the idle time asked grows)"
-                            );
+                    named.insert(u64::from(read(at)) | u64::from(read(at + 1)) << 32);
+                }
+                for va in named {
+                    let Some(gone) = evicted.remove(&va) else { continue };
+                    let after = rt.saturating_sub(gone.rt);
+                    match gone.held {
+                        Some(held) => self.put_back(registry, ledger, va, held, now),
+                        None => {
+                            if EVICT[6].fetch_add(1, Ordering::Relaxed) == 0 {
+                                EVICT[11].store(va, Ordering::Relaxed);
+                            }
+                            EVICT[7].fetch_add(gone.bytes, Ordering::Relaxed);
+                            let i = match after {
+                                0..60_000 => 15,
+                                60_000..300_000 => 16,
+                                _ => 17,
+                            };
+                            EVICT[i].fetch_add(1, Ordering::Relaxed);
+                            static SAID: AtomicU64 = AtomicU64::new(0);
+                            if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+                                tracing::warn!(
+                                    console = format_args!("{va:#x}"),
+                                    bytes = gone.bytes,
+                                    gone_rt_s = after / 1000,
+                                    idle_s_now = evict_idle_ms() / 1000,
+                                    "hwrt: a TLAS names a BLAS evicted and let go before (its instances are left \
+                                     out of ray queries until the title builds it again)"
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-        self.evict(tickets, registry, ledger, now);
+        // Held ones past their time: their bytes go.
+        let hold = evict_hold_ms();
+        let mut released = 0;
+        for gone in evicted.values_mut() {
+            if gone.held.is_some() && rt.saturating_sub(gone.rt) >= hold {
+                gone.held = None;
+                released += 1;
+                EVICT[18].fetch_sub(gone.bytes, Ordering::Relaxed);
+            }
+        }
+        EVICT[14].fetch_add(released, Ordering::Relaxed);
+        self.evict(tickets, registry, ledger, &mut evicted, &clock, now);
+        drop(evicted);
+        drop(clock);
         // The copy back for the next card point.
         // SAFETY: an open list; both buffers live for good.
         unsafe {
@@ -5731,36 +6018,71 @@ impl HwRtManager {
         1
     }
 
+    /// An evicted BLAS still held, named again by a TLAS: put back at its
+    /// address in the ledger (its version raised: the next remap table names
+    /// it) and the tap's map, as it was, if nothing was written there since
+    /// (neither map holds the address); else let go.
+    fn put_back(
+        &self,
+        registry: &mut HashMap<u64, TapEntry>,
+        ledger: &mut Ledger<Arc<HostAs>>,
+        va: u64,
+        held: Held,
+        now: u64,
+    ) {
+        let bytes = held.placed.host.mem().map_or(0, |m| m.size);
+        EVICT[18].fetch_sub(bytes, Ordering::Relaxed);
+        if registry.contains_key(&va) || ledger.map.contains_key(&va) {
+            return;
+        }
+        held.placed.host.touched.store(now, Ordering::Relaxed);
+        registry.insert(va, held.entry);
+        ledger.map.insert(va, held.placed);
+        ledger.version += 1;
+        EVICT[12].fetch_add(1, Ordering::Relaxed);
+        EVICT[13].fetch_add(bytes, Ordering::Relaxed);
+    }
+
     /// BLASes no TLAS's instances named, no tapped call touched and not made
-    /// for [`evict_idle_ms`], let go at a card point (under its locks) while
-    /// the host structures take more of the card than [`evict_cap`]
-    /// ([`structures_on_card`]; down to nine
-    /// tenths of it) or the card is pressed ([`evict_pressure`],
-    /// [`EVICT_PRESSURE_BYTES`] at most): those idle longest first
-    /// ([`evict_pick`]). Only one the ledger holds as the tap does, with no
-    /// write tapped and not in the card's order yet and no compaction
-    /// waiting. Dropped from the ledger (its version raised: the next remap
-    /// table leaves it out) and the tap's map; its bytes go when the lists
-    /// and tables naming it are past.
+    /// for [`evict_idle_ms`] of the RT clock (`clock`), evicted at a card
+    /// point (under its locks) while the host structures take more of the
+    /// card than [`evict_cap`] ([`structures_on_card`], less what is held
+    /// already; down to nine tenths of the cap) or the card is pressed
+    /// ([`evict_pressure`], [`EVICT_PRESSURE_BYTES`] at most): those idle
+    /// longest first ([`evict_pick`]). Only one the ledger holds as the tap
+    /// does, with no write tapped and not in the card's order yet and no
+    /// compaction waiting. Dropped from the ledger (its version raised: the
+    /// next remap table leaves it out) and the tap's map, and held in
+    /// `evicted` for [`evict_hold_ms`] ([`Gone`]); its bytes go after that,
+    /// when the lists and tables naming it are past.
     fn evict(
         &self,
         tickets: &HashMap<u64, Arc<Ticket>>,
         registry: &mut HashMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
+        evicted: &mut HashMap<u64, Gone>,
+        clock: &RtClock,
         now: u64,
     ) {
-        let alive = structures_on_card();
+        let held_bytes = EVICT[18].load(Ordering::Relaxed);
+        let alive = structures_on_card().saturating_sub(held_bytes);
         let over = evict_cap().filter(|&cap| alive > cap).map(|cap| alive - cap / 10 * 9);
         let pressed = evict_pressure() && over.is_none() && card_pressed();
         if pressed {
             EVICT[8].fetch_add(1, Ordering::Relaxed);
         }
+        // (Under pressure, what is held already counts: its bytes go when
+        // its hold is over.)
         let need = match (over, pressed) {
             (Some(n), _) => n,
-            (None, true) => EVICT_PRESSURE_BYTES,
+            (None, true) => EVICT_PRESSURE_BYTES.saturating_sub(held_bytes),
             (None, false) => return,
         };
+        if need == 0 {
+            return;
+        }
         let idle = evict_idle_ms();
+        let rt = clock.rt;
         // The stamps of the TLASes in use (given to a lifted dispatch
         // lately) as last built: a BLAS whose last stamp is one of them may
         // be named by such a TLAS still, however long ago it was built, and
@@ -5780,7 +6102,8 @@ impl HwRtManager {
             }
             let Some(mem) = p.host.mem() else { continue };
             let last = last_use(&p.host);
-            if now.saturating_sub(last) < idle {
+            let last_rt = clock.at(last);
+            if rt.saturating_sub(last_rt) < idle {
                 continue;
             }
             let seen = p.host.seen.load(Ordering::Relaxed);
@@ -5788,7 +6111,7 @@ impl HwRtManager {
                 kept += 1;
                 continue;
             }
-            due.push((va, mem.size, last));
+            due.push((va, mem.size, last_rt));
         }
         EVICT[3].store(kept, Ordering::Relaxed);
         let picked = evict_pick(due, need);
@@ -5796,20 +6119,27 @@ impl HwRtManager {
             EVICT[4].fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let mut evicted = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+        let hold = evict_hold_ms() > 0;
         let mut bytes = 0;
         for &va in &picked {
-            registry.remove(&va);
-            if let Some(p) = ledger.map.remove(&va) {
-                let size = p.host.mem().map_or(0, |m| m.size);
-                bytes += size;
-                evicted.insert(va, (size, now));
-            }
+            let entry = registry.remove(&va);
+            let Some(placed) = ledger.map.remove(&va) else { continue };
+            let size = placed.host.mem().map_or(0, |m| m.size);
+            bytes += size;
+            let held = match (hold, entry) {
+                (true, Some(entry)) => {
+                    EVICT[18].fetch_add(size, Ordering::Relaxed);
+                    Some(Held { placed, entry })
+                }
+                _ => None,
+            };
+            evicted.insert(va, Gone { bytes: size, rt, held });
         }
         ledger.version += 1;
-        // (The oldest forgotten past a bound: told only as misses.)
+        // (The oldest let go forgotten past a bound: told only as misses.)
         if evicted.len() > 1 << 18 {
-            let mut by_age: Vec<(u64, u64)> = evicted.iter().map(|(&va, &(_, when))| (when, va)).collect();
+            let mut by_age: Vec<(u64, u64)> =
+                evicted.iter().filter(|(_, g)| g.held.is_none()).map(|(&va, g)| (g.rt, va)).collect();
             by_age.sort_unstable();
             for (_, va) in by_age.into_iter().take(1 << 16) {
                 evicted.remove(&va);
@@ -7641,6 +7971,9 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
             && entry.host.kind == AsKind::Tlas
             && let Some(mem) = entry.host.mem()
         {
+            // (In use through a descriptor, as a lifted dispatch's binding
+            // is: [`HwRtManager::evict`] keeps what its last build named.)
+            entry.host.bound.store(now_ms(), Ordering::Relaxed);
             return Some((mem.gpu_va, mem.kept.own().clone()));
         }
     }
@@ -8633,8 +8966,65 @@ mod tests {
         assert_eq!(evict_pick(many, u64::MAX).len(), EVICT_MOST);
     }
 
+    /// The RT clock stands while no TLAS is built (a menu, loading) and
+    /// takes at most three reads' time a step; a wall time maps to the clock
+    /// at the card point at or after it.
+    #[test]
+    fn the_rt_clock_stands_without_tlas_builds() {
+        let mut c = RtClock::new();
+        assert_eq!(c.tick(1_000, 0), 0);
+        assert_eq!(c.tick(2_000, 5), 1_000);
+        assert_eq!(c.tick(3_000, 10), 2_000);
+        // A minute of menu: no builds, the clock stands.
+        assert_eq!(c.tick(63_000, 10), 2_000);
+        // Builds again after a long gap between points: one step of 3 s.
+        assert_eq!(c.tick(90_000, 11), 5_000);
+        assert_eq!(c.at(500), 0);
+        assert_eq!(c.at(2_500), 2_000, "between two points: the later");
+        assert_eq!(c.at(62_999), 2_000);
+        assert_eq!(c.at(90_000), 5_000);
+        assert_eq!(c.at(95_000), 5_000, "past the last point: now");
+        // A BLAS last named just before the menu is idle 3 s, not 87.
+        assert_eq!(c.rt - c.at(2_999), 3_000);
+    }
+
+    /// amdgpu's fdinfo: KiB values in bytes; another driver's, or a plain
+    /// file's, is none; pressure by headroom or by memory pushed out.
+    #[test]
+    fn fdinfo_gives_the_card_memory_of_an_amdgpu_client() {
+        let text = "pos:\t0\nflags:\t02100002\nmnt_id:\t26\nino:\t1063\ndrm-driver:\tamdgpu\n\
+                    drm-client-id:\t1234\ndrm-pdev:\t0000:03:00.0\ndrm-memory-vram:\t15000000 KiB\n\
+                    amd-evicted-vram:\t0 KiB\namd-requested-vram:\t16000000 KiB\namd-requested-gtt:\t1 KiB\n";
+        let (id, pdev, m) = parse_fdinfo(text).unwrap();
+        assert_eq!((id, pdev.as_str()), (1234, "0000:03:00.0"));
+        assert_eq!((m.requested, m.resident, m.evicted), (16_000_000 << 10, 15_000_000 << 10, 0));
+        assert!(parse_fdinfo("pos:\t0\nflags:\t0100000\n").is_none());
+        assert!(parse_fdinfo("drm-driver:\ti915\ndrm-client-id:\t3\n").is_none());
+        let total = 17_095_983_104;
+        let m = CardMemory { total, ..m };
+        assert!(m.pressed(1 << 30), "16.4 GB asked of 17.1 with 1 GB headroom");
+        assert!(!CardMemory { requested: 14 << 30, ..m }.pressed(1 << 30));
+        assert!(CardMemory { requested: 14 << 30, evicted: 300 << 20, ..m }.pressed(1 << 30));
+        assert!(!CardMemory { total: 0, requested: 99 << 30, ..m }.pressed(1 << 30), "total unknown");
+    }
+
+    /// From inside Wine this process's `/proc/self/fdinfo` can be listed and
+    /// read at one of [`FDINFO_ROOTS`] (no card needed: any descriptor has
+    /// one).
+    #[test]
+    fn proc_self_fdinfo_is_readable_from_here() {
+        let root = FDINFO_ROOTS.into_iter().find(|r| std::fs::read_dir(r).is_ok());
+        let root = root.expect("neither root lists");
+        let any = std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find_map(|e| std::fs::read_to_string(e.path()).ok());
+        assert!(any.is_some_and(|t| t.contains("pos:")), "{root}");
+    }
+
     #[test]
     fn usage_slots_are_given_once_and_taken_again() {
+
         let mut ids = UseIds::new();
         let (a, b) = (ids.take().unwrap(), ids.take().unwrap());
         assert_eq!((a, b), (1, 2), "slot 0 is none");
