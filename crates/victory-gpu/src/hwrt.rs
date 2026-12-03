@@ -3718,6 +3718,11 @@ fn tlas_dropped(dest: u64, why: &'static str) {
 /// The title handed its builder a TLAS build at `dest` (`via`: which entry
 /// point): logged once per address, with what the build names.
 fn note_title_tlas_build(b: &OwnedBuild, via: &'static str) {
+    if trace_on() && b.dest_va != 0 {
+        let mut map = TRACE_TLAS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = map.get_or_insert_with(HashMap::new).entry(b.dest_va).or_insert((0, 0, 0));
+        *e = (b.num_descs, b.instance_descs_va, e.2 + 1);
+    }
     if b.dest_va == 0 {
         tlas_dropped(0, "the title's build names no destination");
     } else if TLAS_BUILT_BY_TITLE.first(b.dest_va) {
@@ -3730,6 +3735,88 @@ fn note_title_tlas_build(b: &OwnedBuild, via: &'static str) {
             "hwrt: the title builds a TLAS at an address new to the tap"
         );
     }
+}
+
+/// `VICTORY_HW_RT_TRACE=1` (off by default, diagnostics): every change of
+/// the host TLAS a lifted program is given at a root slot is logged
+/// ([`trace_bind`]) with the console structure it stands for, whether the
+/// title built it, its instance count at the last build and how many
+/// builds there were. For the "ghost" hunt (local/scratch/hwrt-ghost.md):
+/// a lifted query tracing another instance set than the walk would.
+fn trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_HW_RT_TRACE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("hwrt trace: lifted programs' TLAS bindings are logged when they change (VICTORY_HW_RT_TRACE)");
+        }
+        on
+    })
+}
+
+/// [`trace_on`]: a console TLAS's instance count, instance descriptions'
+/// address and number of builds, as the title's builds came.
+static TRACE_TLAS: Mutex<Option<HashMap<u64, (u32, u64, u64)>>> = Mutex::new(None);
+/// [`trace_on`]: what each (program, root slot) was last given: console
+/// TLAS and host address.
+static TRACE_BINDS: Mutex<Option<HashMap<(String, u32), (u64, u64)>>> = Mutex::new(None);
+
+/// [`trace_on`]: a lifted dispatch of `program` is given host TLAS
+/// `gpu_va` for console TLAS `console_va` at root slot `slot`; logged when
+/// that differs from the last time (first 4000 changes, then every 1000th).
+pub(crate) fn trace_bind(program: &str, slot: u32, console_va: u64, gpu_va: u64) {
+    if !trace_on() {
+        return;
+    }
+    let before = {
+        let mut map = TRACE_BINDS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(HashMap::new);
+        let key = (program.to_owned(), slot);
+        match map.get(&key) {
+            Some(&was) if was == (console_va, gpu_va) => return,
+            was => {
+                let was = was.copied();
+                map.insert(key, (console_va, gpu_va));
+                was
+            }
+        }
+    };
+    static CHANGES: AtomicU64 = AtomicU64::new(0);
+    let n = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 4000 && !n.is_multiple_of(1000) {
+        return;
+    }
+    let (serial, built, kind) = manager()
+        .and_then(|mgr| {
+            let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
+            map.get(&console_va).map(|e| (e.host.serial, e.made.is_some(), format!("{:?}", e.host.kind)))
+        })
+        .unwrap_or((0, false, "none".to_owned()));
+    let (instances, descs, builds) = TRACE_TLAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&console_va).copied())
+        .unwrap_or((0, 0, 0));
+    let empty = manager().is_some_and(|mgr| mgr.empty_tlas.gpu_va == gpu_va);
+    tracing::info!(
+        n,
+        frame = crate::frame::current(),
+        program,
+        slot,
+        console = format_args!("{console_va:#x}"),
+        host = format_args!("{gpu_va:#x}"),
+        empty,
+        serial,
+        built,
+        kind,
+        instances,
+        instance_descs = format_args!("{descs:#x}"),
+        builds,
+        was_console = format_args!("{:#x}", before.map_or(0, |b| b.0)),
+        was_host = format_args!("{:#x}", before.map_or(0, |b| b.1)),
+        "hwrt trace: a lifted program's TLAS binding changed"
+    );
 }
 
 /// Compute programs with traversal loops, as their translations come: all
@@ -3759,6 +3846,7 @@ pub(crate) fn note_program(container: &[u8], q: &victory_shader::emit::RayQuerie
     }
     let Some(class) = lift_class(q) else { return };
     PROGRAMS[class].fetch_add(1, Ordering::Relaxed);
+    crate::builder_lean::unlifted(q.found().saturating_sub(q.lifted()));
     let hash = blake3::hash(container);
     let program: String = hash.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
     tracing::info!(
@@ -7565,9 +7653,10 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl 
         // (A TLAS's buffer is made with its identity.)
         let given = found.and_then(|(host, built)| {
             let (buffer, gpu_va) = host.mem().map(|m| (m.kept.own().clone(), m.gpu_va))?;
-            Some((host.serial, built, buffer, gpu_va))
+            Some((host.serial, built, buffer, gpu_va, host))
         });
-        if let Some((serial, built, buffer, gpu_va)) = given {
+        if let Some((serial, built, buffer, gpu_va, host)) = given {
+            let held = Some(host);
             // Built by the title (as its calls came), or not yet: then the
             // empty TLAS its host one holds until a build of it. (Checked
             // either way: a build of it before this place in the card's
@@ -7579,6 +7668,16 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl 
                 note_tlas_missed(mgr, console_tlas_va, describe);
             }
             list.keep(&buffer);
+            // The structure itself and the BLASes its last build names, not
+            // only its buffer: a TLAS made again larger, or freed with its
+            // memory, retires its `HostAs` and with it the `BlasRefs` that
+            // keep those BLASes' memory; this list, recorded before and run
+            // later, still traces the old build. (Review 2026-12-03,
+            // hwrt-ghost.md hazard B.)
+            if let Some(host) = held {
+                let refs = host.refs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                list.hold(Box::new((host, refs)));
+            }
             list.defer_host(move || {
                 if let Some(mgr) = manager() {
                     mgr.bound_step(console_tlas_va, serial);
