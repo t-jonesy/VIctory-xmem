@@ -356,6 +356,10 @@ pub fn run(
             }
         };
     }
+    #[cfg(windows)]
+    if execute {
+        victory_hle::live::start();
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
