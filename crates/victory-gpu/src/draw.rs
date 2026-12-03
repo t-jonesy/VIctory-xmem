@@ -527,6 +527,10 @@ pub(crate) struct State {
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
     reflection_miss: Option<ID3D12Resource>,
+    /// Between the marks of a call of the title's structure builder that is
+    /// skipped (`crate::builder_lean::skipping`): the builder's dispatches
+    /// are dropped. Not kept over a reset.
+    builder_skip: bool,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1309,6 +1313,11 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+    }
+
+    /// A mark of `crate::builder_lean::skipping`, at its place in the list.
+    pub(crate) fn set_builder_skip(&mut self, on: bool) {
+        self.builder_skip = on;
     }
 
     /// A host compute library bound its own pipeline, root signature and heaps.
@@ -4441,6 +4450,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // A call of the builder nothing reads the result of
+        // (`VICTORY_HW_RT_LEAN_BUILDER`): the whole call's stages.
+        if self.builder_skip && crate::pipeline::is_builder(self.pipeline as This) {
+            crate::builder_lean::dropped();
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5705,6 +5720,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
+            return false;
+        }
+        if self.builder_skip && crate::pipeline::is_builder(self.pipeline as This) {
+            crate::builder_lean::dropped();
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {

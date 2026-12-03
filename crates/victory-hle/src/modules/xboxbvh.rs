@@ -12,6 +12,12 @@
 //! kept inside them). The other exports (constructor, destructor, Morton
 //! codes, the two validations) record nothing and bind to the DLL unchanged.
 //!
+//! `VICTORY_HW_RT_LEAN_BUILDER=1` (off by default,
+//! `victory_gpu::builder_lean`): the title's export is still called for
+//! every request, but the dispatches it records run on the card only for
+//! the builds that ask a postbuild size (the one result the title reads)
+//! and the copies of those; a batch is given to it as runs, in its order.
+//!
 //! Imports bound by the loader are tapped ([`TapBuilder`]), at startup and
 //! for DLLs the title loads later, as `bink::SkipMovies` does; an export
 //! looked up with `GetProcAddress` is not (counted calls show it: none of
@@ -22,6 +28,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use victory_gpu::builder_lean as lean;
 use victory_gpu::hwrt::{XboxBatchedBuildDesc2, XboxBuildDesc, XboxBuildInputs, XboxPostbuildDesc};
 use victory_gpu::object::{HRESULT, Object};
 use victory_loader::{ImportResolver, Provenance, Resolution};
@@ -99,7 +106,18 @@ extern "system" fn build(
 ) {
     // SAFETY: export 0's type; bound only once stored.
     let title = unsafe { original::<BuildFn>(0) };
-    title(this, list, desc, num_postbuild, postbuild);
+    let call = || title(this, list, desc, num_postbuild, postbuild);
+    if lean::on() && !desc.is_null() {
+        // SAFETY: a description from the title.
+        let d = unsafe { desc.read_unaligned() };
+        let asks = num_postbuild != 0 && !postbuild.is_null();
+        match lean::plan(&[lean::Request::of(&d, asks)])[..] {
+            [lean::Run { keep: true, .. }] => call(),
+            _ => lean::skipping(list, call),
+        }
+    } else {
+        call();
+    }
     victory_gpu::hwrt::build_single(list, desc);
 }
 
@@ -111,15 +129,64 @@ extern "system" fn build_batched2(
 ) {
     // SAFETY: as above, export 1.
     let title = unsafe { original::<BuildBatched2Fn>(1) };
-    title(this, list, num_descs, descs);
+    title_builds(lean::on(), title, this, list, num_descs, descs);
     victory_gpu::hwrt::build_batched2(list, num_descs, descs);
+}
+
+/// The title's batched build export for a call's requests: all at once, or
+/// (`lean`, `victory_gpu::builder_lean`) in their order as runs, those that
+/// ask a postbuild size as ever and the others with the builder's dispatches
+/// dropped.
+fn title_builds(
+    lean: bool,
+    title: BuildBatched2Fn,
+    this: Builder,
+    list: List,
+    num_descs: u32,
+    descs: *const XboxBatchedBuildDesc2,
+) {
+    if !lean || descs.is_null() || num_descs == 0 {
+        title(this, list, num_descs, descs);
+        return;
+    }
+    let requests = (0..num_descs as usize)
+        .map(|i| {
+            // SAFETY: the title passed `num_descs` descriptions.
+            let d = unsafe { descs.add(i).read_unaligned() };
+            let asks = d.num_postbuild_info_descs != 0 && !d.postbuild_info_descs.is_null();
+            lean::Request::of(&d.desc, asks)
+        })
+        .collect::<Vec<_>>();
+    for run in lean::plan(&requests) {
+        // SAFETY: a run lies inside the title's `num_descs` descriptions.
+        let call = || title(this, list, run.len as u32, unsafe { descs.add(run.start) });
+        if run.keep {
+            call();
+        } else {
+            lean::skipping(list, call);
+        }
+    }
 }
 
 extern "system" fn copy(this: Builder, list: List, dest_va: u64, src_va: u64, mode: u32) {
     // SAFETY: as above, export 2.
     let title = unsafe { original::<CopyFn>(2) };
-    title(this, list, dest_va, src_va, mode);
+    let call = || title(this, list, dest_va, src_va, mode);
+    if lean::on() && !lean::copy(dest_va, src_va) {
+        lean::skipping(list, call);
+    } else {
+        call();
+    }
     victory_gpu::hwrt::copy_as(list, dest_va, src_va, mode);
+}
+
+/// The destinations of `num_descs` rehydrate descriptions, told as skipped.
+fn lean_rehydrated(num_descs: u32, descs: *const XboxBuildDesc) {
+    if descs.is_null() {
+        return;
+    }
+    // SAFETY: the title passed `num_descs` descriptions.
+    lean::rehydrated((0..num_descs as usize).map(|i| unsafe { descs.add(i).read_unaligned() }.dest_va));
 }
 
 extern "system" fn rehydrate_batched2(
@@ -130,7 +197,14 @@ extern "system" fn rehydrate_batched2(
     src_vas: *const u64,
 ) -> HRESULT {
     // SAFETY: as above, export 3.
-    let hr = unsafe { original::<RehydrateBatched2Fn>(3) }(this, list, num_descs, descs, src_vas);
+    let title = unsafe { original::<RehydrateBatched2Fn>(3) };
+    let call = || title(this, list, num_descs, descs, src_vas);
+    let hr = if lean::on() {
+        lean_rehydrated(num_descs, descs);
+        lean::skipping(list, call)
+    } else {
+        call()
+    };
     if hr >= 0 {
         victory_gpu::hwrt::rehydrate_batched(list, num_descs, descs);
     }
@@ -144,7 +218,14 @@ extern "system" fn rehydrate_batched(
     descs: *const XboxBuildDesc,
 ) -> HRESULT {
     // SAFETY: as above, export 4.
-    let hr = unsafe { original::<RehydrateBatchedFn>(4) }(this, list, num_descs, descs);
+    let title = unsafe { original::<RehydrateBatchedFn>(4) };
+    let call = || title(this, list, num_descs, descs);
+    let hr = if lean::on() {
+        lean_rehydrated(num_descs, descs);
+        lean::skipping(list, call)
+    } else {
+        call()
+    };
     if hr >= 0 {
         victory_gpu::hwrt::rehydrate_batched(list, num_descs, descs);
     }
@@ -159,6 +240,10 @@ extern "system" fn rehydrate_cpu(
     // SAFETY: as above, export 5.
     let hr = unsafe { original::<RehydrateCpuFn>(5) }(this, device, desc);
     if hr >= 0 {
+        if lean::on() && !desc.is_null() {
+            // SAFETY: a description from the title.
+            lean::made_on_cpu(unsafe { desc.read_unaligned() }.dest_va);
+        }
         victory_gpu::hwrt::rehydrate_on_cpu(desc);
     }
     hr
@@ -321,6 +406,51 @@ mod tests {
         assert_eq!(wrap_with(true, "XboxBvhBuilder.dll", COPY, fake), w);
         // A second DLL at another address: its own export, untapped.
         assert_eq!(wrap_with(true, "XboxBvhBuilder.dll", COPY, fake + 16), fake + 16);
+    }
+
+    static BATCHES: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+    extern "system" fn title_batched2(_: Builder, _: List, n: u32, descs: *const XboxBatchedBuildDesc2) {
+        // SAFETY: the test's descriptions.
+        let first = unsafe { descs.read_unaligned() }.desc.dest_va;
+        BATCHES.lock().unwrap().push((n, first));
+    }
+
+    /// With the lean builder the title's export gets a call's requests in
+    /// their order, as runs that ask a size or do not; without it, the call
+    /// as it came.
+    #[test]
+    fn the_titles_builder_gets_a_batch_whole_or_as_runs_in_order() {
+        let post = XboxPostbuildDesc { dest_buffer: 0x10, info_type: 0, _pad: 0 };
+        let desc = |dest_va: u64, asks: bool| {
+            // SAFETY: plain data.
+            let mut d: XboxBatchedBuildDesc2 = unsafe { std::mem::zeroed() };
+            d.desc.dest_va = dest_va;
+            d.desc.inputs.kind = 1;
+            if asks {
+                d.num_postbuild_info_descs = 1;
+                d.postbuild_info_descs = &post;
+            }
+            d
+        };
+        // Addresses no other test names (the real set is the process's).
+        let descs = [
+            desc(0x7e57_0100, false),
+            desc(0x7e57_0200, false),
+            desc(0x7e57_0300, true),
+            desc(0x7e57_0400, false),
+        ];
+        let null = std::ptr::null_mut();
+        title_builds(false, title_batched2, null, std::ptr::null(), 4, descs.as_ptr());
+        assert_eq!(std::mem::take(&mut *BATCHES.lock().unwrap()), [(4, 0x7e57_0100)]);
+        title_builds(true, title_batched2, null, std::ptr::null(), 4, descs.as_ptr());
+        assert_eq!(
+            std::mem::take(&mut *BATCHES.lock().unwrap()),
+            [(2, 0x7e57_0100), (1, 0x7e57_0300), (1, 0x7e57_0400)]
+        );
+        // The kept build's structure is real: its copy is kept, another's is not.
+        assert!(lean::copy(0x7e57_0900, 0x7e57_0300));
+        assert!(!lean::copy(0x7e57_0a00, 0x7e57_0400));
     }
 
     static RAN: AtomicUsize = AtomicUsize::new(0);
