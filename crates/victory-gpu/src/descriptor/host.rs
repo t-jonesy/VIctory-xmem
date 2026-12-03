@@ -1305,6 +1305,16 @@ impl TextureQueue {
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
+        // The slots held back for want of room on the card, and those of
+        // them counted as waiting for their memory too (looked at before
+        // they were held).
+        let both = self
+            .held
+            .keys()
+            .filter(|index| self.slots.get(index).is_some_and(|w| w.mapped == 0 && w.looks > 0))
+            .count();
+        QUEUE_HELD[0].store(self.held.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        QUEUE_HELD[1].store(both as u64, std::sync::atomic::Ordering::Relaxed);
         for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
             let Some(w) = self.slots.get(&index) else {
                 continue;
@@ -1333,6 +1343,13 @@ impl TextureQueue {
         self.scan(frame, false).1
     }
 }
+
+/// Slots of the texture queue held back for want of room on the card at the
+/// last census, and those of them the census counts as waiting for their
+/// memory too (the report's: "waiting for their memory" alone is mostly the
+/// title's own streaming).
+pub(crate) static QUEUE_HELD: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
