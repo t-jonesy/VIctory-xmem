@@ -157,9 +157,85 @@ static void vk_init(const char *spv_path)
    oaddr = vkGetBufferDeviceAddress(vdev, &bdai);
 }
 
+/* Pipelined: a command pool and a 1 MiB buffer per round; round r-2's pool and memory are freed once
+ * its fence has signalled while rounds r-1 and r still run, so the deferred frees' records name
+ * submissions in flight and the reaper has to wait for the card. */
+#define DEPTH 3
+static int pipelined(int rounds, uint32_t iters)
+{
+   VkCommandPool pools[DEPTH] = {0};
+   VkFence fences[DEPTH] = {0};
+   VkDeviceMemory mems[DEPTH] = {0};
+   VkBuffer bufs[DEPTH] = {0};
+   int ok = 1;
+   for (int round = 0; round < rounds + DEPTH; round++) {
+      const int s = round % DEPTH;
+      if (pools[s]) {
+         CHECK(vkWaitForFences(vdev, 1, &fences[s], VK_TRUE, UINT64_MAX));
+         vkDestroyCommandPool(vdev, pools[s], NULL);
+         vkDestroyBuffer(vdev, bufs[s], NULL);
+         vkFreeMemory(vdev, mems[s], NULL);
+         vkDestroyFence(vdev, fences[s], NULL);
+         pools[s] = VK_NULL_HANDLE;
+      }
+      if (round >= rounds)
+         continue;
+      VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                .size = 1 << 20,
+                                .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
+      CHECK(vkCreateBuffer(vdev, &bci, NULL, &bufs[s]));
+      VkMemoryRequirements mr;
+      vkGetBufferMemoryRequirements(vdev, bufs[s], &mr);
+      VkMemoryAllocateFlagsInfo mafi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+      VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &mafi,
+                                  .allocationSize = mr.size,
+                                  .memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+      CHECK(vkAllocateMemory(vdev, &mai, NULL, &mems[s]));
+      CHECK(vkBindBufferMemory(vdev, bufs[s], mems[s], 0));
+      VkBufferDeviceAddressInfo bdai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = bufs[s]};
+      const VkDeviceAddress scratch = vkGetBufferDeviceAddress(vdev, &bdai);
+
+      VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = qfam};
+      CHECK(vkCreateCommandPool(vdev, &cpi, NULL, &pools[s]));
+      VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                          .commandPool = pools[s], .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                          .commandBufferCount = 1};
+      VkCommandBuffer cb;
+      CHECK(vkAllocateCommandBuffers(vdev, &cbai, &cb));
+      VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+      CHECK(vkBeginCommandBuffer(cb, &bi));
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cpipe);
+      for (int i = 0; i < 3000; i++) {
+         /* even: write the round's own buffer (mode 1); odd: spin and write the shared output (mode 0) */
+         struct pc pc = (i & 1) ? (struct pc){oaddr, 0, 0, iters, 0, (uint32_t)i}
+                                : (struct pc){oaddr, scratch, 1, 0, 1, (uint32_t)i};
+         vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+         vkCmdDispatch(cb, 1, 1, 1);
+      }
+      CHECK(vkEndCommandBuffer(cb));
+      VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      CHECK(vkCreateFence(vdev, &fci, NULL, &fences[s]));
+      VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+      CHECK(vkQueueSubmit(vq, 1, &si, fences[s]));
+   }
+   CHECK(vkQueueWaitIdle(vq));
+   for (int i = 0; i < 64; i++)
+      ok &= omap[i] != 0;
+   return ok;
+}
+
 int main(int argc, char **argv)
 {
+   /* keep_test [spin.spv] [--pipelined [rounds [iters]]] */
    vk_init(argc > 1 ? argv[1] : "spin.spv");
+   if (argc > 2 && !strcmp(argv[2], "--pipelined")) {
+      int ok = pipelined(argc > 3 ? atoi(argv[3]) : 60, argc > 4 ? (uint32_t)atoi(argv[4]) : 4000);
+      printf("%s\n", ok ? "PASS" : "FAIL");
+      vkDestroyDevice(vdev, NULL);
+      return !ok;
+   }
    for (int round = 0; round < 40; round++) {
       VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = qfam};
       CHECK(vkCreateCommandPool(vdev, &cpi, NULL, &cpool));

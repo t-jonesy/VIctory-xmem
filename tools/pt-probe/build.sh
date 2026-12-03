@@ -6,6 +6,8 @@
 # mapping them. Run it with VK_DRIVER_FILES pointing at the Mesa built from patches/, and count the
 # GEM_VA ioctls:
 #   strace -f -e trace=ioctl -o st.txt ./keep_test spin.spv; grep -c '0x64, 0x48,' st.txt   # GEM_VA
+# keep_test spin.spv --pipelined [rounds [iters]]: a pool and a 1 MiB buffer per round, freed two rounds later
+# while the next rounds still run (deferred VA2 frees that must wait for the card; VICTORY_DRV_VA2_REAPER).
 #
 # va2_test: no Vulkan; checks the proposed AMDGPU_GEM_VA2 ioctl on the running kernel (map, replace,
 # clear, unmap, rollback, PRT, a 256-op call, and whether unmaps wait for a busy GFX job). Needs a
