@@ -1955,17 +1955,23 @@ mod tests {
         host.pipeline(&vs, &ps).unwrap();
         // The runtime checks the container hash: no hash or a wrong one is
         // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
-        // value; ours works with older ones too.)
+        // value; ours works with older ones too.) vkd3d ignores the checksum,
+        // so a wrong digest accepted means the runtime checks neither.
         let mut wrong = ps.dxil[4..20].to_vec();
         wrong[0] ^= 1;
-        for digest in [&[0u8; 16][..], &wrong] {
-            let mut other = ps.clone();
-            other.dxil[4..20].copy_from_slice(digest);
-            assert!(
-                host.pipeline(&vs, &other).is_err(),
-                "digest {digest:02x?} accepted"
-            );
+        let mut other = ps.clone();
+        other.dxil[4..20].copy_from_slice(&wrong);
+        if host.pipeline(&vs, &other).is_ok() {
+            eprintln!("the runtime ignores the container hash; checksum check skipped");
+            return;
         }
+        let none = [0u8; 16];
+        let mut other = ps.clone();
+        other.dxil[4..20].copy_from_slice(&none);
+        assert!(
+            host.pipeline(&vs, &other).is_err(),
+            "digest {none:02x?} accepted"
+        );
     }
 
     #[test]

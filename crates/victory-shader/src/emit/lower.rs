@@ -6407,8 +6407,11 @@ impl<'a> Lower<'a> {
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        // +0 + acc: the sign of a zero addend comes out of the addition.
-        let sum = self.s.m.bin(c, Bin::Add, zero, acc);
+        // +0 + acc is +0 whatever the sign of a zero addend; written as a
+        // comparison because the host compiler folds the addition to `acc`
+        // (which can be -0).
+        let acc_zero = self.s.m.cmp(c, pred::OEQ, acc, zero);
+        let sum = self.s.m.select(c, acc_zero, zero, acc);
         self.s.m.select(c, z, sum, fused)
     }
 
