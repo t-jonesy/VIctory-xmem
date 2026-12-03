@@ -968,7 +968,12 @@ impl Memory {
     /// the write watch here: the submission's asking stands.)
     fn land(&mut self, address: u64) {
         let page = address / PAGE;
-        if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
+        // A page that is whole on the card is there by our own table: the
+        // kernel does not count it in the working set, and a byte of each of
+        // its 16 pages was read over the bus (56 us a call). That table knows
+        // whether the page is there, not what is in it: the header is read
+        // below, each time.
+        if !crate::texture::gpu_mapped((page * PAGE) as *const u8, PAGE as usize) {
             return;
         }
         let Some((len, header)) = self.packed_at(address) else {
