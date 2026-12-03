@@ -1223,9 +1223,77 @@ pub(crate) const ALLOCATOR_TRIM: u64 = 60;
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Remakes for age left out with [`keep_host_buffers`] on: of lists' allocators,
+/// of preludes'. One per allocator and [`ALLOCATOR_TRIM`], as many as the
+/// remakes it spared.
+pub(crate) static ALLOCATOR_KEPT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether an allocator made `age_ms` ago is made anew at its reset: past
+/// [`ALLOCATOR_TRIM`], unless host command memory is kept (`keep`) and the
+/// card's memory is within its budget (`over_budget` false).
+fn remake_for_age(age_ms: u64, keep: bool, over_budget: bool) -> bool {
+    age_ms >= ALLOCATOR_TRIM * 1000 && (!keep || over_budget)
+}
+
+/// Whether the command memory host lists and preludes hold is kept rather
+/// than given back and made again: `VICTORY_KEEP_HOST_BUFFERS=1`.
+///
+/// What an allocator holds is the driver's (RADV's) command memory: each
+/// command buffer's command blocks (80 KiB, doubled as a recording outgrows
+/// them, the largest kept at a reset) and its upload block (16 KiB, doubled
+/// likewise), each a buffer of its own in the card's memory. An allocator
+/// made anew (every [`ALLOCATOR_TRIM`] seconds for each list, [`allocator_refresh`])
+/// frees all of them when the old one is dropped, and the new one's command
+/// buffers grow back block by block, each growth freeing the smaller block at
+/// the next reset. Every free unmaps the buffer from the card's address space,
+/// and the kernel's page-table update for an unmap waits for all work queued in
+/// the process's address space; the next submission waits for that update and
+/// flushes the card's TLB (kernel trace n29: 120 such buffers made and 150 freed
+/// a second in play, on the list threads and at resets on the landing threads;
+/// some 380 of 834 graphics jobs in 5 s that flushed the TLB came right after
+/// such frees). With this on, allocators are not made anew for age while the
+/// card's memory is within its budget: a list's command memory stays at the
+/// largest it recorded, as between two remakes it grows to anyway.
+pub(crate) fn keep_host_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_KEEP_HOST_BUFFERS");
+        tracing::info!(on, "host command memory kept (VICTORY_KEEP_HOST_BUFFERS)");
+        on
+    })
+}
+
+/// Whether the card's memory in use was at or over its budget at a look at
+/// most a tenth of a second ago (no budget known: not over).
+pub(crate) fn card_over_budget_lately() -> bool {
+    // The tenth of a second of the last look, counted from 1, and its answer
+    // in the lowest bit.
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = now_ms() / 100 + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if last >> 1 == tenth {
+        return last & 1 != 0;
+    }
+    let over = host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, used, ..]| budget != 0 && used >= budget);
+    LAST.store((tenth << 1) | u64::from(over), Ordering::Relaxed);
+    over
+}
+
 fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> bool {
     let now = now_ms();
-    if now.saturating_sub(slot.1) < ALLOCATOR_TRIM * 1000 {
+    let age = now.saturating_sub(slot.1);
+    if age < ALLOCATOR_TRIM * 1000 {
+        return false;
+    }
+    let keep = keep_host_buffers();
+    if !remake_for_age(age, keep, keep && card_over_budget_lately()) {
+        // Kept: counted once a trim period, as a remake it spares.
+        slot.1 = now;
+        let preludes = std::ptr::eq(count, &ALLOCATOR_TRIMS[1]);
+        ALLOCATOR_KEPT[usize::from(preludes)].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let Some(host) = host() else {
@@ -1246,6 +1314,110 @@ fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> b
             slot.1 = now;
             false
         }
+    }
+}
+
+/// Command allocators made and let go a second, by why, from the counts
+/// since the start: [made with a new host list, with a new prelude, remade
+/// for age (lists, preludes); let go with a host list dropped, a prelude let
+/// go; remakes for age left out ([`keep_host_buffers`])]. Each allocator made
+/// is driver command memory made (a command buffer's 80 KiB command block and
+/// 16 KiB upload block, and more as they grow); each one let go frees what it
+/// held, an unmap of each block from the card's address space (and remade
+/// ones are both).
+fn command_memory_rates(
+    before: &[u64; COMMAND_COUNTS],
+    now: &[u64; COMMAND_COUNTS],
+    secs: f64,
+) -> [f64; COMMAND_COUNTS] {
+    std::array::from_fn(|i| now[i].saturating_sub(before[i]) as f64 / secs.max(1e-3))
+}
+
+const COMMAND_COUNTS: usize = 7;
+
+fn command_counts() -> [u64; COMMAND_COUNTS] {
+    let l = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    [
+        l(&LISTS[0]),
+        l(&LISTS[1]),
+        l(&ALLOCATOR_TRIMS[0]),
+        l(&ALLOCATOR_TRIMS[1]),
+        l(&LISTS_GONE),
+        l(&PRELUDE_POOL_STATS[2]),
+        l(&ALLOCATOR_KEPT[0]) + l(&ALLOCATOR_KEPT[1]),
+    ]
+}
+
+/// The line of [`command_memory_rates`], each second.
+fn command_memory_line() {
+    static LAST: Mutex<Option<(crate::clock::Instant, [u64; COMMAND_COUNTS])>> = Mutex::new(None);
+    let now = command_counts();
+    let at = crate::clock::Instant::now();
+    let before = LAST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace((at, now));
+    let Some((then, before)) = before else {
+        return;
+    };
+    let rates = command_memory_rates(&before, &now, at.duration_since(then).as_secs_f64());
+    let [lists, pre, aged, aged_pre, gone, pre_gone, kept] = rates;
+    let made = lists + pre + aged + aged_pre;
+    let let_go = aged + aged_pre + gone + pre_gone;
+    tracing::info!(
+        "host command allocators a second (each with the driver's command memory, buffers made or freed and \
+         mapped or unmapped on the card): made {made:.1} (new host lists {lists:.1}, new preludes {pre:.1}, \
+         remade for age {:.1}), let go {let_go:.1} (remade for age {:.1}, host lists dropped {gone:.1}, \
+         preludes let go {pre_gone:.1}); remakes for age left out {kept:.1} (VICTORY_KEEP_HOST_BUFFERS {})",
+        aged + aged_pre,
+        aged + aged_pre,
+        if keep_host_buffers() { "on" } else { "off" },
+    );
+}
+
+#[cfg(test)]
+mod keep_tests {
+    use super::{ALLOCATOR_TRIM, COMMAND_COUNTS, command_memory_rates, remake_for_age};
+
+    const AGE: u64 = ALLOCATOR_TRIM * 1000;
+
+    #[test]
+    fn young_allocators_are_kept_either_way() {
+        for keep in [false, true] {
+            for over in [false, true] {
+                assert!(!remake_for_age(AGE - 1, keep, over));
+                assert!(!remake_for_age(0, keep, over));
+            }
+        }
+    }
+
+    #[test]
+    fn old_allocators_are_remade_without_the_switch() {
+        assert!(remake_for_age(AGE, false, false));
+        assert!(remake_for_age(AGE * 10, false, true));
+    }
+
+    #[test]
+    fn with_the_switch_old_allocators_stay_within_the_budget() {
+        assert!(!remake_for_age(AGE, true, false));
+        assert!(!remake_for_age(u64::MAX, true, false));
+    }
+
+    #[test]
+    fn with_the_switch_old_allocators_go_past_the_budget() {
+        assert!(remake_for_age(AGE, true, true));
+    }
+
+    #[test]
+    fn rates_are_differences_a_second() {
+        let before = [10, 0, 5, 1, 100, 0, 7];
+        let now = [20, 0, 5, 3, 160, 0, 7];
+        let r = command_memory_rates(&before, &now, 2.0);
+        assert_eq!(r, [5.0, 0.0, 0.0, 1.0, 30.0, 0.0, 0.0]);
+        // A count that went down (none should) is no negative rate.
+        let r = command_memory_rates(&now, &before, 1.0);
+        assert!(r.iter().all(|&v| v >= 0.0));
+        assert_eq!(r.len(), COMMAND_COUNTS);
     }
 }
 
@@ -1895,9 +2067,14 @@ impl Counted {
     }
 }
 
+/// Host lists dropped since the start (with their allocators, and the
+/// driver's command memory those hold).
+static LISTS_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for Counted {
     fn drop(&mut self) {
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LISTS_GONE.fetch_add(1, Ordering::Relaxed);
         self.used();
     }
 }
@@ -7519,6 +7696,7 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             write_pages::line(frames);
             late_line(frames);
+            command_memory_line();
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             rec::line(frames);
