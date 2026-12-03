@@ -2781,6 +2781,7 @@ pub(crate) fn report_line(frames: f64) {
     if !requested() {
         return;
     }
+    crate::builder_lean::report(frames);
     let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let [dw, dp, dn] = DISPATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     tracing::info!(
