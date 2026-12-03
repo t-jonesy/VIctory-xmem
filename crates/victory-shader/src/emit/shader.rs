@@ -116,6 +116,12 @@ pub const USER_MEMORY_CARD: u32 = 0x10A;
 /// extent, origin, direction and inverse direction (ten floats); four
 /// dwords back. The host's shader compiler makes the instruction of it.
 pub const OP_BVH64_INTERSECT_RAY: u32 = 0x5642_4836;
+/// The DXIL operation of ours for a read of memory at the card's own
+/// address ([`super::card_reads`]): the address (two dwords, low first) and
+/// how many dwords (1-4, a constant); four dwords back, those past the count
+/// undefined. dxil-spirv writes it as a `RADV.bvh64` extended instruction
+/// (2-5 for 1-4 dwords), RADV's front end as a global load.
+pub const OP_CARD_LOAD: u32 = 0x5642_4837;
 
 pub const USER_RECORDS: u32 = 0x107;
 pub const RECORDS_SPACE: u32 = 0x40_0000;

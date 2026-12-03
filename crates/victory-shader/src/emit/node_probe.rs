@@ -2,21 +2,15 @@
 //! writes them through a UAV and the consumer reads them after a UAV barrier.
 
 use super::bitcode::{Attr, Bin, Cast, Term, V};
-use super::shader::{OP_BVH64_INTERSECT_RAY, Shader, flags};
+use super::shader::{OP_BVH64_INTERSECT_RAY, OP_CARD_LOAD, Shader, flags};
 use crate::bvh;
 
 /// Reconstruct the card's canonical VA from 256-byte units, add a node
 /// offset in 64-byte units, and encode the BVH64 pointer.
 pub(super) fn card_pointer(s: &mut Shader, c: usize, base: [V; 2], offset: V, kind: V) -> V {
     let i64t = s.m.int(64);
-    let [k3, k6, k8, k16, k40] = [3, 6, 8, 16, 40].map(|n| s.m.int_const(i64t, n));
-    let lo = s.m.cast(c, Cast::ZExt, base[0], i64t);
-    let hi = s.m.cast(c, Cast::ZExt, base[1], i64t);
-    let lo = s.m.bin(c, Bin::Shl, lo, k8);
-    let hi = s.m.bin(c, Bin::Shl, hi, k40);
-    let base48 = s.m.bin(c, Bin::Or, lo, hi);
-    let base_shl = s.m.bin(c, Bin::Shl, base48, k16);
-    let base_va = s.m.bin(c, Bin::AShr, base_shl, k16);
+    let [k3, k6] = [3, 6].map(|n| s.m.int_const(i64t, n));
+    let base_va = card_base(s, c, base);
     let offset = s.m.bin(c, Bin::Shl, offset, k6);
     let node_va = s.m.bin(c, Bin::Add, base_va, offset);
     let node = s.m.bin(c, Bin::LShr, node_va, k3);
@@ -24,6 +18,41 @@ pub(super) fn card_pointer(s: &mut Shader, c: usize, base: [V; 2], offset: V, ki
     let address = s.m.bin(c, Bin::And, node, address_bits);
     let kind = s.m.cast(c, Cast::ZExt, kind, i64t);
     s.m.bin(c, Bin::Or, address, kind)
+}
+
+/// The card's canonical 64-bit address of a place given in 256-byte units
+/// (32 bits, then 8): sign-extended from bit 47.
+pub(super) fn card_base(s: &mut Shader, c: usize, base: [V; 2]) -> V {
+    let i64t = s.m.int(64);
+    let [k8, k16, k40] = [8, 16, 40].map(|n| s.m.int_const(i64t, n));
+    let lo = s.m.cast(c, Cast::ZExt, base[0], i64t);
+    let hi = s.m.cast(c, Cast::ZExt, base[1], i64t);
+    let lo = s.m.bin(c, Bin::Shl, lo, k8);
+    let hi = s.m.bin(c, Bin::Shl, hi, k40);
+    let base48 = s.m.bin(c, Bin::Or, lo, hi);
+    let base_shl = s.m.bin(c, Bin::Shl, base48, k16);
+    s.m.bin(c, Bin::AShr, base_shl, k16)
+}
+
+/// [`OP_CARD_LOAD`]: `n` (1-4) dwords at the card's address `va` (64 bits),
+/// as four (those past `n` undefined).
+pub(super) fn card_load(s: &mut Shader, c: usize, va: V, n: u8) -> [V; 4] {
+    let (i32t, i64t) = (s.t.i32, s.m.int(64));
+    let k32 = s.m.int_const(i64t, 32);
+    let lo = s.m.cast(c, Cast::Trunc, va, i32t);
+    let hi = s.m.bin(c, Bin::LShr, va, k32);
+    let hi = s.m.cast(c, Cast::Trunc, hi, i32t);
+    let count = s.m.i32(u32::from(n));
+    s.flags |= flags::INT64;
+    let r = s.op(
+        c,
+        "cardLoad",
+        Attr::ReadOnly,
+        s.t.cbuf_ret,
+        OP_CARD_LOAD,
+        &[lo, hi, count],
+    );
+    std::array::from_fn(|k| s.m.extract(c, r, k as u32))
 }
 
 pub(super) fn card_result(s: &mut Shader, c: usize, missing_triangle: V, found: V) -> [V; 4] {
@@ -204,6 +233,67 @@ pub fn node_probe() -> Vec<u8> {
     s.finish()
 }
 
+/// Reads of [`card_load_probe`]: byte of the probe's nodes, dwords.
+const CARD_LOADS: [(u32, u8); 3] = [(0, 4), (72, 3), (252, 1)];
+pub const CARD_LOAD_CASES: usize = CARD_LOADS.len();
+/// Where [`card_load_probe`] stores what it read, 16 bytes a read.
+pub const CARD_LOAD_RESULT: u32 = 384;
+
+/// Reads of the nodes [`node_probe_writer`] wrote, at the card's own
+/// address of the buffer ([`OP_CARD_LOAD`], the address as the node probe
+/// takes it); what was read goes to [`CARD_LOAD_RESULT`].
+pub fn card_load_probe() -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let b = s.entry;
+    let buffer = s.root_uav_handle(0);
+    let (i32t, res) = (s.t.i32, s.t.res_ret);
+    let (undef, align) = (s.m.undef(i32t), s.m.i32(4));
+    let (at, two) = (s.m.i32(NODE_PROBE_ADDRESS), s.m.i8(3));
+    let address = s.op(
+        b,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        res,
+        139,
+        &[buffer, at, undef, two, align],
+    );
+    let address: [_; 2] = std::array::from_fn(|k| {
+        let f = s.m.extract(b, address, k as u32);
+        s.m.cast(b, Cast::Bitcast, f, i32t)
+    });
+    let base = card_base(&mut s, b, address);
+    let i64t = s.m.int(64);
+    for (case, (byte, n)) in CARD_LOADS.into_iter().enumerate() {
+        let offset = s.m.int_const(i64t, i64::from(byte));
+        let va = s.m.bin(b, Bin::Add, base, offset);
+        let read = card_load(&mut s, b, va, n);
+        let mut store = vec![buffer, s.m.i32(CARD_LOAD_RESULT + 16 * case as u32), undef];
+        store.extend(read);
+        store.extend([s.m.i8((1u8 << n) - 1), align]);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &store,
+        );
+    }
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
+/// Whether [`card_load_probe`] read the nodes' own dwords (`results`: four
+/// dwords a read from [`CARD_LOAD_RESULT`], those past the read 0).
+pub fn card_load_probe_matches(results: &[[u32; 4]; CARD_LOAD_CASES]) -> bool {
+    let words = node_probe_data();
+    CARD_LOADS.iter().zip(results).all(|(&(byte, n), got)| {
+        let at = byte as usize / 4;
+        (0..4).all(|k| got[k] == if k < usize::from(n) { words[at + k] } else { 0 })
+    })
+}
+
 pub fn node_probe_matches(results: &[[u32; 4]; NODE_PROBE_CASES]) -> bool {
     let [hit_num, hit_den, ..] = results[2].map(f32::from_bits);
     let [miss_num, miss_den, ..] = results[3].map(f32::from_bits);
@@ -218,6 +308,29 @@ pub fn node_probe_matches(results: &[[u32; 4]; NODE_PROBE_CASES]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_load_probe_matches_the_nodes_it_reads_and_nothing_else() {
+        let words = node_probe_data();
+        let mut right = [[0u32; 4]; CARD_LOAD_CASES];
+        for (r, &(byte, n)) in right.iter_mut().zip(&CARD_LOADS) {
+            let at = byte as usize / 4;
+            r[..usize::from(n)].copy_from_slice(&words[at..at + usize::from(n)]);
+        }
+        assert!(card_load_probe_matches(&right));
+        // A read of zeros (an address not reached), or one dword off.
+        assert!(!card_load_probe_matches(&[[0; 4]; CARD_LOAD_CASES]));
+        let mut off = right;
+        off[1][0] = words[17];
+        assert!(!card_load_probe_matches(&off));
+        // The buffer's room: the reads stay inside the nodes and the results
+        // inside the buffer, past the node probe's.
+        assert!(CARD_LOADS.iter().all(|&(b, n)| b + 4 * u32::from(n) <= 256));
+        let end = NODE_PROBE_RESULT + 16 * NODE_PROBE_CASES as u32;
+        assert!(CARD_LOAD_RESULT >= end);
+        assert!(CARD_LOAD_RESULT + 16 * CARD_LOAD_CASES as u32 <= NODE_PROBE_BYTES);
+        assert!(!card_load_probe().is_empty());
+    }
 
     #[test]
     fn mixed_probe_nodes_match_the_software_reference() {
