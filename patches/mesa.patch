@@ -318,7 +318,7 @@ index 0000000..ec14814
 +
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
-index ea78270..1f35bad 100644
+index ea78270..125373c 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 @@ -14,6 +14,7 @@
@@ -415,7 +415,7 @@ index ea78270..1f35bad 100644
     size = align64(size, getpagesize());
  
     if (bo_flags & RADEON_FLAG_VM_UPDATE_WAIT) {
-@@ -80,6 +135,251 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
+@@ -80,6 +135,257 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
     return r;
  }
  
@@ -427,6 +427,12 @@ index ea78270..1f35bad 100644
 +
 +   if (!last && (now - then < 10000000000ll || p_atomic_cmpxchg(&ws->va2.reported, then, now) != then))
 +      return;
++   /* Final lines: once per change, and not for winsys that never did anything (device enumeration). */
++   if (last && p_atomic_read(&ws->va2.calls) == ws->va2.printed_calls &&
++       p_atomic_read(&ws->va2.deferred) == ws->va2.printed_deferred)
++      return;
++   ws->va2.printed_calls = p_atomic_read(&ws->va2.calls);
++   ws->va2.printed_deferred = p_atomic_read(&ws->va2.deferred);
 +
 +   const uint64_t calls = p_atomic_read(&ws->va2.calls), ops = p_atomic_read(&ws->va2.ops);
 +   fprintf(stderr,
@@ -667,7 +673,7 @@ index ea78270..1f35bad 100644
  static uint64_t
  radv_amdgpu_canonicalize_va(uint64_t va)
  {
-@@ -153,7 +453,7 @@ radv_amdgpu_virtual_bo_bind_low_null_prt(struct radv_amdgpu_winsys *ws, struct r
+@@ -153,7 +459,7 @@ radv_amdgpu_virtual_bo_bind_low_null_prt(struct radv_amdgpu_winsys *ws, struct r
        const uint64_t chunk_size = MIN2(bo_size, ws->null_prt_bug.bo->size);
        int r;
  
@@ -676,7 +682,7 @@ index ea78270..1f35bad 100644
                                 low_va + bo_offset + offset, 0, 0, ops);
        if (r)
           return r;
-@@ -170,7 +470,7 @@ radv_amdgpu_virtual_bo_init_mapping(struct radv_amdgpu_winsys *ws, struct radv_a
+@@ -170,7 +476,7 @@ radv_amdgpu_virtual_bo_init_mapping(struct radv_amdgpu_winsys *ws, struct radv_a
  {
     int r;
  
@@ -685,7 +691,7 @@ index ea78270..1f35bad 100644
     if (r)
        return r;
  
-@@ -189,7 +489,7 @@ radv_amdgpu_virtual_bo_clear_mapping(struct radv_amdgpu_winsys *ws, struct radv_
+@@ -189,7 +495,7 @@ radv_amdgpu_virtual_bo_clear_mapping(struct radv_amdgpu_winsys *ws, struct radv_
  {
     int r;
  
@@ -694,7 +700,7 @@ index ea78270..1f35bad 100644
     if (r)
        return r;
  
-@@ -197,7 +497,7 @@ radv_amdgpu_virtual_bo_clear_mapping(struct radv_amdgpu_winsys *ws, struct radv_
+@@ -197,7 +503,7 @@ radv_amdgpu_virtual_bo_clear_mapping(struct radv_amdgpu_winsys *ws, struct radv_
        /* Clear the "LOW" address space mapping when it's released. */
        const uint64_t low_va = radv_amdgpu_virtual_bo_get_low_addr(ws, bo);
  
@@ -703,7 +709,7 @@ index ea78270..1f35bad 100644
     }
  
     return r;
-@@ -209,8 +509,9 @@ radv_amdgpu_virtual_bo_map(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_win
+@@ -209,8 +515,9 @@ radv_amdgpu_virtual_bo_map(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_win
  {
     int r;
  
@@ -715,7 +721,7 @@ index ea78270..1f35bad 100644
     if (r)
        return r;
  
-@@ -218,8 +519,9 @@ radv_amdgpu_virtual_bo_map(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_win
+@@ -218,8 +525,9 @@ radv_amdgpu_virtual_bo_map(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_win
        /* Bind the "LOW" address space to the same BO. */
        const uint64_t low_va = radv_amdgpu_virtual_bo_get_low_addr(ws, parent);
  
@@ -727,7 +733,7 @@ index ea78270..1f35bad 100644
        if (r)
           return r;
     }
-@@ -234,7 +536,8 @@ radv_amdgpu_virtual_bo_unmap(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_w
+@@ -234,7 +542,8 @@ radv_amdgpu_virtual_bo_unmap(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_w
  {
     int r;
  
@@ -737,38 +743,20 @@ index ea78270..1f35bad 100644
     if (r)
        return r;
  
-@@ -251,101 +554,1571 @@ radv_amdgpu_virtual_bo_unmap(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_w
-    return r;
- }
- 
--static VkResult
--radv_amdgpu_winsys_bo_virtual_bind(struct radeon_winsys *_ws, struct radeon_winsys_bo *_parent, uint64_t offset,
--                                   uint64_t size, struct radeon_winsys_bo *_bo, uint64_t bo_offset)
-+static VkResult
-+radv_amdgpu_winsys_bo_virtual_bind(struct radeon_winsys *_ws, struct radeon_winsys_bo *_parent, uint64_t offset,
-+                                   uint64_t size, struct radeon_winsys_bo *_bo, uint64_t bo_offset)
-+{
-+   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
-+   struct radv_amdgpu_winsys_bo *parent = (struct radv_amdgpu_winsys_bo *)_parent;
-+   struct radv_amdgpu_winsys_bo *bo = (struct radv_amdgpu_winsys_bo *)_bo;
-+   int r;
-+
-+   assert(parent->base.is_virtual);
-+   assert(!bo || !bo->base.is_virtual);
-+
-+   /* When the BO is NULL, AMDGPU will reset the PTE VA range to the initial state. Otherwise, it
-+    * will first unmap all existing VA that overlap the requested range and then map.
-+    */
+@@ -266,86 +575,1556 @@ radv_amdgpu_winsys_bo_virtual_bind(struct radeon_winsys *_ws, struct radeon_wins
+    /* When the BO is NULL, AMDGPU will reset the PTE VA range to the initial state. Otherwise, it
+     * will first unmap all existing VA that overlap the requested range and then map.
+     */
 +   /* VICTORY_DRV_VA2: once memory that is not always valid was bound, any op may take such a mapping
 +    * away, so the whole resource keeps the old ioctl. */
 +   if (bo && !bo->base.is_local)
 +      parent->va2_shared = true;
 +   radv_amdgpu_va2_legacy += parent->va2_shared;
-+   if (bo) {
-+      r = radv_amdgpu_virtual_bo_map(ws, parent, offset, size, bo, bo_offset);
-+   } else {
-+      r = radv_amdgpu_virtual_bo_unmap(ws, parent, offset, size);
-+   }
+    if (bo) {
+       r = radv_amdgpu_virtual_bo_map(ws, parent, offset, size, bo, bo_offset);
+    } else {
+       r = radv_amdgpu_virtual_bo_unmap(ws, parent, offset, size);
+    }
 +   radv_amdgpu_va2_legacy -= parent->va2_shared;
 +
 +   if (r) {
@@ -2101,28 +2089,18 @@ index ea78270..1f35bad 100644
 +
 +static void
 +radv_amdgpu_um_bo_gone(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo)
- {
--   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
--   struct radv_amdgpu_winsys_bo *parent = (struct radv_amdgpu_winsys_bo *)_parent;
--   struct radv_amdgpu_winsys_bo *bo = (struct radv_amdgpu_winsys_bo *)_bo;
--   int r;
++{
 +   struct radv_amdgpu_um *um = ws->um;
- 
--   assert(parent->base.is_virtual);
--   assert(!bo || !bo->base.is_virtual);
++
 +   if (um && bo->um_listed && p_atomic_read(&um->dirty_count)) {
 +      simple_mtx_lock(&um->lock);
 +      radv_amdgpu_um_flush_locked(ws, um);
 +      simple_mtx_unlock(&um->lock);
 +   }
  
--   /* When the BO is NULL, AMDGPU will reset the PTE VA range to the initial state. Otherwise, it
--    * will first unmap all existing VA that overlap the requested range and then map.
--    */
--   if (bo) {
--      r = radv_amdgpu_virtual_bo_map(ws, parent, offset, size, bo, bo_offset);
--   } else {
--      r = radv_amdgpu_virtual_bo_unmap(ws, parent, offset, size);
+-   if (r) {
+-      fprintf(stderr, "radv/amdgpu: Failed to replace a PRT VA region (%d).\n", r);
+-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +   if (um && bo->um_aliases) {
 +      struct radv_amdgpu_va2_batch batch;
 +      simple_mtx_lock(&um->lock);
@@ -2142,9 +2120,7 @@ index ea78270..1f35bad 100644
 +      simple_mtx_unlock(&um->lock);
     }
  
--   if (r) {
--      fprintf(stderr, "radv/amdgpu: Failed to replace a PRT VA region (%d).\n", r);
--      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-   return VK_SUCCESS;
 +   if (um && bo->um_shown) {
 +      struct radv_amdgpu_va2_batch batch;
 +      simple_mtx_lock(&um->lock);
@@ -2165,9 +2141,8 @@ index ea78270..1f35bad 100644
 +      radv_amdgpu_va2_legacy -= shared;
 +      radv_amdgpu_va2_end(&batch, began);
 +      simple_mtx_unlock(&um->lock);
-    }
- 
--   return VK_SUCCESS;
++   }
++
 +   if (um)
 +      radv_amdgpu_um_unlist_bo(um, bo);
 +
@@ -2376,7 +2351,7 @@ index ea78270..1f35bad 100644
  }
  
  static void
-@@ -355,7 +2128,14 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
+@@ -355,7 +2134,14 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
     struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
     int r;
  
@@ -2391,7 +2366,7 @@ index ea78270..1f35bad 100644
     if (r) {
        fprintf(stderr, "radv/amdgpu: Failed to clear a PRT VA region (%d).\n", r);
     }
-@@ -364,6 +2144,106 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
+@@ -364,6 +2150,106 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
     FREE(bo);
  }
  
@@ -2498,7 +2473,7 @@ index ea78270..1f35bad 100644
  static void
  radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
  {
-@@ -377,14 +2257,44 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -377,14 +2263,44 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
        return;
     }
  
@@ -2543,7 +2518,7 @@ index ea78270..1f35bad 100644
     if (bo->flags & RADEON_FLAG_VM_PAD_1PAGE) {
        /* Unmap the VM padding separately because the ioctl can only unmap one mapping at a time. */
        radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, 4096, bo->base.va + align64(bo->base.size, 4096), 0, 0,
-@@ -392,6 +2302,12 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -392,6 +2308,12 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
     }
  
     radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP);
@@ -2556,7 +2531,7 @@ index ea78270..1f35bad 100644
     ac_drm_bo_free(ws->dev, bo->bo);
  
     if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
-@@ -539,10 +2455,23 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -539,10 +2461,23 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
      */
     *out_bo = NULL;
  
@@ -2580,7 +2555,16 @@ index ea78270..1f35bad 100644
  
     unsigned virt_alignment = alignment;
     if (size >= ws->info.pte_fragment_size)
-@@ -815,6 +2744,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+@@ -609,7 +2544,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+    if (!(flags & RADEON_FLAG_IMPLICIT_SYNC))
+       request.flags |= AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
+    if ((initial_domain & RADEON_DOMAIN_VRAM_GTT) && (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) &&
+-       ((ws->perftest & RADV_PERFTEST_LOCAL_BOS) || (flags & RADEON_FLAG_PREFER_LOCAL_BO))) {
++       ((ws->perftest & RADV_PERFTEST_LOCAL_BOS) || (flags & RADEON_FLAG_PREFER_LOCAL_BO) || ws->va2.local)) {
+       bo->base.is_local = true;
+       request.flags |= AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
+    }
+@@ -815,6 +2750,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
  
@@ -2592,7 +2576,7 @@ index ea78270..1f35bad 100644
     bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -1212,7 +3146,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
+@@ -1212,7 +3152,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
     /* Do not add the BO to the global list if it's a local BO because the
      * kernel maintains a list for us.
      */
@@ -2601,7 +2585,7 @@ index ea78270..1f35bad 100644
        return VK_SUCCESS;
  
     /* Do not add the BO twice to the global list if the allbos debug
-@@ -1324,7 +3258,304 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1324,7 +3264,351 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
     ws->base.buffer_get_flags_from_fd = radv_amdgpu_bo_get_flags_from_fd;
     ws->base.buffer_make_resident = radv_amdgpu_winsys_bo_make_resident;
@@ -2777,7 +2761,12 @@ index ea78270..1f35bad 100644
 +
 +   simple_mtx_lock(&ws->va2.free_lock);
 +   list_del(&ctx->va2_link);
++   const bool last = list_is_empty(&ws->va2.ctxs);
 +   simple_mtx_unlock(&ws->va2.free_lock);
++
++   /* The device is going away: totals for short runs. */
++   if (last && ws->va2.mode)
++      radv_amdgpu_va2_report(ws, true);
 +}
 +
 +uint64_t
@@ -2805,6 +2794,38 @@ index ea78270..1f35bad 100644
 +      ctx->va2_waited[ip][ring] = waited;
 +      p_atomic_inc(&ws->va2.cs_waits);
 +   }
++}
++
++/* Totals at process exit for winsys that are never destroyed (most applications exit without it). */
++static simple_mtx_t radv_amdgpu_va2_live_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_amdgpu_winsys *radv_amdgpu_va2_live[8];
++
++static void
++radv_amdgpu_va2_at_exit(void)
++{
++   simple_mtx_lock(&radv_amdgpu_va2_live_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(radv_amdgpu_va2_live); i++) {
++      if (radv_amdgpu_va2_live[i])
++         radv_amdgpu_va2_report(radv_amdgpu_va2_live[i], true);
++   }
++   simple_mtx_unlock(&radv_amdgpu_va2_live_lock);
++}
++
++static void
++radv_amdgpu_va2_track(struct radv_amdgpu_winsys *ws, bool add)
++{
++   static bool registered;
++
++   simple_mtx_lock(&radv_amdgpu_va2_live_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(radv_amdgpu_va2_live); i++) {
++      if (radv_amdgpu_va2_live[i] == (add ? NULL : ws)) {
++         radv_amdgpu_va2_live[i] = add ? ws : NULL;
++         break;
++      }
++   }
++   if (add && !registered)
++      registered = !atexit(radv_amdgpu_va2_at_exit);
++   simple_mtx_unlock(&radv_amdgpu_va2_live_lock);
 +}
 +
 +void
@@ -2874,12 +2895,21 @@ index ea78270..1f35bad 100644
 +   }
 +
 +   ws->va2.cs_wait = !cs_wait || atoi(cs_wait) != 0;
++   /* Only always-valid BOs can be unmapped without waiting, and RADV makes only the application's
++    * own memory always valid: its command buffers, upload buffers, descriptors, scratch and the like
++    * are per-submission BOs that the kernel unmaps implicitly. With VA2 they are made always valid
++    * too, as RADV_PERFTEST=localbos does (they stay off the per-CS lists' validation cost but are kept
++    * resident with the VM). VICTORY_DRV_VA2_LOCAL=0 keeps RADV's choice. */
++   const char *local = getenv("VICTORY_DRV_VA2_LOCAL");
++   ws->va2.local = !local || atoi(local) != 0;
 +   ws->va2.reported = os_time_get_nano();
 +   ws->va2.mode = mode >= 2 ? 2 : 1;
++   radv_amdgpu_va2_track(ws, true);
 +   fprintf(stderr,
-+           "radv/amdgpu: VICTORY_DRV_VA2=%d: page-table updates through GEM_VA2 (amdgpu %u.%u); %s; submissions %s"
++           "radv/amdgpu: VICTORY_DRV_VA2=%d: page-table updates through GEM_VA2 (amdgpu %u.%u); %s; %s; submissions %s"
 +           "%s.\n",
 +           ws->va2.mode, ws->info.drm_major, ws->info.drm_minor,
++           ws->va2.local ? "the driver's own BOs are always valid" : "only the application's BOs are always valid",
 +           ws->va2.mode == 1 ? "frees of the driver's BOs wait for their users" : "frees unmap at once",
 +           ws->va2.cs_wait ? "wait for the updates made before them" : "add no wait of their own",
 +           ws->va2.fence_bo ? "" : "; PRT ops keep GEM_VA (no fence page)");
@@ -2888,6 +2918,7 @@ index ea78270..1f35bad 100644
 +void
 +radv_amdgpu_va2_finish(struct radv_amdgpu_winsys *ws)
 +{
++   radv_amdgpu_va2_track(ws, false);
 +   if (ws->va2.mode) {
 +      radv_amdgpu_va2_reap(ws, true);
 +      radv_amdgpu_va2_report(ws, true);
@@ -3252,7 +3283,7 @@ index 8d06821..7c9701d 100644
     if (ws->info.compiler_info.has_smem_with_null_prt_bug)
        simple_mtx_init(&ws->null_prt_bug.lock, mtx_plain);
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
-index bf1236b..6f173ed 100644
+index bf1236b..f79e3f9 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 @@ -13,6 +13,7 @@
@@ -3324,7 +3355,7 @@ index bf1236b..6f173ed 100644
  
     /* Global BO list */
     struct {
-@@ -70,6 +118,40 @@ struct radv_amdgpu_winsys {
+@@ -70,6 +118,42 @@ struct radv_amdgpu_winsys {
     uint32_t vm_timeline_syncobj;
     uint64_t vm_timeline_seq_num;
  
@@ -3345,6 +3376,7 @@ index bf1236b..6f173ed 100644
 +   struct {
 +      int mode;     /* 0 off, 1 on (driver frees wait until their users are done), 2 on (frees unmap at once) */
 +      bool cs_wait; /* every CS waits for the VA2 updates made before it (VICTORY_DRV_VA2_CSWAIT, default 1) */
++      bool local;   /* the driver's own BOs are made VM_ALWAYS_VALID too (VICTORY_DRV_VA2_LOCAL, default 1) */
 +      simple_mtx_t lock;    /* orders the calls: timeline points must be attached in increasing order */
 +      uint32_t syncobj;     /* timeline: point n signals once the n-th call's page-table updates are done */
 +      uint64_t point;       /* last point attached (under lock) */
@@ -3360,6 +3392,7 @@ index bf1236b..6f173ed 100644
 +      uint64_t submits;
 +      uint64_t calls, ops, max_ops, cs_waits, fallbacks, deferred, deferred_bytes, freed_at_once;
 +      int64_t reported;
++      uint64_t printed_calls, printed_deferred;
 +   } va2;
 +
     struct {
