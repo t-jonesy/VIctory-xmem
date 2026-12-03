@@ -321,6 +321,58 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// Milliseconds between sweeps while flights are in the air:
+/// `VICTORY_SWEEP_SETTLE_MS`, else 1500. `None` (0): no sweep behind
+/// flights; the sweep then runs only when a submission finds none in the
+/// air, which in GPU-bound play with the present sent ahead may be never
+/// (what the sweep lets go of then stays: watch the memory).
+fn sweep_behind_ms() -> Option<u64> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_SWEEP_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1500);
+        if ms != 1500 {
+            tracing::info!(
+                ms,
+                "sweep behind flights: VICTORY_SWEEP_SETTLE_MS (0: never)"
+            );
+        }
+        ms
+    });
+    (ms != 0).then_some(ms)
+}
+
+/// Whether the sweep behind flights ([`sweep_behind_ms`]) first waits for
+/// every flight to land (a drain of the card, 27-38 ms with nothing sent
+/// in n64-trace): yes unless `VICTORY_SWEEP_NODRAIN=1`.
+///
+/// The drain is not needed for what the card runs: the sweep frees no
+/// memory a submission in the air may use. What it lets go of is held by
+/// nothing else (`Arc::strong_count == 1`: no list not yet reset, and lists
+/// are reset only [`BURY_LAG`] submissions after they landed; no upload
+/// ahead, which holds its staging and copy until its fence; and for
+/// buffers and textures `references == 1`: no descriptor slot), and all of
+/// it but texture staging buffers goes through [`retire`]: dropped once
+/// every submission begun or queued by then has finished, and `BURY_LAG`
+/// more, flights or not. Staging buffers are dropped at once, but only the
+/// copies recorded in lists or uploads ahead read them, which hold them;
+/// a pooled piece of one is used again only `pool::REST` later. Pool
+/// blocks go through `retire` too.
+fn sweep_drains() -> bool {
+    static NO: OnceLock<bool> = OnceLock::new();
+    !*NO.get_or_init(|| {
+        let no = crate::switch::on("VICTORY_SWEEP_NODRAIN");
+        if no {
+            tracing::info!(
+                "sweep behind flights without a drain of the card: VICTORY_SWEEP_NODRAIN=1"
+            );
+        }
+        no
+    })
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -4435,15 +4487,21 @@ impl Host {
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
+        // one at every present; with `VICTORY_SWEEP_NODRAIN=1` it does not
+        // wait, see [`sweep_drains`] for why that is safe).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if let Some(every) = sweep_behind_ms()
+            && now_ms() > SWEPT.load(Ordering::Relaxed) + every
+        {
             // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(WHY_SYNC);
+            // with nothing in the air: one is made for the sweep, unless
+            // `VICTORY_SWEEP_NODRAIN=1` ([`sweep_drains`]).
+            if sweep_drains() {
+                self.settle(WHY_SYNC);
+            }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
