@@ -42,7 +42,6 @@ const FACTORY: Guid = Guid::new(
     0x4884,
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
-const WORKERS: usize = 8;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
@@ -509,7 +508,19 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = logical.min(WORKERS);
+        // The pool was eight on a sixteen-core host, and a frame's streaming
+        // waited for it: what a request waits for is a worker.
+        //
+        // `VICTORY_DSTORAGE_WORKERS=<n>` asks for another count; 64 caps a
+        // host with hundreds, where each worker keeps a read-back buffer of
+        // up to 4 MiB.
+        const MOST: usize = 64;
+        let wanted = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(MOST);
+        let workers = logical.min(wanted).max(1);
         let priority = -1;
         let started = (0..workers)
             .filter(|i| {
