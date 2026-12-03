@@ -30,6 +30,9 @@ const DOWN_MOST: usize = 512;
 /// Ticks between passes that move pages: `VICTORY_PAGE_PASS_MS` (rounded to
 /// whole ticks, 200 ms to 5 s), else [`WAVE`].
 fn wave() -> u64 {
+    if let Some(ms) = crate::live::PAGE_PASS_MS.get() {
+        return (ms.max(0) as u64 / TICK.as_millis() as u64).clamp(1, 25);
+    }
     static ON: OnceLock<u64> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VICTORY_PAGE_PASS_MS")
@@ -44,6 +47,9 @@ fn wave() -> u64 {
 /// reach the card at the kick that ends it, so more of them make that kick
 /// take longer.
 fn most() -> usize {
+    if let Some(mb) = crate::live::PAGE_MOVE_MB.get() {
+        return ((mb.clamp(1, 1024) as u64) << 20) as usize / K64;
+    }
     static ON: OnceLock<usize> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VICTORY_PAGE_MOVE_MB")
@@ -83,7 +89,7 @@ static PRESENT_US: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn adaptive() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_ADAPTIVE"))
+    crate::live::PAGE_ADAPTIVE.on(|| *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_ADAPTIVE")))
 }
 
 pub(crate) fn present_interval(interval: Duration) {
@@ -545,6 +551,12 @@ fn tick(ticks: u64, budget: &mut usize) {
     let Some((_, room)) = um.vram else {
         return;
     };
+    let room = crate::live::ROOM_MB
+        .get()
+        .map_or(room, |mb| (mb.clamp(0, 12288) as u64) << 20);
+    let warm_hits = crate::live::WARM
+        .get()
+        .map_or(WARM, |v| v.clamp(1, 200) as u8);
     let Some((total, used)) = um.usage() else {
         return;
     };
@@ -587,7 +599,7 @@ fn tick(ticks: u64, budget: &mut usize) {
                 continue;
             }
             let hits = paged.hits[index].load(Ordering::Relaxed);
-            if age > 1 || hits < WARM {
+            if age > 1 || hits < warm_hits {
                 if flags & RETIRED != 0 && age >= COLD {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
                 }
@@ -834,7 +846,8 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
 
 fn moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
+    crate::live::PAGES
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0")))
 }
 
 /// Whether pages the card was shown and the title never touched go up as
@@ -848,7 +861,8 @@ fn moves() -> bool {
 /// where measured: 41.1 to 41.4 fps (RX 9070).
 fn seen_moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1"))
+    crate::live::PAGES_SEEN
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1")))
 }
 
 pub(super) fn line() -> Option<String> {
