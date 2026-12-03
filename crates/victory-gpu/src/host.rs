@@ -8002,6 +8002,27 @@ impl Meter {
                 card[0] as f64 / frames / 1e6,
                 card[1] as f64 / frames,
             );
+            tracing::info!("{}", send::report());
+            {
+                // Alive is known only of the upload buffers whose holders
+                // count them; the others are counted when made alone.
+                let made = MADE.each_ref().map(|m| m.load(Ordering::Relaxed));
+                tracing::info!(
+                    "host buffers by who makes them, since the start: {} upload buffers made ({} MB), of them alive now \
+                         {} MB of list scratch, {} MB of the lists' other uploads, {} MB of what submissions send up \
+                         (the rest is not counted alive); {} shared buffers made ({} MB) and {} card buffers made ({} MB), \
+                         neither counted alive",
+                    made[0],
+                    made[1] >> 20,
+                    ALIVE[2].load(Ordering::Relaxed) >> 20,
+                    ALIVE[7].load(Ordering::Relaxed) >> 20,
+                    send::alive_bytes() >> 20,
+                    made[2],
+                    made[3] >> 20,
+                    made[4],
+                    made[5] >> 20,
+                );
+            }
             tracing::info!(
                 target: "stats",
                 fps = crate::two(fps),
