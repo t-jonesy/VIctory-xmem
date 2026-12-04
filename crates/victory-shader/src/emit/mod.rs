@@ -351,12 +351,24 @@ pub mod walk {
     /// (and no 64-bit rescaling of node units). Only where the host made that
     /// page ([`super::set_card_window`]).
     pub const CARD_WINDOW: u32 = 1 << 3;
+    /// R1, `VICTORY_BVH_SCALAR_DESCRIPTOR=1`, **not yet checked on the card
+    /// in a game**: the card's node test takes a descriptor made from the
+    /// title's, the same in every lane (its base moved to where the card
+    /// holds title memory, its size cut to the window, the title's box
+    /// sorting at run time), and the title's own pointer: the card checks
+    /// the window's end, the code only its start. A triangle outside the
+    /// window then returns no child (the console's answer) rather than a
+    /// miss. Rests on the card's bounds check of the descriptor's size and
+    /// on its 48-bit wrap of base plus offset (`intersect_tests.rs` runs it
+    /// on the card).
+    pub const SCALAR_DESCRIPTOR: u32 = 1 << 4;
     /// Each switch's variable, bit and default.
     pub(super) const SWITCHES: &[(&str, u32, bool)] = &[
         ("VICTORY_BVH_NO_GATE", NO_GATE, false),
         ("VICTORY_CARD_SMEM_ONE_CHECK", SMEM_ONE_CHECK, false),
         ("VICTORY_JOIN64_PAIRS", JOIN_PAIRS, false),
         ("VICTORY_CARD_WINDOW", CARD_WINDOW, false),
+        ("VICTORY_BVH_SCALAR_DESCRIPTOR", SCALAR_DESCRIPTOR, false),
     ];
 }
 

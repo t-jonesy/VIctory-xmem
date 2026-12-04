@@ -729,7 +729,14 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 fn the_64_bit_node_test_on_the_cards_instruction_matches_the_reference() {
     // As the title runs it on a card that runs the instruction itself:
     // the nodes at the card's own address of title memory.
-    for walk in [0, super::walk::NO_GATE] {
+    use super::walk::{JOIN_PAIRS, NO_GATE, SCALAR_DESCRIPTOR};
+    for walk in [
+        0,
+        NO_GATE,
+        JOIN_PAIRS,
+        SCALAR_DESCRIPTOR,
+        SCALAR_DESCRIPTOR | NO_GATE | JOIN_PAIRS,
+    ] {
         run_card(true, WHOLE, BASE + u64::from(NODES), true, BASE, walk);
     }
 }
@@ -742,7 +749,8 @@ fn the_32_bit_node_test_on_the_cards_instruction_matches_the_reference() {
         (structure >> 8) as u32,
         (structure >> 40) as u32 | bvh::BOX_SORT,
     );
-    for walk in [0, super::walk::NO_GATE] {
+    use super::walk::{NO_GATE, SCALAR_DESCRIPTOR};
+    for walk in [0, NO_GATE, SCALAR_DESCRIPTOR, SCALAR_DESCRIPTOR | NO_GATE] {
         run_card(false, descriptor, 0, true, BASE, walk);
     }
 }

@@ -157,6 +157,9 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        // The title's descriptor, for the card's test on a descriptor made
+        // from it ([`Self::bvh_hardware_rebased`]).
+        let mut title_words = None;
         let test = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -182,6 +185,7 @@ impl<'a> Lower<'a> {
                         .ok_or("an unread operand")?;
                     *w = self.i32_of(v)?;
                 }
+                title_words = Some(words);
                 let number = self.bvh_node(words[0], words[1], pointer, pointer_high);
                 let size = self.s.m.i32(bvh::SIZE_HIGH);
                 let high = self.s.m.bin(c, Bin::And, words[3], size);
@@ -244,7 +248,14 @@ impl<'a> Lower<'a> {
         match test {
             Test::Card(number, last, at) => {
                 let lanes = if ungated { guard } else { None };
-                let found = self.bvh_hardware(number, last, kind, sort, &ray, lanes);
+                let rebased =
+                    at.is_none() && crate::emit::walk_on(crate::emit::walk::SCALAR_DESCRIPTOR);
+                let found = match title_words {
+                    Some(words) if rebased => {
+                        self.bvh_hardware_rebased(words, pointer, pointer_high, &ray, lanes)
+                    }
+                    _ => self.bvh_hardware(number, last, kind, sort, &ray, lanes),
+                };
                 if let (true, Some(at)) = (self.ray_probe, at) {
                     let seen = self.begin_guarded(Some(is_triangle));
                     self.ray_probe_triangle(at, pointers, &ray, found);
@@ -601,6 +612,105 @@ impl<'a> Lower<'a> {
         let yes = self.s.m.bin(c, Bin::And, triangle, there);
         let missing_triangle = self.s.m.cmp(c, pred::NE, triangle, yes);
         card_result(&mut self.s, c, missing_triangle, found)
+    }
+
+    /// [`Self::bvh_hardware`] on a descriptor made from the title's
+    /// (`words`) where the card holds title memory
+    /// ([`crate::emit::walk::SCALAR_DESCRIPTOR`], **not yet checked on the
+    /// card**): its base moved to the card's address of the title's base
+    /// (`card + title - first / 4`, 256-byte units, 40 bits), its size cut
+    /// to the window less one node (the second half of a 128-byte node stays
+    /// in it), its box sorting the title's at run time, and the title's own
+    /// pointer. The card's own bounds check ends the window: past the size
+    /// the instruction returns no child for any kind ([`bvh::SIZE_HIGH`]),
+    /// as the console does. The code checks only the window's start (a
+    /// pointer below it, or a lane that does not run, `lanes`, gets kind
+    /// 7). All but that check is the same in every lane. Where the card
+    /// holds no title memory yet, every lane gets kind 7.
+    ///
+    /// Unlike [`Self::bvh_hardware`], a triangle outside the window returns
+    /// no child (the console's answer) rather than a miss.
+    fn bvh_hardware_rebased(
+        &mut self,
+        words: [V; 4],
+        pointer: V,
+        pointer_high: Option<V>,
+        ray: &Ray,
+        lanes: Option<V>,
+    ) -> [V; 4] {
+        use crate::emit::USER_MEMORY_CARD;
+        let card: [V; 4] =
+            std::array::from_fn(|k| self.host_word(RootType::Other(USER_MEMORY_CARD), 0, k as u32));
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let k64 = |l: &mut Self, n: i64| l.s.m.int_const(i64t, n);
+        let (zero, byte) = (self.s.m.i32(0), self.s.m.i32(0xff));
+        // Bases in 256-byte units, nodes in 64 bytes.
+        let title_high = self.s.m.bin(c, Bin::And, words[1], byte);
+        let title = self.pack64(words[0], title_high);
+        let card_base = self.pack64(card[0], card[1]);
+        let first = self.s.m.cast(c, Cast::ZExt, card[2], i64t);
+        let held = self.s.m.cast(c, Cast::ZExt, card[3], i64t);
+        let k2 = k64(self, 2);
+        let first_units = self.s.m.bin(c, Bin::LShr, first, k2);
+        let base = self.s.m.bin(c, Bin::Add, card_base, title);
+        let base = self.s.m.bin(c, Bin::Sub, base, first_units);
+        // The last node the window holds from the title's base, less one.
+        let title_nodes = self.s.m.bin(c, Bin::Shl, title, k2);
+        let end = self.s.m.bin(c, Bin::Add, first, held);
+        let reach = self.s.m.bin(c, Bin::Add, title_nodes, k2);
+        let empty = self.s.m.cmp(c, pred::IULT, end, reach);
+        let room = self.s.m.bin(c, Bin::Sub, end, reach);
+        let size_high = self.s.m.i32(bvh::SIZE_HIGH);
+        let last_high = self.s.m.bin(c, Bin::And, words[3], size_high);
+        let last = self.pack64(words[2], last_high);
+        let shorter = self.s.m.cmp(c, pred::IULT, room, last);
+        let size = self.s.m.select(c, shorter, room, last);
+        let none = k64(self, 0);
+        let size = self.s.m.select(c, empty, none, size);
+        // The window's start in the title's pointers (8-byte units from the
+        // title's base): 0 where the title's base is in the window.
+        let after = self.s.m.cmp(c, pred::IULT, title_nodes, first);
+        let gap = self.s.m.bin(c, Bin::Sub, first, title_nodes);
+        let k3 = k64(self, 3);
+        let gap = self.s.m.bin(c, Bin::Shl, gap, k3);
+        let start = self.s.m.select(c, after, gap, none);
+        let high = pointer_high.unwrap_or(zero);
+        let p = self.pack64(pointer, high);
+        let inside = self.s.m.cmp(c, pred::IUGE, p, start);
+        let yes = self.s.m.bool(true);
+        let held_some = self.s.m.bin(c, Bin::Xor, empty, yes);
+        let mut there = self.s.m.bin(c, Bin::And, inside, held_some);
+        if let Some(lanes) = lanes {
+            there = self.s.m.bin(c, Bin::And, there, lanes);
+        }
+        let k7 = self.s.m.i32(7);
+        let nowhere = self.s.m.bin(c, Bin::Or, pointer, k7);
+        let low = self.s.m.select(c, there, pointer, nowhere);
+        let (base_low, base_high) = self.split64(base);
+        let base_high = self.s.m.bin(c, Bin::And, base_high, byte);
+        let sort = self.s.m.i32(bvh::BOX_SORT);
+        let sort = self.s.m.bin(c, Bin::And, words[1], sort);
+        let word1 = self.s.m.bin(c, Bin::Or, base_high, sort);
+        let (size_low, size_top) = self.split64(size);
+        let size_top = self.s.m.bin(c, Bin::And, size_top, size_high);
+        let flags = self
+            .s
+            .m
+            .i32((bvh::DESCRIPTOR_TYPE << 28) | bvh::RETURN_BARYCENTRICS);
+        let word3 = self.s.m.bin(c, Bin::Or, size_top, flags);
+        let mut args = vec![base_low, word1, size_low, word3, low, high, ray.extent];
+        args.extend(ray.origin.iter().chain(&ray.direction).chain(&ray.inverse));
+        let found = self.s.op(
+            c,
+            "bvh64IntersectRay",
+            Attr::ReadOnly,
+            self.s.t.cbuf_ret,
+            crate::emit::shader::OP_BVH64_INTERSECT_RAY,
+            &args,
+        );
+        self.s.flags |= flags::INT64;
+        std::array::from_fn(|k| self.s.m.extract(c, found, k as u32))
     }
 
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
