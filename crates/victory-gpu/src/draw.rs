@@ -386,6 +386,36 @@ const WINDOW_MOST: u64 = 64;
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Which in-place indirect executions are clamped alone, outside any batch
+/// (`VICTORY_IN_PLACE_ALONE`): none by default; `dispatch` (#121) or `all`.
+///
+/// Alone, each costs a clamp of its own after a wait for every earlier
+/// shader write, and the title issues 5000 to 11000 a frame: RX 9070 XT,
+/// 4K FSR performance, idle cinematic camera, daytime, 60 s each, 0 /
+/// dispatch / 0 / dispatch: 21.5 / 14.2 / 23.3 / 14.9 fps, GPU wait 14 /
+/// 25 / 13 / 31 ms; `all` at night 11.8 fps against `dispatch`'s 13.2.
+/// Nothing went missing in either; turn it on where pop-in shows.
+fn in_place_alone(kind: u32) -> bool {
+    static SET: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let set = match std::env::var("VICTORY_IN_PLACE_ALONE").as_deref().map(str::trim) {
+            Ok("all") => 2,
+            Ok("dispatch") => 1,
+            _ => 0,
+        };
+        tracing::info!(
+            kinds = ["none", "dispatches", "all"][usize::from(set)],
+            "in-place indirect executions clamped alone (VICTORY_IN_PLACE_ALONE)"
+        );
+        set
+    });
+    match set {
+        2 => true,
+        1 => kind == 2, // DISPATCH in `execute_indirect`
+        _ => false,
+    }
+}
+
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
 fn in_place_indirect(arguments: u64, kind: u32) {
     // The range histogram only feeds this module's INFO report. In normal
@@ -409,6 +439,7 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     crate::indirect::batch::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::waits::line(frames);
+    crate::indirect::trust::line(frames);
     let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
     if ranges.is_empty() {
         return;
@@ -518,6 +549,13 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Executions that read the title's records unclamped
+    /// (`crate::indirect::trust`): what shaders wrote since our last barrier
+    /// that orders the title's writes before them (`None`: one is due), the
+    /// stages it waits for, and whether it waits for copies too.
+    trust: Option<u8>,
+    trust_due: u8,
+    trust_copied: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -5567,6 +5605,9 @@ impl State {
             Some(batch) => batch.wrote |= crate::waits::COMPUTE,
             batch => *batch = None,
         }
+        if let Some(wrote) = &mut self.trust {
+            *wrote |= crate::waits::COMPUTE;
+        }
     }
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
@@ -5578,6 +5619,9 @@ impl State {
             match &mut self.batch {
                 Some(batch) => batch.wrote |= crate::waits::DRAWS,
                 batch => *batch = None,
+            }
+            if let Some(wrote) = &mut self.trust {
+                *wrote |= crate::waits::DRAWS;
             }
         }
         if let Some(p) = p
@@ -5591,12 +5635,85 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.trust = None;
+        self.trust_copied = true;
     }
 
     pub(crate) fn synced(&mut self, stages: u8) {
         if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
             self.batch = None;
         }
+        // As a batch of clamps would be opened anew (`VICTORY_INDIRECT_TRUST=1`;
+        // with `=2` the title's barrier itself orders the reads).
+        if crate::indirect::trust::level() == crate::indirect::trust::Level::Lazy
+            && self.trust.is_some_and(|wrote| wrote & stages != 0)
+        {
+            self.trust = None;
+            self.trust_due |= stages;
+        }
+    }
+
+    /// The title's own records for an execution of `kind` (`max` of them
+    /// `stride` bytes apart at `arguments`, `len` bytes, in `args`, counted
+    /// by `counter`), read unclamped (`crate::indirect::trust`), if they may
+    /// be: the buffer and the offset in it. Records the barrier that orders
+    /// the title's writes of them before, where one is due.
+    fn trusted_records(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        (arguments, len): (u64, u64),
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        counter: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+    ) -> Option<(ID3D12Resource, u64)> {
+        use crate::indirect::trust;
+        if trust::level() == trust::Level::Off {
+            return None;
+        }
+        let offset = args.offset(arguments);
+        let count = counter.map(|(s, at)| (s.offset(*at), s.width()));
+        let admitted = trust::admits_kind(kind, crate::indirect::one_dim())
+            .and_then(|()| trust::admits_layout(stride, max, offset, args.width(), count))
+            .and_then(|()| list.list.precise().ok_or(trust::Kept::NotPrecise));
+        let precise = match admitted {
+            Ok(precise) => precise,
+            Err(why) => {
+                trust::kept(why);
+                return None;
+            }
+        };
+        args.refresh(list, arguments, len);
+        if let Some((s, at)) = counter {
+            s.refresh(list, *at, 4);
+        }
+        // Another host list (a new one after a cut, or this one after its
+        // reset): what came before it is waited for once.
+        const TRUST_USE: usize = usize::MAX - 0x79;
+        if list.first_use(TRUST_USE) {
+            self.trust = None;
+            self.trust_due = crate::waits::SHADERS;
+            self.trust_copied = true;
+        }
+        if self.trust.is_none() {
+            let barrier = crate::waits::into_indirect(self.trust_due, self.trust_copied);
+            // SAFETY: an open list.
+            unsafe { crate::waits::record(precise, &barrier) };
+            trust::barrier_recorded();
+            (self.trust, self.trust_due, self.trust_copied) = (Some(0), 0, false);
+        }
+        if trust::sample_due() {
+            trust::sample(
+                list,
+                &list.trust_samples,
+                precise,
+                (kind, stride, max),
+                arguments,
+                (&args.buffer, offset),
+                counter.map(|(s, at)| (&s.buffer, s.offset(*at))),
+            );
+        }
+        trust::trusted(kind);
+        Some((args.buffer.clone(), offset))
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
@@ -5740,11 +5857,28 @@ impl State {
         let ordered = in_place;
         // Alone: no batch at all. Else a batch that a shader writing buffers
         // was recorded after is not used: a new one is opened here, after it.
+        // Kept out of batches opened before the passes that write their
+        // records only on request (`in_place_alone`): `dispatch` (#121) or
+        // `all` (the initial commit's default: in-place draws batched lost
+        // palms and trees for runs of frames, runs pop-5 and pop-11 to
+        // pop-15); each costs a clamp and a wait. By default batched, as
+        // before #121: half again the frame rate here.
+        let trusted = self.trusted_records(
+            list,
+            (kind, stride, max),
+            (arguments, len),
+            &args,
+            counter.as_ref(),
+        );
+        let alone = trusted.is_none() && ordered && in_place_alone(kind);
         if ordered {
             self.window = None;
         }
+        if alone {
+            self.batch = None;
+        }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if max == 1 && count.is_none() {
+        let batch = if trusted.is_none() && !alone && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -5779,7 +5913,7 @@ impl State {
                     && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
             })
             .map(|w| (w.scratch.clone(), offset - w.base));
-        let (bounded, at) = match batch.or(hit) {
+        let (bounded, at) = match trusted.or(batch).or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
