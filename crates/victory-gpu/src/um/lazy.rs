@@ -45,7 +45,10 @@ const NOT_SEEN: usize = 15;
 const SEEN_LATER: usize = 16;
 const NOT_REVEALED: usize = 17;
 const RETIRED: usize = 18;
-static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+/// Pages something pointed the card at by address ([`want`]), each counted
+/// the first time since its stretch was reserved.
+const WANTED: usize = 19;
+static COUNTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
 const SITES: usize = 64;
 static SITE: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
@@ -187,6 +190,7 @@ pub(crate) fn want(at: usize, len: usize) {
             continue;
         }
         let mut new = mask & !WANT[word].fetch_or(mask, Ordering::AcqRel);
+        count(WANTED, u64::from(new.count_ones()));
         while new != 0 {
             reveal(word * 64 + new.trailing_zeros() as usize);
             new &= new - 1;
@@ -493,6 +497,7 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
     }
     let kind = |k: usize| (was[k] & (BOUND | REAL) == BOUND | REAL, wanted(first + k));
     let mut ok = true;
+    let mut hid = false;
     let mut k = 0;
     while k < was.len() {
         let (touched, seen) = kind(k);
@@ -501,6 +506,7 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             .count();
         let (base, from) = (at + k * K64, offset + (k * K64) as u64);
         let protection = if touched { READ_WRITE } else { 0 } | hidden_unless(seen);
+        hid |= protection & HIDDEN != 0;
         let shown = super::map(id, from, n * K64, base, protection);
         if shown {
             count(if seen { SEEN_AT_ONCE } else { NOT_SEEN }, n as u64);
@@ -560,6 +566,15 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
         k += n;
     }
     count(BINDS, was.len() as u64);
+    // (A bind that hid pages while `walks_on_title` stopped hiding and
+    // showed what was bound: its pages are shown here.)
+    if hid && UNHIDDEN.load(Ordering::Acquire) {
+        for page in first..first + was.len() {
+            if TABLE[page].load(Ordering::Acquire) & (BOUND | EAGER | SEEN) == BOUND {
+                reveal(page);
+            }
+        }
+    }
     Some(ok)
 }
 
@@ -628,15 +643,132 @@ fn reserve(base: usize) -> bool {
 }
 
 /// `HIDDEN` for a page the card has not been shown yet, so it is mapped
-/// lazily, except with the card's own ray-tracing node test: its walk reads
-/// title memory with no fault to reveal a hidden page, so a hidden page reads
-/// as zeros and geometry goes black (#33, #38).
+/// lazily ([`hiding`]), except with the card's own ray-tracing node test: its
+/// walk reads title memory with no fault to reveal a hidden page, so a
+/// hidden page reads as zeros and geometry goes black (#33, #38).
 fn hidden_unless(seen: bool) -> u32 {
-    if seen || victory_shader::emit::host_bvh() {
-        0
-    } else {
-        HIDDEN
+    if seen || !hiding() { 0 } else { HIDDEN }
+}
+
+/// What `VICTORY_LAZY_HIDDEN` (upstream issue #451's name) asks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hiding {
+    /// Unset: unseen pages are hidden unless the card tests nodes itself,
+    /// as before (34e84b4; upstream #451's default too).
+    AsBefore,
+    /// `=0`: never hidden.
+    Never,
+    /// `=1`: hidden, and with the card's node test too where that is safe
+    /// ([`hidden_safe_with_node_test`]).
+    Asked,
+    /// `=2`: hidden whatever the node test (upstream #451's `=1`; for
+    /// testing: with the walks or card reads below, black geometry).
+    Forced,
+}
+
+fn hiding_asked() -> Hiding {
+    static ASKED: std::sync::OnceLock<Hiding> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("VICTORY_LAZY_HIDDEN").as_deref().map(str::trim) {
+        Ok("0") => Hiding::Never,
+        Ok("1") => Hiding::Asked,
+        Ok("2") => Hiding::Forced,
+        _ => Hiding::AsBefore,
+    })
+}
+
+/// With the card's own node test, nothing the card runs reads title memory
+/// by address without our knowing ([`want`]) when:
+/// - hardware ray tracing is on and lifts the traversal loops: the walks
+///   are `RayQuery`s over host structures, whose builds read their inputs
+///   through `crate::shadow::find` (which wants them); a program that keeps
+///   a loop on the walk turns hiding off and shows every page
+///   ([`walks_on_title`]);
+/// - and the walkers' reads by address are not card reads
+///   (`VICTORY_BVH_CARD_READS`): those are made of every read by address of
+///   a program that has node tests, lifted or not, and read the card's
+///   mapping of title memory with no fault note, so a hidden page reads as
+///   zeros. Without them such reads look in the directory of copies, as
+///   they do without the node test, where hiding has always been on.
+fn hidden_safe_with_node_test() -> bool {
+    crate::hwrt::requested() && victory_shader::emit::hw_rt_lift() && !victory_shader::emit::card_reads()
+}
+
+/// A program kept a traversal loop on the walk with pages hidden from the
+/// card's node test: hidden no more ([`walks_on_title`]).
+static UNHIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether a page bound now that the card was not pointed at is hidden
+/// from it (`HIDDEN`; shown when something points the card at it,
+/// [`reveal`]).
+fn hiding() -> bool {
+    let card_tests = victory_shader::emit::host_bvh();
+    let asked = hiding_asked();
+    let on = match asked {
+        Hiding::AsBefore => !card_tests,
+        Hiding::Never => false,
+        Hiding::Forced => true,
+        Hiding::Asked => !card_tests || (hidden_safe_with_node_test() && !UNHIDDEN.load(Ordering::Relaxed)),
+    };
+    if asked != Hiding::AsBefore {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            let why = match asked {
+                Hiding::Never => "never: VICTORY_LAZY_HIDDEN=0",
+                Hiding::Forced => "forced: VICTORY_LAZY_HIDDEN=2, whatever the card's node test",
+                _ if !card_tests => "the card does not test nodes itself",
+                _ if on => "the card tests nodes, but hardware ray tracing lifts the walks and card reads are off",
+                _ if !crate::hwrt::requested() || !victory_shader::emit::hw_rt_lift() => {
+                    "not: the card tests nodes over title memory (no hardware ray tracing to lift the walks)"
+                }
+                _ => "not: the card tests nodes and VICTORY_BVH_CARD_READS=1 reads title memory with no fault note",
+            };
+            if on || asked == Hiding::Never {
+                tracing::info!(on, "lazy pages: pages the card was not pointed at are hidden from it ({why})");
+            } else {
+                tracing::warn!(on, "lazy pages: VICTORY_LAZY_HIDDEN=1 asked to hide pages from the card, {why}");
+            }
+        });
     }
+    on
+}
+
+/// `crate::hwrt::note_program`: a program keeps `walks` traversal loops on
+/// the walk. With pages hidden from the card's node test
+/// (`VICTORY_LAZY_HIDDEN=1`) that walk would read zeros where it reads a
+/// hidden page: hiding stops, and every page bound and hidden is shown
+/// before the program can run.
+pub(crate) fn walks_on_title(walks: u32) {
+    if walks == 0
+        || hiding_asked() != Hiding::Asked
+        || !victory_shader::emit::host_bvh()
+        || UNHIDDEN.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let shown = reveal_all();
+    tracing::error!(
+        walks,
+        shown,
+        "lazy pages: a program walks the title's structures with the card's node test (a loop not lifted): pages are \
+         hidden from the card no more, and the hidden ones were shown (VICTORY_LAZY_HIDDEN=1 off in effect)"
+    );
+}
+
+/// Shows the card every page bound and not shown yet; how many.
+fn reveal_all() -> u64 {
+    let mut shown = 0;
+    for cell in 0..SPACE.1 / CELL {
+        if CELLS[cell / 64].load(Ordering::Acquire) & 1 << (cell % 64) == 0 {
+            continue;
+        }
+        for page in cell * CELL >> 16..(cell + 1) * CELL >> 16 {
+            if TABLE[page].load(Ordering::Acquire) & (BOUND | EAGER | SEEN) == BOUND {
+                reveal(page);
+                shown += 1;
+            }
+        }
+    }
+    shown
 }
 
 fn make(entry: u64, base: usize) -> bool {
@@ -994,6 +1126,20 @@ pub(super) fn line() -> Option<String> {
     let card = format!(
         "; {} of the mapped shown to the card, since the start {} at once, {} not, {} of those when first read",
         n[NOW_SEEN], n[SEEN_AT_ONCE], n[NOT_SEEN], n[SEEN_LATER]
+    );
+    // (Every page mapped is shown to the card but where unseen ones are
+    // hidden: then only those something pointed the card at. Each is a page
+    // the driver makes; upstream issue #451.)
+    let hidden = hiding();
+    let shown = if hidden { n[NOW_SEEN] } else { n[NOW_BOUND] };
+    let card = format!(
+        "{card}; page BOs shown to the card now {shown} ({} MiB; unseen pages hidden: {}), of them asked for by the \
+         card {} ({} MiB); pages asked for by the card since the start {}",
+        shown * K64 as u64 >> 20,
+        if hidden { "yes" } else { "no" },
+        n[NOW_SEEN],
+        n[NOW_SEEN] * K64 as u64 >> 20,
+        n[WANTED],
     );
     Some(format!(
         "lazy pages: {} mapped in the table, {} of them at the title's address{card}; since the start {} mappings and {} unmappings, {} pages touched by the title, {} by us, {} beside those, {} for the kernel ({} failed); {} MiB read and {} MiB written through pool windows, {} copies stopped at an unmapped page; {} MiB of windows touched ahead; touched from:{from}",

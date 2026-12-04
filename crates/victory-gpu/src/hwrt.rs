@@ -6034,6 +6034,7 @@ pub(crate) fn note_program(container: &[u8], q: &victory_shader::emit::RayQuerie
     let Some(class) = lift_class(q) else { return };
     PROGRAMS[class].fetch_add(1, Ordering::Relaxed);
     crate::builder_lean::unlifted(q.found().saturating_sub(q.lifted()));
+    crate::um::lazy::walks_on_title(q.found().saturating_sub(q.lifted()));
     let hash = blake3::hash(container);
     let program: String = hash.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
     if q.lifted() > 0 {
