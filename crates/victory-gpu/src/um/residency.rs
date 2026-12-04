@@ -40,16 +40,26 @@ fn wave() -> u64 {
 }
 
 /// Pages a pass moves at most, up and down for room together:
+/// `VICTORY_PAGE_MOVE_PAGES` (1 to 16384 pages of 64 KiB), else
 /// `VICTORY_PAGE_MOVE_MB` (1 to 1024 MiB), else [`MOST`]. A pass's moves
 /// reach the card at the kick that ends it, so more of them make that kick
-/// take longer.
+/// take longer. (Pages that go down because the processor touched them are
+/// not counted: they always go.)
 fn most() -> usize {
     static ON: OnceLock<usize> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORY_PAGE_MOVE_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(MOST, |mb| ((mb.clamp(1, 1024) << 20) / K64 as u64) as usize)
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        var("VICTORY_PAGE_MOVE_PAGES")
+            .map(|pages| pages.clamp(1, 16384) as usize)
+            .or_else(|| {
+                var("VICTORY_PAGE_MOVE_MB")
+                    .map(|mb| ((mb.clamp(1, 1024) << 20) / K64 as u64) as usize)
+            })
+            .unwrap_or(MOST)
     })
 }
 const RETIRES: usize = 48;

@@ -330,24 +330,189 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 fn sweep() {
-    // The in-place probe and census, if asked for.
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    sweep_steps(false);
+}
+
+/// The sweep's steps, each once a second. Taken together they held the
+/// submitting thread 25-47 ms at once in a busy scene (a timeline of the
+/// dec3 build, a frame of that every second); one at a time, a fifth of a
+/// second apart, a frame waits for one step at most. `all`: every step
+/// that is due at once (after a drain made for them, `VICTORY_SWEEP_SETTLE=1`).
+fn sweep_steps(all: bool) {
+    const STEPS: usize = 5;
+    const NAMES: [&str; STEPS] = [
+        "sweep: the pools' room",
+        "sweep: the pipeline library",
+        "sweep: host copies of windows",
+        "sweep: staging buffers of textures",
+        "sweep: host copies of textures",
+    ];
+    static LAST: [std::sync::atomic::AtomicU64; STEPS] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; STEPS];
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
+    let spaced = 1000 / STEPS as u64;
+    // A look at the textures for the card's memory spread over looks
+    // (`VICTORY_SWEEP_LAP=1`, `resource::lap_open`) goes on at every other
+    // turn until it is done (upstream af41742).
+    if !all && sweep_lap_turn(now, NAMES[STEPS - 1]) {
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
+    for _ in 0..STEPS {
+        let step = NEXT.load(Ordering::Relaxed) % STEPS;
+        let last = LAST[step].load(Ordering::Relaxed);
+        // Each step once a second, and (unless `all`) one step per a fifth
+        // of a second, so that two never fall on one submission.
+        if now < last + 1000 || (!all && now < SWEEP_STEP_AT.load(Ordering::Relaxed) + spaced) {
+            return;
+        }
+        if LAST[step]
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        NEXT.store(step + 1, Ordering::Relaxed);
+        SWEEP_STEP_AT.store(now, Ordering::Relaxed);
+        let began = crate::clock::Instant::now();
+        let _span = crate::timeline::span(NAMES[step]);
+        match step {
+            0 => {
+                // The in-place probe and census, if asked for.
+                #[cfg(feature = "diagnostics")]
+                crate::book::check();
+                crate::pool::room(host().and_then(|h| h.video_memory()));
+            }
+            1 => crate::pipeline::trim_library(),
+            2 => crate::shadow::let_go_idle(),
+            3 => crate::texture::let_go_idle(),
+            _ => crate::resource::let_go_idle(),
+        }
+        sweep_step_timed(NAMES[step], began.elapsed());
+        if !all {
+            return;
+        }
+    }
+}
+
+/// When the last of the sweep's steps ran ([`sweep_steps`], [`sweep_lap_turn`]).
+static SWEEP_STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The next look of a lap of the textures' look left half done
+/// (`VICTORY_SWEEP_LAP=1`, [`crate::resource::lap_open`]): at every other of
+/// the sweep's turns, a fifth of a second apart, so a lap of some 60,000
+/// textures in looks of 4 ms takes about a second and a half (upstream
+/// af41742, whose gather here lets the sweep's members go before a
+/// texture's own lock: see `resource::gather_lap`). True if it ran.
+fn sweep_lap_turn(now: u64, name: &'static str) -> bool {
+    static LAP_TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !crate::resource::lap_open()
+        || now < SWEEP_STEP_AT.load(Ordering::Relaxed) + 1000 / 5
+        || LAP_TURN.fetch_xor(true, Ordering::Relaxed)
+    {
+        return false;
+    }
+    SWEEP_STEP_AT.store(now, Ordering::Relaxed);
+    let began = crate::clock::Instant::now();
+    let _span = crate::timeline::span(name);
     crate::resource::let_go_idle();
+    sweep_step_timed(name, began.elapsed());
+    true
+}
+
+/// A sweep step of 5 ms or more gets a line (at most 1,000 of them), to
+/// find which one holds the submitting thread.
+fn sweep_step_timed(name: &str, took: std::time::Duration) {
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ms = took.as_secs_f64() * 1000.0;
+    if ms >= 5.0 && TOLD.fetch_add(1, Ordering::Relaxed) < 1000 {
+        tracing::info!(step = name, ms = crate::two(ms), "a long sweep step");
+    }
+}
+
+/// Whether the sweep behind flights runs at an interval
+/// ([`sweep_behind_ms`]), draining the card first unless
+/// `VICTORY_SWEEP_NODRAIN=1` ([`sweep_drains`]): `VICTORY_SWEEP_SETTLE=1`
+/// (upstream #354's switch for the old way) or `VICTORY_SWEEP_SETTLE_MS` set.
+/// Otherwise (upstream #354's default) the sweep runs behind flights at
+/// every submission without a drain, keeping itself to once a second, its
+/// steps a fifth of a second apart; `VICTORY_SWEEP_NODRAIN` changes nothing
+/// there (there is no drain to leave out).
+fn sweep_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SWEEP_SETTLE").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("VICTORY_SWEEP_SETTLE_MS").is_ok_and(|v| !v.trim().is_empty());
+        if on {
+            tracing::info!(
+                ms = sweep_behind_ms().unwrap_or(0),
+                drain = sweep_drains(),
+                "the sweep behind flights at an interval, all steps at once (VICTORY_SWEEP_SETTLE=1 \
+                 or VICTORY_SWEEP_SETTLE_MS; no drain with VICTORY_SWEEP_NODRAIN=1)"
+            );
+        } else {
+            tracing::info!(
+                nodrain_ignored = crate::switch::on("VICTORY_SWEEP_NODRAIN"),
+                "the sweep behind flights at every submission without a drain, steps apart \
+                 (VICTORY_SWEEP_SETTLE unset)"
+            );
+        }
+        on
+    })
+}
+
+/// Milliseconds between sweeps while flights are in the air when the sweep
+/// runs at an interval ([`sweep_settles`]): `VICTORY_SWEEP_SETTLE_MS`, else
+/// 1500. `None` (0): no sweep behind flights; the sweep then runs only when a
+/// submission finds none in the air, which in GPU-bound play with the
+/// present sent ahead may be never (what the sweep lets go of then stays:
+/// watch the memory).
+fn sweep_behind_ms() -> Option<u64> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_SWEEP_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1500);
+        if ms != 1500 {
+            tracing::info!(
+                ms,
+                "sweep behind flights: VICTORY_SWEEP_SETTLE_MS (0: never)"
+            );
+        }
+        ms
+    });
+    (ms != 0).then_some(ms)
+}
+
+/// Whether the sweep behind flights at an interval ([`sweep_settles`],
+/// [`sweep_behind_ms`]) first waits for every flight to land (a drain of
+/// the card, 27-38 ms with nothing sent in n64-trace): yes unless
+/// `VICTORY_SWEEP_NODRAIN=1`.
+///
+/// The drain is not needed for what the card runs: the sweep frees no
+/// memory a submission in the air may use. What it lets go of is held by
+/// nothing else (`Arc::strong_count == 1`: no list not yet reset, and lists
+/// are reset only [`BURY_LAG`] submissions after they landed; no upload
+/// ahead, which holds its staging and copy until its fence; and for
+/// buffers and textures `references == 1`: no descriptor slot), and all of
+/// it but texture staging buffers goes through [`retire`]: dropped once
+/// every submission begun or queued by then has finished, and `BURY_LAG`
+/// more, flights or not. Staging buffers are dropped at once, but only the
+/// copies recorded in lists or uploads ahead read them, which hold them;
+/// a pooled piece of one is used again only `pool::REST` later. Pool
+/// blocks go through `retire` too.
+fn sweep_drains() -> bool {
+    static NO: OnceLock<bool> = OnceLock::new();
+    !*NO.get_or_init(|| {
+        let no = crate::switch::on("VICTORY_SWEEP_NODRAIN");
+        if no {
+            tracing::info!(
+                "sweep behind flights without a drain of the card: VICTORY_SWEEP_NODRAIN=1"
+            );
+        }
+        no
+    })
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -4491,17 +4656,44 @@ impl Host {
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
+        // one at every present). By default it runs behind flights too; at
+        // an interval ([`sweep_settles`]) it drains the card first unless
+        // `VICTORY_SWEEP_NODRAIN=1` (see [`sweep_drains`] for why that is safe).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(WHY_SYNC);
+        } else if !sweep_settles() {
+            // Behind flights as well (upstream #354): all the sweep lets go
+            // of goes by `retire` (shadow windows, host copies, the pools'
+            // blocks), which waits for every submission begun or in the line
+            // to finish, and a staging buffer goes only when no list holds
+            // it. Nothing it frees can be read by a flight, so no moment with
+            // nothing in the air is needed (`sweep` keeps itself to once a
+            // second).
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if let Some(every) = sweep_behind_ms()
+            && now_ms() > SWEPT.load(Ordering::Relaxed) + every
+        {
+            // `VICTORY_SWEEP_SETTLE=1` / `VICTORY_SWEEP_SETTLE_MS`: with the
+            // present sent ahead nothing else brings a moment with nothing in
+            // the air: one is made for the sweep, unless
+            // `VICTORY_SWEEP_NODRAIN=1` ([`sweep_drains`]). The drain: 42 ms
+            // of waiting every 1.5 s at 30 fps with frame generation (dec3
+            // run), 27-38 ms in n64-trace.
+            if sweep_drains() {
+                self.settle(WHY_SYNC);
+            }
+            // All the steps due at once, as before the steps were split
+            // (upstream #355), drained or not.
+            sweep_steps(true);
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if !sweep_drains() {
+            // At an interval without a drain: a lap of the textures' look
+            // (`VICTORY_SWEEP_LAP=1`) goes on behind flights between the
+            // sweeps, as the sweep itself runs there.
+            sweep_lap_turn(now_ms(), "sweep: host copies of textures");
         }
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;

@@ -2180,6 +2180,121 @@ const IDLE_FRAMES: u64 = 4;
 #[cfg(windows)]
 static QUIET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `VICTORY_SWEEP_LAP=1` (off by default): the look for textures to let go
+/// for the card's memory ([`let_go_idle`]) spread over looks of at most
+/// [`LAP_US`] each, instead of all of it at once on the submitting thread
+/// with the table of textures locked. While driving that look took 12-16 ms
+/// about every 1.2 s (play-best2, play-best3: "looks for textures to let
+/// go"); upstream measured 20-66 ms at 85-90 % of the budget (#355,
+/// af41742). This is af41742's lap without its lock-order inversion: the
+/// members are copied out of `sweep_members` a part at a time and that lock
+/// is let go before any texture's `made` lock is taken (`want_level` takes
+/// them in the other order).
+#[cfg(windows)]
+pub(crate) fn lap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SWEEP_LAP");
+        if on {
+            tracing::info!(
+                "the look for textures to let go spread over looks of 4 ms: VICTORY_SWEEP_LAP=1"
+            );
+        }
+        on
+    })
+}
+
+/// The longest a look gathers ([`gather_lap`]).
+#[cfg(windows)]
+const LAP_US: u128 = 4_000;
+
+/// The next sweep member to look at, and the idle ones found so far.
+#[cfg(windows)]
+static LAP: std::sync::Mutex<Option<(usize, Vec<Idle>)>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+static LAP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a look is half done: the sweep then comes back sooner
+/// (`host::sweep_lap`).
+#[cfg(windows)]
+pub(crate) fn lap_open() -> bool {
+    LAP_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn end_lap() {
+    if lap_open() {
+        *LAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        LAP_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether the texture at `at` may go for the card's memory, and with what
+/// order (the longest idle first).
+#[cfg(windows)]
+fn idle_one(at: usize, idle_ms: u64, age: u64) -> Option<Idle> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: as in `take_idle` (the caller holds the table of textures).
+    let r = unsafe { &*(at as *const Resource) };
+    let used = r.host.used.load(Relaxed);
+    if used == 0
+        || !fills(&r.desc)
+        || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+        || crate::texture::host_wrote(at)
+    {
+        return None;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if !sole_idle(r, &made, idle_ms) {
+        return None;
+    }
+    let host = &made.as_ref()?.0;
+    let second = r.host.protect_to.load(Relaxed) > age;
+    let used = r.host.used.load(Relaxed);
+    Some(Idle {
+        order: (u64::from(second) << 32) | (used & 0xffff_ffff),
+        at,
+        bytes: host.bytes,
+        piece: host.piece,
+    })
+}
+
+/// Looks at the sweep's members from where the last look stopped, for at
+/// most [`LAP_US`], and keeps those that may go: all of them once every
+/// member was looked at, `None` while the lap goes on. Called with the table
+/// of textures locked (`textures`): a member leaves it before it is freed.
+/// What an earlier look found may have gone since: the caller looks it up
+/// in the table again before it lets it go, and `take_idle` looks again at
+/// whether it is idle and held by nothing else.
+#[cfg(windows)]
+fn gather_lap(idle_ms: u64, age: u64) -> Option<Vec<Idle>> {
+    /// Members copied out of `sweep_members` at once (its lock is let go
+    /// before a texture's own lock is taken).
+    const PART: usize = 256;
+    let began = crate::clock::Instant::now();
+    let mut lap = LAP.lock().unwrap_or_else(|e| e.into_inner());
+    let (from, idle) = lap.get_or_insert_with(|| (0, Vec::new()));
+    loop {
+        let part: Vec<usize> = sweep_members()
+            .range(*from..)
+            .take(PART)
+            .copied()
+            .collect();
+        let Some(&last) = part.last() else {
+            break;
+        };
+        *from = last + 1;
+        idle.extend(part.into_iter().filter_map(|at| idle_one(at, idle_ms, age)));
+        if began.elapsed().as_micros() >= LAP_US {
+            LAP_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+    }
+    LAP_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    lap.take().map(|(_, idle)| idle)
+}
+
 #[cfg(windows)]
 fn quiet(may: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2500,6 +2615,7 @@ pub(crate) fn let_go_idle() {
     };
     if keep.room == u64::MAX {
         crate::pool::drain(&[]);
+        end_lap();
         // While textures are kept for minutes, a part of them at each look,
         // the next one at the next: a play has over 100,000.
         const PART: usize = 8192;
@@ -2515,42 +2631,41 @@ pub(crate) fn let_go_idle() {
                 gone(host, at, 2);
             }
         }
-    } else if !quiet(open && keep.room == 0) {
-        let found: Vec<usize> = {
-            let members = sweep_members();
-            members
-                .iter()
-                .copied()
-                .filter(|&at| {
-                    // SAFETY: as in `take_idle`.
-                    let r = unsafe { &*(at as *const Resource) };
-                    let used = r.host.used.load(Relaxed);
-                    used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                })
+    } else if lap_open() || !quiet(open && keep.room == 0) {
+        let mut idle: Vec<Idle> = if lap_on() {
+            // Spread over looks: until every member was looked at, nothing
+            // is let go here.
+            let Some(idle) = gather_lap(idle_ms, age) else {
+                drop(all);
+                SWEPT_US[0].fetch_add(1, Relaxed);
+                SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+                return;
+            };
+            idle
+        } else {
+            let found: Vec<usize> = {
+                let members = sweep_members();
+                members
+                    .iter()
+                    .copied()
+                    .filter(|&at| {
+                        // SAFETY: as in `take_idle`.
+                        let r = unsafe { &*(at as *const Resource) };
+                        let used = r.host.used.load(Relaxed);
+                        used != 0
+                            && fills(&r.desc)
+                            && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                    })
+                    .collect()
+            };
+            found
+                .into_iter()
+                .filter_map(|at| idle_one(at, idle_ms, age))
                 .collect()
         };
-        let mut idle: Vec<Idle> = found
-            .into_iter()
-            .filter_map(|at| {
-                let r = unsafe { &*(at as *const Resource) };
-                if crate::texture::host_wrote(at) {
-                    return None;
-                }
-                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                if !sole_idle(r, &made, idle_ms) {
-                    return None;
-                }
-                let host = &made.as_ref()?.0;
-                let second = r.host.protect_to.load(Relaxed) > age;
-                let used = r.host.used.load(Relaxed);
-                Some(Idle {
-                    order: (u64::from(second) << 32) | (used & 0xffff_ffff),
-                    at,
-                    bytes: host.bytes,
-                    piece: host.piece,
-                })
-            })
-            .collect();
+        // (Found by earlier looks of a lap: gone since, if not in the table.)
+        let alive = |at: usize| !lap_on() || all.contains(&at);
         idle.sort_unstable_by_key(|i| i.order);
         looked = idle.len();
         sorted = idle.len();
@@ -2574,6 +2689,9 @@ pub(crate) fn let_go_idle() {
                 .unwrap_or(Fate::Kept)
         };
         for i in idle.iter().filter(|i| fate_of(i) == Fate::Emptied) {
+            if !alive(i.at) {
+                continue;
+            }
             if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
                 gone(host, i.at, 0);
             }
@@ -2581,6 +2699,9 @@ pub(crate) fn let_go_idle() {
         for i in idle.iter().filter(|i| i.piece.is_none()) {
             if back >= keep.back {
                 break;
+            }
+            if !alive(i.at) {
+                continue;
             }
             if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
                 back += gone(host, i.at, 0);
@@ -2604,6 +2725,9 @@ pub(crate) fn let_go_idle() {
             // For room, only what was idle as long as the textures' own
             // share of the card asks (`host::vram_plan`): the list is in
             // the order of the last use, the longest idle first.
+            if !alive(i.at) {
+                continue;
+            }
             if let Some(host) = take_idle(i.at, keep.room_ms, age, &mut grace) {
                 room += gone(host, i.at, 2);
             }
@@ -3775,9 +3899,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     key[1] = 0;
     key[13] = 0;
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(Placed::retain(r as This));
+    let known = || {
+        PLACED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(address, *desc))
+            .map(|&r| Placed::retain(r as This))
+    };
+    if let Some(found) = known() {
+        return Some(found);
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3788,11 +3918,23 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     if address == 0 {
         return None;
     }
+    // The resource is made outside the table's lock: the list threads look
+    // up textures in it all the time, and while one was made under it they
+    // all waited (a timeline of a busy scene: ~40% of the list calls of
+    // 5 ms or more was waiting, most of it for this lock). Those that make
+    // one take turns by `MAKING` and look again under it, so no texture is
+    // made twice (a twin would take the first one's place in `TARGETS_AT`).
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = known() {
+        return Some(found);
+    }
     let backing = Backing::Viewed(address as *mut u8);
     let made = hand_out_at(d, backing, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
     if made != S_OK {
         return None;
     }
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
