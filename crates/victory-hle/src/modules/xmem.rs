@@ -1019,8 +1019,9 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         }
         None => (0..n).map(|i| Op::new(base + i * PAGE, None)).collect(),
     };
-    // (As `plan_aliases`'s groups: upstream #429's batch.)
-    if victory_gpu::hwrt::freed_gathered(|| bind::apply(&mut physical, ops)) {
+    // (As `plan_aliases`'s groups, upstream #429's batch, but only with
+    // VICTORY_HW_RT_FREED_GATHERED_SCOPE=direct or all: not upstream's.)
+    if victory_gpu::hwrt::freed_gathered_direct(|| bind::apply(&mut physical, ops)) {
         address
     } else {
         std::ptr::null_mut()

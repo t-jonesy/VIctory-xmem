@@ -4614,6 +4614,14 @@ impl<T: Clone> Ledger<T> {
     /// The frees made before call `seq`, applied; the events after are
     /// call `seq`'s.
     fn catch_up(&mut self, seq: u64) {
+        self.catch_up_with(seq, gathered_on());
+    }
+
+    /// [`Ledger::catch_up`]; `joined`: the frees due are applied in one
+    /// visit of the map, their ranges joined (`VICTORY_HW_RT_FREED_GATHERED`:
+    /// all of them come before call `seq`'s events, and taking entries out
+    /// commutes), instead of one visit each.
+    fn catch_up_with(&mut self, seq: u64, joined: bool) {
         self.at = seq;
         let n = self.frees.partition_point(|f| f.0 < seq);
         if n == 0 {
@@ -4622,6 +4630,15 @@ impl<T: Clone> Ledger<T> {
         let started = std::time::Instant::now();
         let _counted = CountedFrees(started, n as u64);
         let due: Vec<(u64, freed::Spans)> = self.frees.drain(..n).collect();
+        if joined && due.len() > 1 {
+            let spans = freed::Spans::joined(due.iter().flat_map(|(_, s)| s.each().iter().copied()).collect());
+            let mut blas = false;
+            freed::invalidate(&mut self.map, &spans, |&va| va, |_, p, _| blas |= p.blas);
+            if blas {
+                self.version += 1;
+            }
+            return;
+        }
         for (_, spans) in due {
             let mut blas = false;
             freed::invalidate(&mut self.map, &spans, |&va| va, |_, p, _| blas |= p.blas);
@@ -5697,7 +5714,7 @@ fn freed_line() {
         "hardware RT frees, per second over {secs:.0} s: title memory freed or unmapped {:.0} calls, {:.0} µs \
          (longest {} µs); scans of the structures for freed ranges {:.0}, {:.0} µs, of it the meshlet index \
          caches {:.0} µs; ledger catch-ups applying frees (submitting thread) {:.0}, {:.0} frees, {:.0} µs \
-         (longest {} µs); gathered (VICTORY_HW_RT_FREED_GATHERED {}): {:.0} ranges into {:.0} batches",
+         (longest {} µs); gathered (VICTORY_HW_RT_FREED_GATHERED {}, scope {:?}): {:.0} ranges into {:.0} batches",
         per(0),
         per(1),
         f[2],
@@ -5709,6 +5726,7 @@ fn freed_line() {
         per(8),
         f[9],
         if gathered_on() { "on" } else { "off" },
+        gather_scope(),
         per(10),
         per(11),
     );
@@ -10527,13 +10545,72 @@ fn rt_activity() -> Option<freed::Activity<'static>> {
     gathered_on().then(|| FREES.enter(flush_frees))
 }
 
-/// `f`, one serialized physical page-mapping group (`victory-hle`'s
-/// xmem `bind::apply`, under `crate::title_memory_remapping`): with
+/// Which page-mapping groups gather their frees with
+/// `VICTORY_HW_RT_FREED_GATHERED=1`: `VICTORY_HW_RT_FREED_GATHERED_SCOPE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatherScope {
+    /// Only the GPU's page-mapping copies (`plan_aliases`, queue
+    /// `CopyPageMappingsBatchX`): upstream #429's own scope. The default.
+    Aliases,
+    /// Only the title's own `XMemMapPhysicalPages` (our addition).
+    Direct,
+    /// Both (`d80a8e6` as first ported).
+    All,
+    /// Neither: the gates stay (every RT entry point takes one) and every
+    /// free is applied at once, as without the switch.
+    None,
+}
+
+impl GatherScope {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("all") => Self::All,
+            Some("direct") => Self::Direct,
+            Some("none") => Self::None,
+            _ => Self::Aliases,
+        }
+    }
+
+    fn gathers(self, direct: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Aliases => !direct,
+            Self::Direct => direct,
+            Self::None => false,
+        }
+    }
+}
+
+fn gather_scope() -> GatherScope {
+    static SCOPE: OnceLock<GatherScope> = OnceLock::new();
+    *SCOPE.get_or_init(|| {
+        let scope = GatherScope::parse(std::env::var("VICTORY_HW_RT_FREED_GATHERED_SCOPE").ok().as_deref());
+        if gathered_on() {
+            tracing::info!(?scope, "VICTORY_HW_RT_FREED_GATHERED=1: the page-mapping groups whose frees are gathered");
+        }
+        scope
+    })
+}
+
+/// `f`, one serialized physical page-mapping group of the GPU's
+/// page-mapping copies (`victory-hle`'s xmem `plan_aliases`, `bind::apply`
+/// under `crate::title_memory_remapping`): with
 /// `VICTORY_HW_RT_FREED_GATHERED`, the title memory it unmaps
 /// ([`title_memory_freed`]) is gathered and applied when it ends, unless RT
 /// work on any thread cuts the batch first.
 pub fn freed_gathered<T>(f: impl FnOnce() -> T) -> T {
-    if !gathered_on() {
+    gathered_group(false, f)
+}
+
+/// [`freed_gathered`] for the title's own `XMemMapPhysicalPages` (not in
+/// upstream #429: gathered only with `VICTORY_HW_RT_FREED_GATHERED_SCOPE`
+/// `direct` or `all`).
+pub fn freed_gathered_direct<T>(f: impl FnOnce() -> T) -> T {
+    gathered_group(true, f)
+}
+
+fn gathered_group<T>(direct: bool, f: impl FnOnce() -> T) -> T {
+    if !gathered_on() || !gather_scope().gathers(direct) {
         return f();
     }
     struct Finish(bool);
@@ -10964,6 +11041,56 @@ mod tests {
         ledger.catch_up(5);
         assert_eq!(ledger.map.len(), 1);
         assert_eq!(ledger.map[&0x1000].host, 103);
+    }
+
+    /// `VICTORY_HW_RT_FREED_GATHERED`: the frees due at a call, applied in
+    /// one visit of the map with their ranges joined, leave the ledger as
+    /// one visit each does (the BLASes freed go, the rest stay, and the
+    /// version moves when a BLAS went), and a free of a later place waits.
+    #[test]
+    fn frees_due_joined_in_one_visit_match_one_visit_each() {
+        let fill = |ledger: &mut Ledger<u64>| {
+            ledger.apply(1, &[built(0x1000, 1, 101, 0), built(0x2000, 2, 102, 0), built(0x3000, 3, 103, 0)]);
+            ledger.apply(2, &[built(0x5000, 4, 104, 0)]);
+            ledger.free(3, 0x1000, 0x1800);
+            ledger.free_spans(4, freed::Spans::joined(vec![(0x1800, 0x2001), (0x4000, 0x4800)]));
+            ledger.free(5, 0x3000, 0x3001);
+            ledger.free(9, 0x5000, 0x5001);
+        };
+        let (mut each, mut joined) = (Ledger::new(), Ledger::new());
+        fill(&mut each);
+        fill(&mut joined);
+        let before = joined.version;
+        each.catch_up_with(6, false);
+        joined.catch_up_with(6, true);
+        assert!(joined.version > before);
+        let keys = |l: &Ledger<u64>| {
+            let mut k: Vec<u64> = l.map.keys().copied().collect();
+            k.sort_unstable();
+            k
+        };
+        assert_eq!(keys(&joined), keys(&each));
+        assert_eq!(keys(&joined), [0x5000]);
+        assert_eq!(joined.frees.len(), 1, "the free at place 9 waits");
+        joined.catch_up_with(10, true);
+        assert!(joined.map.is_empty());
+    }
+
+    /// `VICTORY_HW_RT_FREED_GATHERED_SCOPE`: upstream #429's scope (the
+    /// GPU's page-mapping copies only) unless asked otherwise.
+    #[test]
+    fn the_gathering_scope_defaults_to_upstreams() {
+        for (value, aliases, direct) in [
+            (None, true, false),
+            (Some("aliases"), true, false),
+            (Some("bogus"), true, false),
+            (Some("direct"), false, true),
+            (Some(" all "), true, true),
+            (Some("none"), false, false),
+        ] {
+            let scope = GatherScope::parse(value);
+            assert_eq!((scope.gathers(false), scope.gathers(true)), (aliases, direct), "{value:?}");
+        }
     }
 
     /// Writes at one address in another order than their identities were
