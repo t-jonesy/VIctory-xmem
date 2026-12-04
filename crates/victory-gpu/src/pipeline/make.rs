@@ -58,6 +58,10 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            // (An unlifted twin, `super::Shader::twin`: another program.)
+            if s.unlifted {
+                key.update(b"unlifted twin");
+            }
         }
         key.update(
             graphics

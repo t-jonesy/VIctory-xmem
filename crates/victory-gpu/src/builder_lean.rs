@@ -46,8 +46,59 @@ use crate::object::This;
 /// wrote: garbage child addresses, and with `VICTORY_BVH_CARD_READS` raw card
 /// reads at them). Structures skipped before stay so until the title builds
 /// them again. (Review 2026-12-03, hwrt-ghost.md hazard A.)
+///
+/// Live (`VICTORY_LIVE`, `hw_rt_lean_builder=0|1`): the key overrides the
+/// switch from the next tapped call. Whether a structure is real is kept
+/// as the calls come with the switch off too ([`tracking`]), so that one
+/// turned on again finds the title's structures as they are. Held off while
+/// the traversal loops walk in software (`crate::hwrt::walk_in_software`,
+/// [`hold_off`]).
 pub fn on() -> bool {
-    asked() && !UNLIFTED.load(Ordering::Relaxed)
+    wanted() && !UNLIFTED.load(Ordering::Relaxed) && !HELD_OFF.load(Ordering::Relaxed)
+}
+
+/// Whether the tap tells this module of the title's calls: the switch was
+/// asked for, or live controls may ask for it later. Then whether each
+/// structure is real is kept whatever [`on`] says.
+pub fn tracking() -> bool {
+    crate::hwrt::requested() && (asked() || crate::live::enabled())
+}
+
+/// The switch as asked: the live key, else the environment (both refused
+/// without hardware ray tracing lifting the loops, [`asked`]).
+fn wanted() -> bool {
+    if !crate::hwrt::requested() || !victory_shader::emit::hw_rt_lift_asked() {
+        return false;
+    }
+    crate::live::HW_RT_LEAN_BUILDER.on(asked)
+}
+
+/// The tap tells this module of a call while the switch is off
+/// ([`tracking`]): the title's builder runs it whole, and it is noted.
+fn off() -> bool {
+    !on() && tracking()
+}
+
+/// Held off by the software walk ([`hold_off`]).
+static HELD_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The traversal loops go to the software walk (`held`) or back: while
+/// they walk, the builder runs whole ([`on`] is false). Whether no request
+/// was ever skipped, decided under the lock every verdict is given under
+/// (after it, none is skipped until let go): only then does every
+/// structure the title still uses hold what its builder makes, which the
+/// software walk reads.
+pub(crate) fn hold_off(held: bool) -> bool {
+    with(|_| {
+        HELD_OFF.store(held, Ordering::Relaxed);
+        !ever_skipped()
+    })
+}
+
+/// Whether any request was ever skipped (builds, updates, top levels,
+/// rehydrates, copies).
+pub(crate) fn ever_skipped() -> bool {
+    [1, 2, 3, 4, 6].iter().any(|&i| COUNTS[i].load(Ordering::Relaxed) != 0)
 }
 
 /// A program with a traversal loop not lifted was translated.
@@ -170,6 +221,27 @@ impl Lean {
         v
     }
 
+    /// One build request the title's builder runs whole (the switch off):
+    /// what its destination holds after it. An update of a structure
+    /// nothing wrote reads garbage, and so is no real structure.
+    fn built_whole(&mut self, r: Request) {
+        if !r.is_update || self.real.contains(&r.source) {
+            self.real.insert(r.dest);
+        } else if r.source != r.dest {
+            self.real.remove(&r.dest);
+        }
+    }
+
+    /// A copy the title's builder runs whole: the destination is real if
+    /// the source is.
+    fn copied_whole(&mut self, dest: u64, src: u64) {
+        if self.real.contains(&src) {
+            self.real.insert(dest);
+        } else {
+            self.real.remove(&dest);
+        }
+    }
+
     /// The requests of one call as runs to keep or skip, in their order,
     /// and how many were lost.
     fn plan(&mut self, requests: &[Request]) -> (Vec<Run>, u64) {
@@ -219,7 +291,19 @@ fn count(i: usize, n: u64) {
 /// The build requests of one tapped call, in the title's order: the runs
 /// to give the title's export, kept or between [`skipping`]'s marks.
 pub fn plan(requests: &[Request]) -> Vec<Run> {
-    let (runs, lost) = with(|l| l.plan(requests));
+    // (Off: every request runs whole, and is noted.)
+    let planned = with(|l| {
+        if !off() {
+            return Some(l.plan(requests));
+        }
+        for &r in requests {
+            l.built_whole(r);
+        }
+        None
+    });
+    let Some((runs, lost)) = planned else {
+        return if requests.is_empty() { Vec::new() } else { vec![Run { start: 0, len: requests.len(), keep: true }] };
+    };
     let kept: usize = runs.iter().filter(|r| r.keep).map(|r| r.len).sum();
     count(0, kept as u64);
     for (i, r) in requests.iter().enumerate() {
@@ -250,16 +334,34 @@ pub fn plan(requests: &[Request]) -> Vec<Run> {
 /// A tapped copy of the structure at `src` to `dest`: whether the title's
 /// builder runs it.
 pub fn copy(dest: u64, src: u64) -> bool {
-    let keep = with(|l| l.copy(dest, src));
+    let keep = with(|l| {
+        if off() {
+            l.copied_whole(dest, src);
+            return None;
+        }
+        Some(l.copy(dest, src))
+    });
+    let Some(keep) = keep else { return true };
     count(if keep { 5 } else { 6 }, 1);
     keep
 }
 
-/// Rehydrates of `dests`, skipped: none asks a size (the structures are
-/// ready-made on the console).
-pub fn rehydrated(dests: impl Iterator<Item = u64>) {
-    let n = with(|l| dests.map(|d| l.real.remove(&d)).count());
+/// Rehydrates of `dests`: skipped (true) with the switch on, none asks a
+/// size (the structures are ready-made on the console); else run whole,
+/// and their structures are real.
+pub fn rehydrated(dests: impl Iterator<Item = u64>) -> bool {
+    let skipped = with(|l| {
+        if off() {
+            dests.for_each(|d| {
+                l.real.insert(d);
+            });
+            return None;
+        }
+        Some(dests.map(|d| l.real.remove(&d)).count())
+    });
+    let Some(n) = skipped else { return false };
     count(4, n as u64);
+    true
 }
 
 /// Whether the bytes at `dest` are those of the structure the title's last
@@ -270,7 +372,14 @@ pub fn rehydrated(dests: impl Iterator<Item = u64>) {
 /// and a rehydrate leave there what was there before, which
 /// `crate::hwrt`'s `VICTORY_HW_RT_REUSE` must not take for their header.
 /// (Review 2026-12-03, hwrt-review-host.md.)
+///
+/// (With live controls the module is told of every call ([`tracking`]):
+/// then, once a request was skipped, by what is real whatever the switch
+/// says now; before, always.)
 pub fn wrote(dest: u64) -> bool {
+    if tracking() && !on() {
+        return !ever_skipped() || with(|l| l.real.contains(&dest));
+    }
     !on() || with(|l| l.real.contains(&dest))
 }
 

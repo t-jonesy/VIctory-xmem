@@ -89,6 +89,8 @@ use crate::object::This;
 
 mod freed;
 use freed::AddressMap;
+pub(crate) mod live;
+pub(crate) use live::{note_twin, walk_in_software};
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
@@ -121,7 +123,8 @@ pub fn requested() -> bool {
 /// `VICTORY_HW_RT_REFIT=0` builds it again each time).
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0"))
+    crate::live::HW_RT_REFIT
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0")))
 }
 
 /// The host device's DXR tier.
@@ -1009,6 +1012,18 @@ impl<T> LeasePool<T> {
         }
     }
 
+    /// `VICTORY_LIVE`'s `hw_rt_pool`: the pool keeps spare pieces as
+    /// `pooled` says from now, at most `spare` bytes of them for `idle_ms`
+    /// ([`LeasePool::pooled`] or [`LeasePool::with`]). Every piece stays
+    /// its holder's as before; those spare past the new bounds at `now` are
+    /// returned to be let go.
+    fn set_pooled(&mut self, pooled: bool, spare: u64, idle_ms: u64, now: u64) -> Vec<T> {
+        self.pooled = pooled;
+        self.spare = spare;
+        self.idle_ms = idle_ms;
+        self.trim(now)
+    }
+
     /// The size of the piece that holds `bytes`.
     fn bucket(bytes: u64) -> u64 {
         bytes.max(LEASE_MIN).next_power_of_two()
@@ -1340,7 +1355,8 @@ unsafe impl Sync for Inputs {}
 /// updating are built again compact. Off by default.
 fn demote_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_DEMOTE").is_some_and(|v| v == "1"))
+    crate::live::HW_RT_DEMOTE
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_DEMOTE").is_some_and(|v| v == "1")))
 }
 
 /// How long an updatable structure goes without an update asked into it or
@@ -1491,7 +1507,8 @@ fn blocks_holding(of: impl Iterator<Item = (crate::pool::Lived, usize)>) -> usiz
 /// are cut from blocks of their own. Off by default.
 fn pack_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_PACK").is_some_and(|v| v == "1"))
+    crate::live::HW_RT_PACK
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_PACK").is_some_and(|v| v == "1")))
 }
 
 /// How often the blocks are looked through (ms).
@@ -3747,6 +3764,11 @@ fn arena_on() -> bool {
 /// retirement. A block is spare only once every structure's piece in it
 /// came back that way, as a free piece of a block is used again at once.
 fn pool_on() -> bool {
+    crate::live::HW_RT_POOL.on(pool_asked)
+}
+
+/// [`pool_on`] as the environment has it.
+fn pool_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = crate::switch::on("VICTORY_HW_RT_POOL");
@@ -3821,7 +3843,9 @@ fn table_pool<T>() -> LeasePool<T> {
 /// whose tables each carry a stamp of their own.
 fn remap_snapshots_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_REMAP_SNAPSHOTS"))
+    requested()
+        && crate::live::HW_RT_REMAP_SNAPSHOTS
+            .on(|| *ON.get_or_init(|| crate::switch::on("VICTORY_HW_RT_REMAP_SNAPSHOTS")))
 }
 
 /// Pieces of build memory lists hold now ([`Lease`]): their count, their
@@ -4619,7 +4643,7 @@ impl<T: Clone> Ledger<T> {
     /// The frees made before call `seq`, applied; the events after are
     /// call `seq`'s.
     fn catch_up(&mut self, seq: u64) {
-        self.catch_up_with(seq, gathered_on());
+        self.catch_up_with(seq, gathering_on());
     }
 
     /// [`Ledger::catch_up`]; `joined`: the frees due are applied in one
@@ -4872,7 +4896,8 @@ const SLOTS_PER_PAGE: u32 = 8192;
 /// title wrote another over are dropped. Off by default.
 fn reuse_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REUSE").is_some_and(|v| v == "1"))
+    crate::live::HW_RT_REUSE
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REUSE").is_some_and(|v| v == "1")))
 }
 
 /// 0 headers asked for, 1 with no copy of title memory at the address, 2
@@ -5792,7 +5817,7 @@ fn freed_line() {
         per(7),
         per(8),
         f[9],
-        if gathered_on() { "on" } else { "off" },
+        if gathering_on() { "on" } else { "off" },
         gather_scope(),
         per(10),
         per(11),
@@ -5900,6 +5925,11 @@ fn note_title_tlas_build(b: &OwnedBuild, via: &'static str) {
 /// builds there were. For the "ghost" hunt (local/scratch/hwrt-ghost.md):
 /// a lifted query tracing another instance set than the walk would.
 fn trace_on() -> bool {
+    crate::live::HW_RT_TRACE.on(trace_asked)
+}
+
+/// [`trace_on`] as the environment has it.
+fn trace_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_HW_RT_TRACE").is_some_and(|v| v == "1");
@@ -6006,6 +6036,9 @@ pub(crate) fn note_program(container: &[u8], q: &victory_shader::emit::RayQuerie
     crate::builder_lean::unlifted(q.found().saturating_sub(q.lifted()));
     let hash = blake3::hash(container);
     let program: String = hash.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    if q.lifted() > 0 {
+        live::note_probed(container, &program);
+    }
     tracing::info!(
         program = %program,
         "ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), on the software walk: {}",
@@ -6196,6 +6229,7 @@ pub(crate) fn report_line(frames: f64) {
         return;
     }
     crate::builder_lean::report(frames);
+    live::lines();
     let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let [dw, dp, dn] = DISPATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     tracing::info!(
@@ -10188,8 +10222,15 @@ fn full_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING, ..Default::default() }
 }
 
+static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
+
+/// The manager if it was made already (never makes it: a live switch read
+/// before the host card is open must not leave it unmade for good).
+fn manager_if_made() -> Option<&'static HwRtManager> {
+    MGR.get().and_then(Option::as_ref)
+}
+
 fn manager() -> Option<&'static HwRtManager> {
-    static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
         if !requested() {
             return None;
@@ -10600,9 +10641,28 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 /// ([`freed_gathered`]) are gathered and applied as one batch, each map
 /// visited once for the lot, when the group ends or before any RT work
 /// observes them ([`rt_activity`]).
+///
+/// Live (`VICTORY_LIVE`, `hw_rt_freed_gathered`): only the gathering
+/// follows the key ([`gathering_on`]); the gates ([`rt_activity`]) stay on
+/// whenever live controls are, from the start, so that a batch gathered
+/// before the key turned it off is still applied before any RT work
+/// observes the maps, and one gathered after it turned it on never meets
+/// RT work that began without a gate.
 fn gathered_on() -> bool {
+    requested() && (gathered_asked() || crate::live::enabled())
+}
+
+/// [`gathered_on`] as the environment has it.
+fn gathered_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_FREED_GATHERED"))
+}
+
+/// Whether frees are gathered now ([`gathered_on`]; with live controls, as
+/// `hw_rt_freed_gathered` says, else the environment): with the gates on
+/// and this off, every free is applied at once (as `..._SCOPE=none`).
+fn gathering_on() -> bool {
+    gathered_on() && crate::live::HW_RT_FREED_GATHERED.on(gathered_asked)
 }
 
 /// `VICTORY_HW_RT_FREED_INDEX=1` (upstream #429's name; on by default
@@ -10616,7 +10676,8 @@ fn gathered_on() -> bool {
 /// Read when the maps are made (the manager's, once).
 fn freed_index_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_FREED_INDEX"))
+    requested()
+        && crate::live::HW_RT_FREED_INDEX.on(|| *ON.get_or_init(|| crate::switch::on("VICTORY_HW_RT_FREED_INDEX")))
 }
 
 static FREES: freed::Gate = freed::Gate::new();
@@ -10683,7 +10744,7 @@ fn gather_scope() -> GatherScope {
     static SCOPE: OnceLock<GatherScope> = OnceLock::new();
     *SCOPE.get_or_init(|| {
         let scope = GatherScope::parse(std::env::var("VICTORY_HW_RT_FREED_GATHERED_SCOPE").ok().as_deref());
-        if gathered_on() {
+        if gathering_on() {
             tracing::info!(?scope, "VICTORY_HW_RT_FREED_GATHERED=1: the page-mapping groups whose frees are gathered");
         }
         scope
@@ -10708,7 +10769,7 @@ pub fn freed_gathered_direct<T>(f: impl FnOnce() -> T) -> T {
 }
 
 fn gathered_group<T>(direct: bool, f: impl FnOnce() -> T) -> T {
-    if !gathered_on() || !gather_scope().gathers(direct) {
+    if !gathering_on() || !gather_scope().gathers(direct) {
         return f();
     }
     struct Finish(bool);
@@ -10735,7 +10796,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     let Some(mgr) = manager() else { return };
     let started = std::time::Instant::now();
     let range = (at as u64, (at as u64).saturating_add(len as u64));
-    if gathered_on() && GATHERING_FREES.get() && FREES.gather(range) {
+    if gathering_on() && GATHERING_FREES.get() && FREES.gather(range) {
         FREED[10].fetch_add(1, Ordering::Relaxed);
     } else {
         let _rt = rt_activity();

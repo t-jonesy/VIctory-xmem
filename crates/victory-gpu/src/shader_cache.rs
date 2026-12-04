@@ -165,6 +165,10 @@ fn build() -> [u8; 32] {
     if victory_shader::emit::hw_rt() {
         hash.update(b"hw_rt rq");
         hash.update(&[u8::from(victory_shader::emit::hw_rt_lift())]);
+        // (`VICTORY_HW_RT_FLAGS_PROBE=1`: only when on.)
+        if victory_shader::emit::hw_rt_flags_probe() {
+            hash.update(b"hw_rt flags probe 1");
+        }
     }
     let records = victory_shader::emit::records();
     if records != 0 {
@@ -203,6 +207,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
         Some(cache) => cached(cache, &build(), container, translate_now),
         None => translate_now(container),
     }
+}
+
+/// [`host_shader`] as `VICTORY_HW_RT_LIFT=0` would translate it: no loop
+/// lifted (the live "lift off", `crate::pipeline`'s unlifted twin). Filed
+/// under the key a run with `VICTORY_HW_RT_LIFT=0` uses, which shares it.
+pub(crate) fn host_shader_unlifted(container: &[u8]) -> Result<Translation, String> {
+    victory_shader::emit::with_hw_rt_lift(false, || host_shader(container))
 }
 
 /// The cache entry's converter: the build and the container in, the

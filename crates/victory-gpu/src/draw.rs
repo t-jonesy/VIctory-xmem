@@ -2314,6 +2314,14 @@ impl State {
                                 source.map(|&(_, table, dword)| (table, dword)),
                             )
                         };
+                        // (Review 1204 S1: is it given another TLAS frame
+                        // to frame? Counted, the line every 5 s.)
+                        crate::hwrt::live::tlas_chosen(
+                            std::sync::Arc::as_ptr(&stage.shader) as usize,
+                            &stage.shader.hash,
+                            slot,
+                            console_va,
+                        );
                         let gpu = crate::hwrt::tlas_gpu_va(list, console_va, describe);
                         if gpu == 0 {
                             once!(
@@ -2383,6 +2391,23 @@ impl State {
             }
             for &(slot, param) in &stage.root_uavs {
                 if Some(param) == stage.page_param {
+                    continue;
+                }
+                if slot == victory_shader::emit::SLOT_RT_FLAGS {
+                    // Ours: the ray-flags probe (`VICTORY_HW_RT_FLAGS_PROBE`).
+                    let Some(gpu) = crate::hwrt::live::flags_probe_gpu() else {
+                        once!("a lifted program notes its ray flags, but no probe buffer: its dispatches are dropped");
+                        return false;
+                    };
+                    // SAFETY: an open list; the buffer lives as long as the
+                    // process.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                        }
+                    }
                     continue;
                 }
                 if slot == victory_shader::emit::SLOT_FAULTS {

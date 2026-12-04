@@ -671,7 +671,9 @@ impl HostPipeline {
                         stage.page_param = Some(params.len() as u32);
                     }
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS || page_slot
+                        slot == victory_shader::emit::SLOT_FAULTS
+                            || slot == victory_shader::emit::SLOT_RT_FLAGS
+                            || page_slot
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY

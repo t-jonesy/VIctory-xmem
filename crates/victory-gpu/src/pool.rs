@@ -1349,6 +1349,24 @@ pub(crate) fn spare_blocks_on(most: usize) {
     spare.most = most.max(1);
 }
 
+/// `crate::hwrt`'s live `hw_rt_pool`: the spare blocks of structures on
+/// (keeping at most `most`) or off. Off, the spare ones are let go (nobody
+/// holds them: every piece of them came back past the submissions that
+/// named it); how many.
+pub(crate) fn spare_blocks_set(on: bool, most: usize) -> usize {
+    let gone: Vec<Structures> = {
+        let mut spare = lock(&SPARE_BLOCKS);
+        spare.on = on;
+        spare.most = most.max(1);
+        if on { Vec::new() } else { spare.blocks.drain(..).map(|(b, _)| b).collect() }
+    };
+    let n = gone.len();
+    for Structures(buffer, _) in gone {
+        crate::host::retire_resource(buffer);
+    }
+    n
+}
+
 /// A spare block of structures for [`structure`]'s `make`, if the switch is
 /// on and one is spare (else counted, and the caller makes one).
 pub(crate) fn spare_block_take() -> Option<Structures> {

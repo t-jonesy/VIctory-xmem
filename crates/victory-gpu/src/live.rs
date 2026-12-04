@@ -12,6 +12,9 @@
 //!   containers hold them);
 //! - `census=<anything>`: when its value changes, what ran since the last
 //!   census is written to `<file>.census`, by name;
+//! - `hw_rt*`: the switches of hardware ray tracing, 0 or 1 (`hw_rt_lift`,
+//!   `hw_rt_refit`, ..., `crate::hwrt::live`), taking hold from the next
+//!   frame; each change is logged ("live: hw_rt_<x> = v, ...");
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -77,6 +80,25 @@ knobs! {
     EARLY_MS "early_ms",
     TURN "turn",
     THROTTLE "throttle",
+    // Hardware ray tracing (`crate::hwrt::live`): each overrides its
+    // `VICTORY_HW_RT_*` switch while set; a change is acted on and logged.
+    HW_RT "hw_rt",
+    HW_RT_LIFT "hw_rt_lift",
+    HW_RT_LEAN_BUILDER "hw_rt_lean_builder",
+    HW_RT_REFIT "hw_rt_refit",
+    HW_RT_POOL "hw_rt_pool",
+    HW_RT_REUSE "hw_rt_reuse",
+    HW_RT_PACK "hw_rt_pack",
+    HW_RT_DEMOTE "hw_rt_demote",
+    HW_RT_FREED_GATHERED "hw_rt_freed_gathered",
+    HW_RT_FREED_INDEX "hw_rt_freed_index",
+    HW_RT_REMAP_SNAPSHOTS "hw_rt_remap_snapshots",
+    HW_RT_TRACE "hw_rt_trace",
+}
+
+/// The value the file gives the knob `name`, if it gives one.
+pub(crate) fn knob(name: &str) -> Option<i64> {
+    KNOBS.iter().find(|k| k.name == name).and_then(|k| k.get())
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -185,10 +207,14 @@ fn set(key: &str, value: Option<&str>) {
         return set_skips(value.unwrap_or(""));
     }
     match KNOBS.iter().find(|k| k.name == key) {
-        Some(k) => k.value.store(
-            value.and_then(|v| v.parse::<i64>().ok()).unwrap_or(UNSET),
-            Relaxed,
-        ),
+        Some(k) => {
+            let now = value.and_then(|v| v.parse::<i64>().ok()).unwrap_or(UNSET);
+            let was = k.value.swap(now, Relaxed);
+            // (A switch of hardware ray tracing: acted on and logged.)
+            if was != now && k.name.starts_with("hw_rt") {
+                crate::hwrt::live::changed(k.name);
+            }
+        }
         None => tracing::warn!(key, "live: no such control"),
     }
 }
@@ -252,6 +278,8 @@ fn give(turns: &Turns, arm: usize) {
 
 /// The title presents.
 pub(crate) fn presented() {
+    // (`VICTORY_HW_RT_FLAGS_PROBE=1`: the probe's words of the frame.)
+    crate::hwrt::live::frame();
     if !TURNING.load(Relaxed) {
         return;
     }

@@ -689,6 +689,32 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         }
     }
 
+    /// Every entry moved into a map of its own made anew with the index or
+    /// without (`VICTORY_LIVE`'s `hw_rt_freed_index`): the same entries,
+    /// laid out as [`AddressMap::new`]`(indexed)` and their insertion would
+    /// lay them (by address, so a sample sees bands as they lie). How many.
+    pub(super) fn relayout(&mut self, indexed: bool) -> usize {
+        let old = std::mem::replace(self, Self::new(indexed));
+        let mut entries: Vec<(K, V)> = match old.0 {
+            Layout::Flat(map) | Layout::Learning(map) => map.into_iter().collect(),
+            Layout::Partitioned(parts) => {
+                let Partitions { direct, overflow, .. } = *parts;
+                let mut all: Vec<(K, V)> = direct.into_iter().flat_map(|shard| shard.map).collect();
+                match overflow {
+                    Overflow::Learning(shard) | Overflow::Flat(shard) => all.extend(shard.map),
+                    Overflow::Bands(bands) => all.extend(bands.into_values().flat_map(|shard| shard.map)),
+                }
+                all
+            }
+        };
+        entries.sort_unstable_by_key(|(key, _)| key.address());
+        let n = entries.len();
+        for (key, value) in entries {
+            self.insert(key, value);
+        }
+        n
+    }
+
     /// The layout the map is in, for the frees line: `flat` (no index, or
     /// addresses found dispersed), `learning` (not enough keys yet to tell),
     /// or `parts` (partitioned by address; `+flat`/`+bands`/`+learning`:
@@ -917,6 +943,41 @@ mod tests {
     }
 
     // ---- Upstream #429's tests of the index (bb184d8 / 750e9b7).
+
+    /// `hw_rt_freed_index` live: a map laid out again with the index or
+    /// without holds the same entries, and invalidates the same ones.
+    #[test]
+    fn a_map_laid_out_again_keeps_its_entries_and_frees_alike() {
+        for indexed in [true, false] {
+            let mut map: AddressMap<u64, u64> = AddressMap::new(indexed);
+            let mut plain: HashMap<u64, u64> = HashMap::new();
+            // Clustered in two bands and scattered, past the layout sample.
+            let keys = (0..900u64)
+                .map(|i| 0x7_0000_0000 + i * 0x1000)
+                .chain((0..300u64).map(|i| 0x9_4000_0000 + i * 0x40))
+                .chain((0..40u64).map(|i| (i + 1) * 0x13_0000_0000));
+            for k in keys {
+                map.insert(k, k ^ 5);
+                plain.insert(k, k ^ 5);
+            }
+            let before = map.layout();
+            for to in [!indexed, indexed, !indexed] {
+                assert_eq!(map.relayout(to), plain.len());
+                assert_eq!(map.len(), plain.len());
+                for (k, v) in &plain {
+                    assert_eq!(map.get(k), Some(v), "{k:#x} after relayout to {to} from {before}");
+                }
+            }
+            let spans = Spans::joined(vec![(0x7_0010_0000, 0x7_0020_0000), (0x9_4000_0100, 0x9_4000_2000)]);
+            let removed = map.invalidate(&spans, |_, _, _| {});
+            let removed_plain = invalidate(&mut plain, &spans, |&k| k, |_, _, _| {});
+            assert_eq!(removed, removed_plain);
+            assert_eq!(map.len(), plain.len());
+            for (k, v) in &plain {
+                assert_eq!(map.get(k), Some(v));
+            }
+        }
+    }
 
     #[test]
     fn indexed_and_scanned_maps_match_after_mixed_mutations() {

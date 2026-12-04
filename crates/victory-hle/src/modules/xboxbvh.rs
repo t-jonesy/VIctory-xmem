@@ -107,7 +107,7 @@ extern "system" fn build(
     // SAFETY: export 0's type; bound only once stored.
     let title = unsafe { original::<BuildFn>(0) };
     let call = || title(this, list, desc, num_postbuild, postbuild);
-    if lean::on() && !desc.is_null() {
+    if lean::tracking() && !desc.is_null() {
         // SAFETY: a description from the title.
         let d = unsafe { desc.read_unaligned() };
         let asks = num_postbuild != 0 && !postbuild.is_null();
@@ -129,7 +129,7 @@ extern "system" fn build_batched2(
 ) {
     // SAFETY: as above, export 1.
     let title = unsafe { original::<BuildBatched2Fn>(1) };
-    title_builds(lean::on(), title, this, list, num_descs, descs);
+    title_builds(lean::tracking(), title, this, list, num_descs, descs);
     victory_gpu::hwrt::build_batched2(list, num_descs, descs);
 }
 
@@ -172,7 +172,7 @@ extern "system" fn copy(this: Builder, list: List, dest_va: u64, src_va: u64, mo
     // SAFETY: as above, export 2.
     let title = unsafe { original::<CopyFn>(2) };
     let call = || title(this, list, dest_va, src_va, mode);
-    if lean::on() && !lean::copy(dest_va, src_va) {
+    if lean::tracking() && !lean::copy(dest_va, src_va) {
         lean::skipping(list, call);
     } else {
         call();
@@ -180,13 +180,17 @@ extern "system" fn copy(this: Builder, list: List, dest_va: u64, src_va: u64, mo
     victory_gpu::hwrt::copy_as(list, dest_va, src_va, mode);
 }
 
-/// The destinations of `num_descs` rehydrate descriptions, told as skipped.
-fn lean_rehydrated(num_descs: u32, descs: *const XboxBuildDesc) {
+/// The destinations of `num_descs` rehydrate descriptions, told: whether
+/// the title's builder skips them (`lean::rehydrated`).
+fn lean_rehydrated(num_descs: u32, descs: *const XboxBuildDesc) -> bool {
+    if !lean::tracking() {
+        return false;
+    }
     if descs.is_null() {
-        return;
+        return lean::on();
     }
     // SAFETY: the title passed `num_descs` descriptions.
-    lean::rehydrated((0..num_descs as usize).map(|i| unsafe { descs.add(i).read_unaligned() }.dest_va));
+    lean::rehydrated((0..num_descs as usize).map(|i| unsafe { descs.add(i).read_unaligned() }.dest_va))
 }
 
 extern "system" fn rehydrate_batched2(
@@ -199,12 +203,7 @@ extern "system" fn rehydrate_batched2(
     // SAFETY: as above, export 3.
     let title = unsafe { original::<RehydrateBatched2Fn>(3) };
     let call = || title(this, list, num_descs, descs, src_vas);
-    let hr = if lean::on() {
-        lean_rehydrated(num_descs, descs);
-        lean::skipping(list, call)
-    } else {
-        call()
-    };
+    let hr = if lean_rehydrated(num_descs, descs) { lean::skipping(list, call) } else { call() };
     if hr >= 0 {
         victory_gpu::hwrt::rehydrate_batched(list, num_descs, descs, src_vas);
     }
@@ -220,12 +219,7 @@ extern "system" fn rehydrate_batched(
     // SAFETY: as above, export 4.
     let title = unsafe { original::<RehydrateBatchedFn>(4) };
     let call = || title(this, list, num_descs, descs);
-    let hr = if lean::on() {
-        lean_rehydrated(num_descs, descs);
-        lean::skipping(list, call)
-    } else {
-        call()
-    };
+    let hr = if lean_rehydrated(num_descs, descs) { lean::skipping(list, call) } else { call() };
     if hr >= 0 {
         victory_gpu::hwrt::rehydrate_batched(list, num_descs, descs, std::ptr::null());
     }
@@ -240,7 +234,7 @@ extern "system" fn rehydrate_cpu(
     // SAFETY: as above, export 5.
     let hr = unsafe { original::<RehydrateCpuFn>(5) }(this, device, desc);
     if hr >= 0 {
-        if lean::on() && !desc.is_null() {
+        if lean::tracking() && !desc.is_null() {
             // SAFETY: a description from the title.
             lean::made_on_cpu(unsafe { desc.read_unaligned() }.dest_va);
         }
