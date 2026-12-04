@@ -106,8 +106,9 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
     [0, 1].map(|i| CARD_SIDE_BYTES[i].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, each with the title memory it copies
+/// (start, end): what [`send_copied`] looks at without taking each copy.
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were.
@@ -134,7 +135,7 @@ pub(crate) fn card_stats() -> [u64; 4] {
 pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.retain(|weak| {
+    carded.retain(|(_, _, weak)| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
@@ -173,13 +174,20 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not.
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
-        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
-        if from >= to {
-            continue;
-        }
-        shadow.copy(from, to);
+    // Only the copies that hold some of it are taken: the copies of memory by
+    // address are many (arenas and windows), and this is asked for every
+    // copy a submission makes on the CPU.
+    let end = dst + len;
+    let held: Vec<Arc<Shadow>> = CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&&(start, stop, _)| dst.max(start) < end.min(stop))
+        .filter_map(|(_, _, weak)| weak.upgrade())
+        .collect();
+    for shadow in held {
+        let (start, stop) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+        shadow.copy(dst.max(start), end.min(stop));
     }
 }
 
@@ -189,7 +197,7 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .filter_map(std::sync::Weak::upgrade)
+        .filter_map(|(_, _, weak)| weak.upgrade())
         .collect()
 }
 
@@ -1850,7 +1858,11 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     CARDED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(Arc::downgrade(&shadow));
+        .push((
+            start as usize,
+            (start + len) as usize,
+            Arc::downgrade(&shadow),
+        ));
     Some(shadow)
 }
 

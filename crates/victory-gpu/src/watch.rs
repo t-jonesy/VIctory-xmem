@@ -1883,6 +1883,16 @@ impl Blocks {
     fn len(&self) -> usize {
         self.0.count()
     }
+
+    /// Whether every block of `[first, last)` is there (so of none): a word
+    /// at a time, as `range(first..last).count() == last - first` would
+    /// find block by block.
+    fn holds_all(&self, first: usize, last: usize) -> bool {
+        (first / 64..last.div_ceil(64)).all(|word| {
+            let mask = in_word(word * 64, first, last);
+            self.word(word) & mask == mask
+        })
+    }
 }
 
 /// Of the 64 blocks from `at` on, those in `[from, to)`, a bit each.
@@ -2086,7 +2096,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            if g.clean.holds_all(first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(
@@ -4192,12 +4202,35 @@ mod tests {
                 );
                 assert!(set.range(a..=b).eq(other.range(a..=b).copied()));
                 assert_eq!(set.len(), other.len());
+                assert_eq!(
+                    set.holds_all(a, b),
+                    other.range(a..b).count() == b - a,
+                    "{a}..{b}"
+                );
             }
         }
         assert_eq!(
             set.range(5..usize::MAX).next(),
             other.range(5..).next().copied()
         );
+    }
+
+    /// Whole ranges across words and pieces, and a block short of one.
+    #[test]
+    fn blocks_hold_all_of_a_range() {
+        let set = Blocks::new();
+        let (a, b) = (Blocks::IN_PIECE - 70, 2 * Blocks::IN_PIECE + 5);
+        set.insert_all(a..b);
+        for (first, last) in [(a, b), (a + 1, b - 1), (a + 63, a + 64), (b, b), (a, a)] {
+            assert!(set.holds_all(first, last), "{first}..{last}");
+        }
+        for (first, last) in [(a - 1, b), (a, b + 1), (0, 1), (b, b + 64)] {
+            assert!(!set.holds_all(first, last), "{first}..{last}");
+        }
+        set.remove(Blocks::IN_PIECE);
+        assert!(!set.holds_all(a, b));
+        assert!(set.holds_all(a, Blocks::IN_PIECE));
+        assert!(set.holds_all(Blocks::IN_PIECE + 1, b));
     }
 
     /// What is known of a block by its bit is so at every view of its page:
