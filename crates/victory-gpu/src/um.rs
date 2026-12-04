@@ -10,6 +10,7 @@ use windows_sys::Win32::System::Memory as mem;
 use crate::inplace::Placed;
 
 mod cpu_reservation;
+mod flusher;
 pub mod lazy;
 pub(crate) mod residency;
 pub use residency::window_on_card;
@@ -49,6 +50,10 @@ const PAGED: u32 = 0x0800_0000;
 const PLACE: u32 = 0x0400_0000;
 const ON_CARD: u32 = 0x0200_0000;
 const USAGE: u32 = 0x0100_0000;
+/// `VK_MEMORY_ALIAS_FLUSH_BIT_RADV` (proposed): the driver writes the ranges
+/// marked since its last submission now, on the calling thread
+/// ([`flusher`]).
+const FLUSH: u32 = 0x0080_0000;
 const STRIDE: usize = 2 << 30;
 const CHUNK: usize = 0xf000_0000;
 
@@ -1024,7 +1029,33 @@ impl Um {
             size: len as u64,
         };
         let mut out = std::ptr::null_mut();
-        unsafe { (self.map2)(self.device, &info, &mut out) == 0 && out as usize == at }
+        let shown = unsafe { (self.map2)(self.device, &info, &mut out) == 0 && out as usize == at };
+        if shown {
+            flusher::poke();
+        }
+        shown
+    }
+
+    /// Has the driver write the card's side of the maps marked so far, on
+    /// this thread ([`FLUSH`]). False from a driver without it.
+    fn flush(&self) -> bool {
+        let alias = AliasInfo {
+            kind: MEMORY_ALIAS_INFO_RADV,
+            next: std::ptr::null(),
+            address: std::ptr::null_mut(),
+            size: 0,
+            protection: FLUSH,
+        };
+        let info = MapInfo {
+            kind: MEMORY_MAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory: self.anchor,
+            offset: 0,
+            size: 0,
+        };
+        let mut out = std::ptr::null_mut();
+        unsafe { (self.map2)(self.device, &info, &mut out) == 0 }
     }
 
     fn tests_nodes(&self) -> bool {
@@ -1081,7 +1112,11 @@ impl Um {
             flags: 0,
             memory: self.anchor,
         };
-        unsafe { (self.unmap2)(self.device, &info) == 0 }
+        let hidden = unsafe { (self.unmap2)(self.device, &info) == 0 };
+        if hidden {
+            flusher::poke();
+        }
+        hidden
     }
 }
 
@@ -1868,6 +1903,9 @@ pub(crate) fn line() -> Option<String> {
     // alone and lets it go before the pages are looked up.)
     #[cfg(all(windows, feature = "diagnostics"))]
     if let Some(line) = residency::behind_line(&crate::resource::host_written_memory()) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = flusher::line() {
         tracing::info!("{line}");
     }
     Some(format!(
