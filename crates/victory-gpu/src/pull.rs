@@ -109,23 +109,25 @@ const JUDGE_EARLY: u64 = 8 << 20;
 /// processor reads the card's memory slower than [`FAST_MB_S`].
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_CARD_PULL").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => {
-            let speed = CARD_READ_MB_S.load(Ordering::Relaxed);
-            let fast = speed >= FAST_MB_S;
-            tracing::info!(
-                read_mb_s = speed,
-                "title memory on the card is read by {} (VICTORY_CARD_PULL=0 or 1 to choose)",
-                if fast {
-                    "the processor: it reads the card's memory fast here"
-                } else {
-                    "copies of the card's own"
-                }
-            );
-            !fast
-        }
+    crate::live::CARD_PULL.on(|| {
+        *ON.get_or_init(|| match std::env::var("VICTORY_CARD_PULL").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => {
+                let speed = CARD_READ_MB_S.load(Ordering::Relaxed);
+                let fast = speed >= FAST_MB_S;
+                tracing::info!(
+                    read_mb_s = speed,
+                    "title memory on the card is read by {} (VICTORY_CARD_PULL=0 or 1 to choose)",
+                    if fast {
+                        "the processor: it reads the card's memory fast here"
+                    } else {
+                        "copies of the card's own"
+                    }
+                );
+                !fast
+            }
+        })
     }) && !OFF.load(Ordering::Relaxed)
 }
 

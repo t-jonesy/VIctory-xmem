@@ -946,6 +946,104 @@ const BLANK_RECHECK_FRAMES: u64 = 8;
 /// that read all zeros, and of those found filled by a later look.
 pub(crate) static HEAP_TEXTURES_BLANK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// `VICTORY_UPLOAD_WAIT_PENDING=1` (off by default): a texture picked by
+/// index whose memory has pages still pending (bound, never touched by the
+/// processor: `crate::um::lazy`) and reads all zero is not uploaded over a
+/// host copy that holds the texture's bytes from an earlier upload: the slot
+/// goes on showing that copy (made from its view now if it showed something
+/// else), and the texture is looked at again within a few frames
+/// ([`PENDING_RETRY_FRAMES`]). One without such a copy is uploaded blank as
+/// before, and looked at again in the next frame while its pages are pending
+/// ([`blank_wait`]), not after 8 to 64 frames.
+pub(crate) fn upload_wait_pending() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_UPLOAD_WAIT_PENDING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_UPLOAD_WAIT_PENDING=1: textures whose pages are still pending and read zero are not uploaded over a filled host copy"
+            );
+        }
+        on
+    })
+}
+
+/// Since the start, under `VICTORY_UPLOAD_WAIT_PENDING=1`: uploads put off as
+/// their memory was pending and blank while the host copy holds the
+/// texture's bytes; of them, slots made from their view then to show that
+/// copy; and looks at a blank texture with pending pages brought forward
+/// to the next frame (after an upload, or a look, that read it blank).
+pub(crate) static UPLOAD_PENDING: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Frames to the next look at a texture whose upload was put off for its
+/// pending pages, at most (1, 2, 4, then 4).
+const PENDING_RETRY_FRAMES: u64 = 4;
+
+/// Looks in a row that come in the next frame for a texture uploaded
+/// blank from pending pages (some 32 frames), after which the usual
+/// [`BLANK_RECHECK_FRAMES`] wait: a texture the title never fills is not
+/// read every frame for the rest of the run.
+const PENDING_FAST_LOOKS: u8 = 32;
+
+/// Whether any page of title memory `[at, at + len)` is pending.
+fn some_pending(at: u64, len: u64) -> bool {
+    let mut pending = false;
+    crate::um::lazy::each_pending(at as usize, len as usize, |_| pending = true);
+    pending
+}
+
+/// Whether an upload is put off (`VICTORY_UPLOAD_WAIT_PENDING=1`, `on`): its
+/// memory has pending pages and reads all zero, and the host copy (its
+/// [`crate::resource::HostTexture::content`], if there is one) holds bytes
+/// that did not.
+fn put_off_upload(on: bool, pending: bool, blank: bool, copy: Option<u8>) -> bool {
+    on && pending && blank && copy == Some(crate::resource::CONTENT_FILLED)
+}
+
+/// Frames to the next look at a texture that a look (the `looks`-th) found
+/// blank still: the next frame while its pages are pending, for
+/// [`PENDING_FAST_LOOKS`] looks (`fast`: `VICTORY_UPLOAD_WAIT_PENDING=1` and
+/// pages pending), else [`BLANK_RECHECK_FRAMES`] doubled up to eight times.
+fn blank_wait(looks: u8, fast: bool) -> u64 {
+    if fast && looks < PENDING_FAST_LOOKS {
+        1
+    } else {
+        BLANK_RECHECK_FRAMES << looks.min(3)
+    }
+}
+
+/// Frames to the first look after an upload: the next frame if the upload
+/// read blank pending pages under `VICTORY_UPLOAD_WAIT_PENDING=1`
+/// (`fast_blank`), else `again_in`.
+fn first_recheck(again_in: u64, fast_blank: bool) -> u64 {
+    if fast_blank { 1 } else { again_in }
+}
+
+/// After an upload (or a look that found the host copy holding the bytes)
+/// of `resource` whose memory `[at, at + len)` read `blank`: what its host
+/// copy holds is noted (`VICTORY_UPLOAD_WAIT_PENDING=1`), and the frames to
+/// its first look ([`first_recheck`]).
+fn uploaded_content(resource: This, at: u64, len: u64, blank: bool, again_in: u64) -> u64 {
+    if !upload_wait_pending() {
+        return again_in;
+    }
+    if let Some(copy) = crate::resource::made_copy(resource) {
+        copy.content.store(
+            if blank {
+                crate::resource::CONTENT_BLANK
+            } else {
+                crate::resource::CONTENT_FILLED
+            },
+            Ordering::Relaxed,
+        );
+    }
+    let fast = blank && some_pending(at, len);
+    if fast {
+        UPLOAD_PENDING[2].fetch_add(1, Ordering::Relaxed);
+    }
+    first_recheck(again_in, fast)
+}
+
 /// Since the last frame line, looks at uploaded textures picked by index:
 /// those that found the memory as it was, those that found it changed with
 /// nothing to tell of it (the title fills a texture after it wrote its
@@ -1864,6 +1962,9 @@ impl State {
     }
 
     fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -3405,6 +3506,7 @@ impl State {
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = EARLY_BUDGETS;
+        let early_ms = crate::live::EARLY_MS.get().map_or(early_ms, |v| v.clamp(0, 100) as u64);
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
@@ -3644,6 +3746,10 @@ impl State {
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
+        // Slots a newer view clashed with that were left shown
+        // (`VICTORY_STALE_ON_CHANGE=1`): those whose memory changed are made
+        // null.
+        host.texture_slots_doubted(frame);
         // The slots of textures whose host copy changed for one with more
         // levels since the last pass are made again from it; those whose new
         // view's upload has run are made from that.
@@ -3854,7 +3960,18 @@ impl State {
                     let watch = watch.filter(|&since| since != 0);
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
                         (None, _) if blank => {
-                            let wait = BLANK_RECHECK_FRAMES << looks.min(3);
+                            crate::blankwatch::still_blank(
+                                heap.handle(index).and_then(crate::descriptor::view).as_ref(),
+                                index,
+                                looks.saturating_add(1),
+                                at,
+                                len,
+                            );
+                            let fast = upload_wait_pending() && some_pending(at, len);
+                            if fast && looks < PENDING_FAST_LOOKS {
+                                UPLOAD_PENDING[2].fetch_add(1, Ordering::Relaxed);
+                            }
+                            let wait = blank_wait(looks, fast);
                             host.texture_slot_recheck(
                                 index,
                                 write,
@@ -3920,12 +4037,14 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            let mut source = None;
             if let Some(View::Placed(false, resource, desc)) =
                 heap.handle(index).and_then(crate::descriptor::view)
             {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                source = Some((address, len));
                 let mapped = phase(&mut measure, 2, || {
                     crate::texture::mapped_bytes(address as *const u8, len as usize)
                 });
@@ -3948,6 +4067,43 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                }
+            }
+            // `VICTORY_UPLOAD_WAIT_PENDING=1`: memory with pages still
+            // pending that reads all zero is not uploaded over a host copy
+            // that holds the texture's bytes (the title has not filled it
+            // yet, or fills it later: a texture the processor writes stops
+            // being pending, one the card writes stops reading zero). The
+            // slot shows that copy meanwhile, and the texture is looked at
+            // again in a few frames.
+            if let Some((address, len)) = source
+                && upload_wait_pending()
+                && some_pending(address, len)
+            {
+                let copy = heap
+                    .handle(index)
+                    .and_then(crate::descriptor::view)
+                    .as_ref()
+                    .and_then(crate::descriptor::host::shown_copy)
+                    .map(|copy| copy.content.load(Ordering::Relaxed));
+                let blank = copy == Some(crate::resource::CONTENT_FILLED)
+                    && phase(&mut measure, 1, || {
+                        crate::texture::fingerprint_blank(address, len)
+                    })
+                    .1;
+                if put_off_upload(true, true, blank, copy) {
+                    UPLOAD_PENDING[0].fetch_add(1, Ordering::Relaxed);
+                    // A slot that shows something else (or nothing) is
+                    // made from its view now: the copy holds its bytes.
+                    if let Some(handle) = heap.handle(index)
+                        && !host.texture_slot_made_from(index, handle)
+                        && !host.texture_slot_shows_other(index, handle)
+                    {
+                        UPLOAD_PENDING[1].fetch_add(1, Ordering::Relaxed);
+                        let _ = host.mirror(index, handle, true);
+                    }
+                    host.texture_slot_later(index, write, frame, PENDING_RETRY_FRAMES);
+                    continue;
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -4106,11 +4262,17 @@ impl State {
                     }
                     if blank {
                         HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                        crate::blankwatch::uploaded_blank(
+                            heap.handle(index).and_then(crate::descriptor::view).as_ref(),
+                            index,
+                            at,
+                            len,
+                        );
                     }
                     host.texture_slot_recheck(
                         index,
                         write,
-                        frame + again_in,
+                        frame + uploaded_content(resource, at, len, blank, again_in),
                         (at, len),
                         print,
                         0,
@@ -4131,11 +4293,17 @@ impl State {
                         });
                         if blank {
                             HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                            crate::blankwatch::uploaded_blank(
+                                heap.handle(index).and_then(crate::descriptor::view).as_ref(),
+                                index,
+                                at,
+                                len,
+                            );
                         }
                         host.texture_slot_recheck(
                             index,
                             write,
-                            frame + again_in,
+                            frame + uploaded_content(resource, at, len, blank, again_in),
                             (at, len),
                             print,
                             0,
@@ -4297,11 +4465,17 @@ impl State {
                     });
                     if blank {
                         HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                        crate::blankwatch::uploaded_blank(
+                            heap.handle(index).and_then(crate::descriptor::view).as_ref(),
+                            index,
+                            at,
+                            len,
+                        );
                     }
                     host.texture_slot_recheck(
                         index,
                         write,
-                        frame + again_in,
+                        frame + uploaded_content(resource, at, len, blank, again_in),
                         (at, len),
                         print,
                         0,
@@ -4386,6 +4560,9 @@ impl State {
     fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5647,6 +5824,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -6458,6 +6638,51 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod wait_pending_tests {
+    use super::{
+        BLANK_RECHECK_FRAMES, PENDING_FAST_LOOKS, blank_wait, first_recheck, put_off_upload,
+    };
+    use crate::resource::{CONTENT_BLANK, CONTENT_FILLED, CONTENT_UNKNOWN};
+
+    /// `VICTORY_UPLOAD_WAIT_PENDING=1`: an upload is put off only where the
+    /// memory is pending and reads zero, and the host copy was filled from
+    /// memory that did not; with the switch off, never.
+    #[test]
+    fn uploads_of_pending_zeros_wait_only_over_a_filled_copy() {
+        assert!(put_off_upload(true, true, true, Some(CONTENT_FILLED)));
+        // Off.
+        assert!(!put_off_upload(false, true, true, Some(CONTENT_FILLED)));
+        // Nothing pending, or not blank: the bytes there are the title's.
+        assert!(!put_off_upload(true, false, true, Some(CONTENT_FILLED)));
+        assert!(!put_off_upload(true, true, false, Some(CONTENT_FILLED)));
+        // No copy, a copy not looked at, or one that holds zeros already:
+        // uploaded (blank) as before.
+        assert!(!put_off_upload(true, true, true, None));
+        assert!(!put_off_upload(true, true, true, Some(CONTENT_UNKNOWN)));
+        assert!(!put_off_upload(true, true, true, Some(CONTENT_BLANK)));
+    }
+
+    /// A blank upload from pending pages is looked at again in the next
+    /// frame for some looks, then as before (8, 16, 32, 64 frames); one not
+    /// pending, or with the switch off, as before from the first look.
+    #[test]
+    fn blank_pending_textures_are_looked_at_in_the_next_frame_for_a_while() {
+        assert_eq!(first_recheck(4, true), 1);
+        assert_eq!(first_recheck(4, false), 4);
+        assert_eq!(first_recheck(1, false), 1);
+        for looks in 0..PENDING_FAST_LOOKS {
+            assert_eq!(blank_wait(looks, true), 1);
+        }
+        assert_eq!(blank_wait(PENDING_FAST_LOOKS, true), BLANK_RECHECK_FRAMES << 3);
+        assert_eq!(blank_wait(0, false), BLANK_RECHECK_FRAMES);
+        assert_eq!(blank_wait(1, false), BLANK_RECHECK_FRAMES << 1);
+        assert_eq!(blank_wait(2, false), BLANK_RECHECK_FRAMES << 2);
+        assert_eq!(blank_wait(3, false), BLANK_RECHECK_FRAMES << 3);
+        assert_eq!(blank_wait(200, false), BLANK_RECHECK_FRAMES << 3);
     }
 }
 
