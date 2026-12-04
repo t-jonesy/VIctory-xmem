@@ -187,7 +187,9 @@ fn set() -> Set {
 }
 
 /// With ray tracing (`VICTORY_AMBIENT_RT=<least>,<most>[,<level>]`; unset:
-/// off, the title's own light whenever the builder runs): the diffuse light
+/// `0.7,1.5` when the builder runs and the node test is the inline one, off
+/// with the card's own node test, where it darkens whole scenes and blacks
+/// out road signs, #61; `0`: off): the diffuse light
 /// the title's resolve leaves is kept between `least` and `most` times the
 /// estimate (level: the share of the estimate when `VICTORY_AMBIENT` is not
 /// set, 0.8). The title's traced light flickers and goes black indoors while
@@ -200,15 +202,27 @@ pub(crate) struct Band {
     level: f32,
 }
 
-fn rt_band_from(asked: Option<&str>) -> Option<Band> {
-    parse_band(asked?)
+/// The band asked for, or the default: `0.7,1.5` with rays walked by the
+/// inline node test (its black rooms, the reason for the band), none with the
+/// card's own.
+fn rt_band_from(asked: Option<&str>, builder: bool, card_tests: bool) -> Option<Band> {
+    match asked {
+        Some(asked) => parse_band(asked),
+        None if builder && !card_tests => parse_band("0.7,1.5"),
+        None => None,
+    }
 }
 
 pub(crate) fn rt_band() -> Option<Band> {
     static SET: OnceLock<Option<Band>> = OnceLock::new();
     *SET.get_or_init(|| {
         let asked = std::env::var("VICTORY_AMBIENT_RT").ok();
-        let band = rt_band_from(asked.as_deref())?;
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        let band = rt_band_from(
+            asked.as_deref(),
+            builder,
+            victory_shader::emit::host_bvh(),
+        )?;
         tracing::info!(
             least = band.least,
             most = band.most,
@@ -1127,10 +1141,19 @@ mod tests {
         assert_eq!(parse_band(""), None);
         assert_eq!(parse_band("0"), None);
         assert_eq!(parse_band("x,1"), None);
-        assert_eq!(rt_band_from(None), None);
-        assert_eq!(rt_band_from(Some("0")), None);
+        assert_eq!(rt_band_from(None, false, false), None);
+        assert_eq!(rt_band_from(None, true, true), None);
         assert_eq!(
-            rt_band_from(Some("0.7,1.5")),
+            rt_band_from(None, true, false),
+            Some(Band {
+                least: 0.7,
+                most: 1.5,
+                level: 0.8
+            })
+        );
+        assert_eq!(rt_band_from(Some("0"), true, false), None);
+        assert_eq!(
+            rt_band_from(Some("0.7,1.5"), true, true),
             Some(Band {
                 least: 0.7,
                 most: 1.5,
