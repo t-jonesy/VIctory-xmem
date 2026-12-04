@@ -49,6 +49,7 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_DUALSENSE_RUMBLE` | unset | 0, 1 | `0`: leaves the motors of either Sony controller alone. The name is historical; it applies to both |
 | `VICTORY_HAPTICS_GAIN_DB` | `8` | 0, 4, 8, 12, 14 | DualSense haptics gain in dB |
 | `MUTE` | unset | 0, 1 | `1`: no sound |
+| `VICTORY_AUTO_START` | unset | 1 | For testing: presses A every 2 s from 5 s after launch, with or without focus, until the title draws a world (at least 1000 draws a frame; `=<n>` for another threshold), so a run gets past the start screen on its own. Gives up after 10 minutes |
 
 ### Ray tracing, memory and paging
 

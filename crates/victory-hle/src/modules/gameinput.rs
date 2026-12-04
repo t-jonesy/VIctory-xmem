@@ -1871,9 +1871,14 @@ mod host {
             // Without focus a pad reads as connected and untouched
             // (`VICTORY_PAD_FOCUS=1`): avoids ghost inputs when unfocused
             // without triggering the title's controller-lost screen.
+            let auto = if slot == 0 { auto_start() } else { 0 };
             if pad_needs_focus() && !focused() {
-                return Some(PadState::default());
+                return Some(PadState {
+                    buttons: auto,
+                    ..Default::default()
+                });
             }
+            pad.buttons |= auto;
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1901,6 +1906,10 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
+            // Without a pad the stand-in reads Enter as A (`FALLBACK_BUTTONS`).
+            if auto_start() != 0 && self.xinput(0).is_none() && self.hid_slots[0].is_none() {
+                down.push(0x0D);
+            }
             if focused() && !victory_core::menu::is_open() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -2149,6 +2158,77 @@ mod host {
                 .map(|&(_, _, vk)| vk),
         );
         held
+    }
+
+    /// `VICTORY_AUTO_START=1`: A pressed for 0.2 s every 2 s from 5 s after
+    /// input starts until the title draws a world, so a run gets past the
+    /// start screen and into play with nobody at the pad (testing). With or
+    /// without focus. A world: at least 1000 draws a frame
+    /// (`VICTORY_AUTO_START=<n>`: n) at two looks half a second apart in a
+    /// row; the title's start, menus and loading screens draw a few dozen, a
+    /// cutscene about 1300, the world 5000 and more. Gives up after 10 min.
+    /// Returns the buttons to press now (A, or none).
+    fn auto_start() -> u32 {
+        use std::sync::OnceLock;
+        struct Watch {
+            start: Instant,
+            look: Instant,
+            last: (u64, u64),
+            hits: u8,
+            done: bool,
+        }
+        static WORLD_DRAWS: OnceLock<Option<u64>> = OnceLock::new();
+        let Some(world) = *WORLD_DRAWS.get_or_init(|| {
+            let set = std::env::var("VICTORY_AUTO_START").ok()?;
+            let draws = match set.trim() {
+                "" | "0" => return None,
+                "1" => 1000,
+                n => n.parse().ok().filter(|&n| n > 1)?,
+            };
+            tracing::info!(draws, "auto start: A pressed every 2 s until the title draws a world (VICTORY_AUTO_START)");
+            Some(draws)
+        }) else {
+            return 0;
+        };
+        static WATCH: LazyLock<Mutex<Watch>> = LazyLock::new(|| {
+            let now = Instant::now();
+            Mutex::new(Watch {
+                start: now,
+                look: now,
+                last: victory_gpu::frame::progress(),
+                hits: 0,
+                done: false,
+            })
+        });
+        let mut w = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
+        if w.done {
+            return 0;
+        }
+        let now = Instant::now();
+        let elapsed = now - w.start;
+        if elapsed > Duration::from_secs(600) {
+            w.done = true;
+            tracing::warn!("auto start: no world after 10 minutes; no more presses");
+            return 0;
+        }
+        if now - w.look >= Duration::from_millis(500) {
+            let (frames, draws) = victory_gpu::frame::progress();
+            let (frames0, draws0) = std::mem::replace(&mut w.last, (frames, draws));
+            w.look = now;
+            let per_frame = (draws - draws0) / (frames - frames0).max(1);
+            w.hits = if frames > frames0 && per_frame >= world { w.hits + 1 } else { 0 };
+            if w.hits >= 2 {
+                w.done = true;
+                tracing::info!(
+                    per_frame,
+                    after = ?elapsed,
+                    "auto start: the title draws a world; no more presses"
+                );
+                return 0;
+            }
+        }
+        let since = elapsed.saturating_sub(Duration::from_secs(5));
+        if elapsed >= Duration::from_secs(5) && since.as_millis() % 2000 < 200 { A } else { 0 }
     }
 
     /// Whether pads are read only while our window has focus
