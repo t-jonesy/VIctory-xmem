@@ -331,9 +331,16 @@ pub mod walk {
     /// a pointer of kind 7, which the instruction answers without reading
     /// memory, and only the write of the result keeps the old value there.
     pub const NO_GATE: u32 = 1 << 0;
+    /// R4, `VICTORY_CARD_SMEM_ONE_CHECK=1`: an `s_load_dwordx8`/`x16` read at
+    /// the card's own address checks the window once for all its dwords and
+    /// reads its pieces from one address, so that the host compiler can make
+    /// one wide scalar load of them again. (A read that straddles the end of
+    /// the window then reads all zeros rather than its first pieces.)
+    pub const SMEM_ONE_CHECK: u32 = 1 << 1;
     /// Each switch's variable, bit and default.
     pub(super) const SWITCHES: &[(&str, u32, bool)] = &[
         ("VICTORY_BVH_NO_GATE", NO_GATE, false),
+        ("VICTORY_CARD_SMEM_ONE_CHECK", SMEM_ONE_CHECK, false),
     ];
 }
 

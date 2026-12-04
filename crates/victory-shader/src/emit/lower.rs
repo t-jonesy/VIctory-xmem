@@ -4821,11 +4821,7 @@ impl<'a> Lower<'a> {
     /// `scalar`: the address is the console's SGPRs (`s_load_*`), the same in
     /// every lane of the console wave: one turn, the first lane's.
     fn memory_read(&mut self, lo: V, hi: V, guard: Option<V>, n: u8, scalar: bool) -> Vec<V> {
-        if self.card_reads_here()
-            && !crate::spill::is_spilled(self.x.native)
-            && !self.ray_probe
-            && !self.loop_probe
-        {
+        if self.card_reads_now() {
             return self.card_read(lo, hi, guard, n, scalar);
         }
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -4991,13 +4987,26 @@ impl<'a> Lower<'a> {
         super::card_reads() && !self.x.res.bvh.is_empty()
     }
 
-    /// [`Self::memory_read`] with [`super::card_reads`]: `n` dwords at the
+    /// Whether this program's reads by address are [`Self::card_read`]s
+    /// here: [`Self::card_reads_here`], but not in the structure builder's
+    /// programs nor under the probes.
+    fn card_reads_now(&self) -> bool {
+        self.card_reads_here()
+            && !crate::spill::is_spilled(self.x.native)
+            && !self.ray_probe
+            && !self.loop_probe
+    }
+
+    /// [`Self::memory_read`] with [`super::card_reads`]: `n` dwords (1 to 4,
+    /// or up to 16 for a scalar read, [`super::walk::SMEM_ONE_CHECK`]) at the
     /// card's own address of title address `lo`, `hi` (40 bits), from
     /// [`super::shader::USER_MEMORY_CARD`] as the card's node test takes it.
     /// No branch and no loop: a lane that does not run (`guard`) or whose
     /// dwords are not all where the card holds title memory reads the card's
     /// first held byte and gets zeros. `scalar`: the first lane's address
     /// for all, so that the host compiler sees one address (a scalar load).
+    /// More than 4 dwords are read 4 at a time from one checked address, so
+    /// that the host compiler can make one wide load of them.
     fn card_read(&mut self, lo: V, hi: V, guard: Option<V>, n: u8, scalar: bool) -> Vec<V> {
         use super::shader::USER_MEMORY_CARD;
         let (i32t, i64t) = (self.s.t.i32, self.s.m.int(64));
@@ -5035,12 +5044,32 @@ impl<'a> Lower<'a> {
         let from = self.s.m.select(c, there, from, zero64);
         let base = super::node_probe::card_base(&mut self.s, c, [card[0], card[1]], first);
         let va = self.s.m.bin(c, Bin::Add, base, from);
-        let read = super::node_probe::card_load(&mut self.s, c, va, n);
+        let read = self.card_pieces(va, n);
         self.s.flags |= flags::INT64;
         let zero = self.s.m.i32(0);
-        (0..usize::from(n))
-            .map(|k| self.s.m.select(c, there, read[k], zero))
+        read.into_iter()
+            .map(|x| self.s.m.select(c, there, x, zero))
             .collect()
+    }
+
+    /// `n` dwords at the card's address `va` (64 bits), 4 at a time from
+    /// `va` on ([`super::node_probe::card_load`]).
+    fn card_pieces(&mut self, va: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let mut out = Vec::with_capacity(usize::from(n));
+        for first in (0..n).step_by(4) {
+            let m = (n - first).min(4);
+            let at = if first == 0 {
+                va
+            } else {
+                let k = self.s.m.int_const(i64t, 4 * i64::from(first));
+                self.s.m.bin(c, Bin::Add, va, k)
+            };
+            let read = super::node_probe::card_load(&mut self.s, c, at, m);
+            out.extend_from_slice(&read[..usize::from(m)]);
+        }
+        out
     }
 
     /// [`Self::memory`] up to the view: its heap slot and the byte in it.
@@ -5600,6 +5629,16 @@ impl<'a> Lower<'a> {
             let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
+        }
+        if count > 4 && super::walk_on(super::walk::SMEM_ONE_CHECK) && self.card_reads_now() {
+            // One check of the window for all the dwords, read from one
+            // address: one wide scalar load on the host.
+            let (lo, hi) = self.address_plus(lo, hi, offset);
+            let read = self.card_read(lo, hi, None, count, true);
+            for (k, x) in (0..count).zip(read) {
+                self.write(inst, Reg::S(code + k), x, None);
+            }
+            return Ok(());
         }
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);

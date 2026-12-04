@@ -3041,6 +3041,126 @@ fn title_memory_reads_at_the_cards_own_addresses() {
     }
 }
 
+/// `s_load_dwordx16 s[16:31], s[0:1], 0` read at the card's own addresses
+/// ([`super::card_reads`]), with each of `walks` ([`super::walk_codegen`]):
+/// the window held from title address 0x1_0000 on (one or two 64 KiB pages),
+/// the read in it, straddling its end, or below it. Each lane stores the 16
+/// dwords at 64 bytes a lane from byte 64. Skipped as
+/// [`title_memory_reads_at_the_cards_own_addresses`] is.
+fn card_reads_of_sixteen_dwords(walks: &[u32]) {
+    use super::USER_MEMORY_CARD;
+    let mut body = vec![
+        0x3D << 26 | 0x04 << 18 | 16 << 6, // s_load_dwordx16 s[16:31], s[0:1], 0
+        125 << 25,
+        0x342A_0086, // v_lshlrev_b32 v21, 6, v0 (64 bytes a lane)
+    ];
+    for k in 0..16u8 {
+        body.push(vop1(0x001, 5 + k, sgpr(16 + k))); // v_mov_b32 v5+k, s16+k
+    }
+    for j in 0..4u32 {
+        // buffer_store_dwordx4 v[5+4j:8+4j], v21, s[8:11], 0 offen offset:64+16j
+        body.extend([0xE078_1000 | (64 + 16 * j), 0x8002_0015 | (5 + 4 * j) << 8]);
+    }
+    let base = 0x1_0000u32;
+    let memory: Vec<u32> = (0..2 * 16384).map(|i| 0x3000_0000 + i).collect();
+    let asked = std::env::var("VICTORY_TEST_CARD_READS").is_ok_and(|v| v == "1");
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        assert!(!asked, "no SM 6.6 hardware device");
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    for &walk in walks {
+        super::lower::CARD_READS_HERE.set(Some(true));
+        super::WALK_CODEGEN_HERE.set(Some(walk));
+        let shader = build_cs(&body, 32, 0);
+        super::lower::CARD_READS_HERE.set(None);
+        super::WALK_CODEGEN_HERE.set(None);
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(made) => made,
+            Err(e) => {
+                assert!(!asked, "pipeline: {e}");
+                eprintln!("the driver has no RADV.bvh64 loads ({e}); skipped");
+                return;
+            }
+        };
+        let card = |k: u32| {
+            shader
+                .user_data
+                .iter()
+                .find(|u| u.root == RootType::Other(USER_MEMORY_CARD) && u.dword == k)
+                .map(|u| u.index as usize)
+                .expect("the card's words are asked for")
+        };
+        // (address, pages held, how many of the 16 dwords are read)
+        let cases = [
+            (base + 64, 2u32, 16usize),
+            (
+                base + 65536 - 32,
+                1,
+                if walk & super::walk::SMEM_ONE_CHECK != 0 {
+                    0
+                } else {
+                    8
+                },
+            ),
+            (base + 65536 - 32, 2, 16),
+            (base - 64, 2, 0),
+        ];
+        for (at, pages, read) in cases {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => [at, 0, 0, 0][u.dword as usize],
+                    (RootType::Table, 1) => 0,
+                    (RootType::Other(USER_MEMORY_CARD), _) => match u.dword {
+                        2 => base >> 6,
+                        3 => pages << 10,
+                        _ => 0,
+                    },
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(
+                            0,
+                            Root::CardConstants {
+                                data: ud,
+                                memory: memory.clone(),
+                                words: [card(0), card(1)],
+                            },
+                        )],
+                        views: &[View::RawUav(33 * 16)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("dispatch: {e}"));
+            let from = (at.wrapping_sub(base) / 4) as usize;
+            let want: Vec<u32> = (0..16)
+                .map(|k| if k < read { memory[from + k] } else { 0 })
+                .collect();
+            for lane in 0..32usize {
+                let first = 16 + lane * 16;
+                assert_eq!(
+                    out[0][first..first + 16],
+                    want[..],
+                    "walk {walk:#x}, address {at:#x}, {pages} pages held, lane {lane}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sixteen_dwords_read_at_the_cards_own_addresses() {
+    card_reads_of_sixteen_dwords(&[0, super::walk::SMEM_ONE_CHECK]);
+}
+
 /// Title memory by address (`global_load_dwordx4` per lane, `s_load_dwordx4`
 /// by address) through the host's directory and its copies, with the lanes
 /// reading one copy (`s2` = 0: every lane in page 1) or two (`s2` = 1: odd
