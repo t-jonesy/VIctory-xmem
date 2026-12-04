@@ -392,14 +392,18 @@ impl<B: Clone> Pool<B> {
         let mut dropped = self.rested(now);
         let ready = |block: &Block<B>| ripe.is(block) && (grow || block.made <= ripe.finished);
         let mut found = self.kept(len, align, ready);
-        if found.is_none()
-            && self.by_fence(ripe.finished)
-        {
-            // For want of room, what the card is through with is used again
-            // now ([`Pool::by_fence`]): not a block being emptied, nor a new
-            // one. (A block made whole goes unless it is one of the spares.)
-            dropped.extend(self.spares(SPARES.load(Ordering::Relaxed), true));
-            found = self.kept(len, align, ready);
+        if found.is_none() {
+            let (freed, whole) = self.by_fence(ripe.finished);
+            if freed {
+                // For want of room, what the card is through with is used again
+                // now ([`Pool::by_fence`]): retry `kept` before collecting
+                // spares so a block just emptied by the fence can serve this
+                // take instead of being retired and immediately rebuilt.
+                found = self.kept(len, align, ready);
+                if whole {
+                    dropped.extend(self.spares(SPARES.load(Ordering::Relaxed), true));
+                }
+            }
         }
         if found.is_none() {
             found = self.emptying(len, align, ready);
@@ -709,7 +713,7 @@ impl<B: Clone> Pool<B> {
     /// Returns overflow blocks so GPU heaps are retired asynchronously rather
     /// than unmapped live.
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool, finished: u64) -> Vec<B> {
-        let any = self.rested_now(now) | self.by_fence(finished);
+        let any = self.rested_now(now) | self.by_fence(finished).1;
         self.spares(limit, sweep || any)
     }
 
@@ -737,9 +741,10 @@ impl<B: Clone> Pool<B> {
     }
 
     /// The pieces the card is through with are free in their blocks, rested
-    /// or not: whether any went (a block may be whole then). Nothing is
-    /// looked at before the card has finished the least
-    /// [`Resting::free_from`], so a look that finds nothing is no walk.
+    /// or not: returns `(freed_any, whole_any)` where `whole_any` is true only
+    /// if at least one block became whole. Nothing is looked at before the card
+    /// has finished the least [`Resting::free_from`], so a look that finds
+    /// nothing is no walk.
     ///
     /// A piece comes back when nothing names it any more (the owners' rule),
     /// so what may still read it are the submissions begun by then and the
@@ -748,9 +753,9 @@ impl<B: Clone> Pool<B> {
     /// `host::retire` waits before it lets go of what it holds. Until then
     /// the piece is not touched, whatever the clock says; a pool that is
     /// not [`fenced`](Pool::fenced) goes by the clock alone.
-    fn by_fence(&mut self, finished: u64) -> bool {
+    fn by_fence(&mut self, finished: u64) -> (bool, bool) {
         if !self.fenced || finished < self.least {
-            return false;
+            return (false, false);
         }
         let mut freed = Vec::new();
         let mut least = u64::MAX;
@@ -765,10 +770,11 @@ impl<B: Clone> Pool<B> {
         });
         self.least = least;
         let freed_any = !freed.is_empty();
+        let mut whole_any = false;
         for piece in freed.drain(..) {
-            self.freed(piece);
+            whole_any |= self.freed(piece);
         }
-        freed_any
+        (freed_any, whole_any)
     }
 
     /// A resting piece is free in its block again: whether its block is whole.
@@ -2500,8 +2506,9 @@ mod tests {
             vec![blocks as u32]
         );
         assert_eq!((pool.blocks(), pool.resting_bytes), (SPARE, 0));
-        // For want of room: what went is the taker's.
-        let (mut pool, made, taken) = full(true, blocks);
+        // For want of room: a block just emptied by the fence serves the take
+        // first, and only empty blocks still past `SPARE` are retired.
+        let (mut pool, made, taken) = full(true, blocks + 1);
         for p in &taken {
             pool.give_at(*p, 10, 1000);
         }
@@ -2514,10 +2521,14 @@ mod tests {
             made.set(made.get() + 1);
             Some(made.get())
         });
-        assert_eq!(dropped, vec![blocks as u32]);
+        assert_eq!(dropped, vec![(blocks + 1) as u32]);
         let (p, _, again) = taken.unwrap();
         assert_eq!((p.block, p.start, p.len, again), (0, 0, BLOCK / 2, true));
-        assert_eq!((pool.blocks(), made.get()), (SPARE, blocks as u32));
+        // 1 occupied block + SPARE empty spares remain; no new block made.
+        assert_eq!(
+            (pool.blocks(), made.get()),
+            (SPARE + 1, (blocks + 1) as u32)
+        );
     }
 
     /// Whatever comes, on a card that has no ninth block for it: pieces
