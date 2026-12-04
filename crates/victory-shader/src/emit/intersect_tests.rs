@@ -633,6 +633,7 @@ fn run_on(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool, card: O
                             data: ud,
                             memory: data.clone(),
                             words,
+                            window: None,
                         },
                     )]
                 }

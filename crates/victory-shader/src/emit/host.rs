@@ -773,14 +773,18 @@ pub enum Root {
     /// A root UAV over a zeroed buffer of this many dwords, not read back
     /// ([`Host::dispatch`] only).
     Uav(u32),
-    /// Root constants `data`, where the dwords at `words` get the card's
-    /// address, in 256-byte units (32 bits, then 8), of a buffer of `memory`
+    /// Root constants `data`, where the dwords at `words` (unless
+    /// `usize::MAX`) get the card's address, in 256-byte units (32 bits, then 8), of a buffer of `memory`
     /// ([`Host::dispatch`] only): title memory at the card's own addresses
     /// ([`super::USER_MEMORY_CARD`]).
+    /// With `window` (its dwords' places, and the title address of
+    /// `memory`'s first dword): [`super::USER_MEMORY_WINDOW`] too, over a
+    /// page of zeros of its own.
     CardConstants {
         data: Vec<u32>,
         memory: Vec<u32>,
         words: [usize; 2],
+        window: Option<([usize; 8], u64)>,
     },
 }
 
@@ -1615,12 +1619,25 @@ impl Host {
                         data,
                         memory,
                         words,
+                        window,
                     } => {
                         let b = upload(memory)?;
                         let va = b.GetGPUVirtualAddress();
                         let mut data = data.clone();
-                        data[words[0]] = (va >> 8) as u32;
-                        data[words[1]] = (va >> 40) as u32 & 0xff;
+                        // (`usize::MAX`: a program that does not ask.)
+                        if words[0] != usize::MAX {
+                            data[words[0]] = (va >> 8) as u32;
+                            data[words[1]] = (va >> 40) as u32 & 0xff;
+                        }
+                        if let Some((at, first)) = window {
+                            let zeros = upload(&[0; 16384])?;
+                            let held = 4 * memory.len() as u64;
+                            let numbers = [held, va, *first, zeros.GetGPUVirtualAddress()];
+                            for (k, &place) in at.iter().enumerate() {
+                                data[place] = (numbers[k / 2] >> (32 * (k % 2))) as u32;
+                            }
+                            keep.push(zeros);
+                        }
                         list.SetComputeRoot32BitConstants(
                             *param,
                             data.len() as u32,

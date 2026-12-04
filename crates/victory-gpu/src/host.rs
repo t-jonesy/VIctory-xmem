@@ -266,6 +266,67 @@ pub(crate) type LatePlane = (
 );
 
 /// The flag memory is made with that [`resident`] waits for.
+/// A page (64 KiB) of zeros the card reads, for the life of the process: an
+/// upload buffer the host zeroes once and never writes again, never
+/// released and not under the residency books (`VICTORY_CARD_WINDOW`:
+/// reads at the card's own address outside the window read it). Its card
+/// address; `None` if it could not be made.
+fn zero_page(device: &ID3D12Device) -> Option<u64> {
+    const BYTES: u64 = 1 << 16;
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: BYTES,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: plain creation of an upload buffer; the mapping is BYTES long
+    // and written before the buffer's address is given to any shader.
+    let made = unsafe {
+        device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            )
+            .and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))?;
+                std::ptr::write_bytes(data.cast::<u8>(), 0, BYTES as usize);
+                b.Unmap(0, None);
+                Ok(b.GetGPUVirtualAddress())
+            })
+    };
+    match made {
+        Ok(gpu) if gpu != 0 => {
+            crate::host::name(buffer.as_ref()?, || "the card's page of zeros".into());
+            // Kept for the life of the process.
+            std::mem::forget(buffer);
+            Some(gpu)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(%error, "no page of zeros on the card");
+            None
+        }
+    }
+}
+
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     D3D12_HEAP_FLAG_NONE
 }
@@ -889,6 +950,20 @@ fn create() -> windows::core::Result<Host> {
                 on = card_reads,
                 "reads of title memory by address at the card's own addresses"
             );
+            // `VICTORY_CARD_WINDOW=1`: their window from the host's 64-bit
+            // words, and a page of zeros for what is outside it.
+            if card_reads && victory_shader::emit::card_window_asked() {
+                let zeros = zero_page(&device);
+                if let Some(gpu) = zeros {
+                    crate::um::set_zero_page(gpu);
+                }
+                victory_shader::emit::set_card_window(zeros.is_some());
+                tracing::info!(
+                    on = zeros.is_some(),
+                    zeros = format_args!("{:#x}", zeros.unwrap_or(0)),
+                    "reads at the card's own addresses: the window from the host's words, a page of zeros outside it (VICTORY_CARD_WINDOW)"
+                );
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

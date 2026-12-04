@@ -130,8 +130,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, card_reads, card_reads_asked, host_bvh, host_settings, quad_guard_on,
-    set_card_reads, set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, card_reads, card_reads_asked, card_window, card_window_asked,
+    host_bvh, host_settings, quad_guard_on, set_card_reads, set_card_window, set_host_bvh,
+    set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
     CARD_LOAD_CASES, CARD_LOAD_RESULT, NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES,
@@ -146,7 +147,7 @@ pub use shader::{
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    OP_CARD_LOAD, USER_MEMORY_CARD, USER_RECORDS,
+    OP_CARD_LOAD, USER_MEMORY_CARD, USER_MEMORY_WINDOW, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
@@ -342,11 +343,20 @@ pub mod walk {
     /// `zext(lo) | zext(hi) << 32`, which RADV does not fold (a 64-bit
     /// shift and two ORs, `v_lshlrev_b64 .., 32`, at every join).
     pub const JOIN_PAIRS: u32 = 1 << 2;
+    /// R2, `VICTORY_CARD_WINDOW=1`: a read at the card's own address takes
+    /// the window from 64-bit words the host computes
+    /// ([`super::USER_MEMORY_WINDOW`]): one subtraction, one compare, and an
+    /// address of a page of zeros the host keeps where the read is outside
+    /// the window or the lane does not run, so no select after the load
+    /// (and no 64-bit rescaling of node units). Only where the host made that
+    /// page ([`super::set_card_window`]).
+    pub const CARD_WINDOW: u32 = 1 << 3;
     /// Each switch's variable, bit and default.
     pub(super) const SWITCHES: &[(&str, u32, bool)] = &[
         ("VICTORY_BVH_NO_GATE", NO_GATE, false),
         ("VICTORY_CARD_SMEM_ONE_CHECK", SMEM_ONE_CHECK, false),
         ("VICTORY_JOIN64_PAIRS", JOIN_PAIRS, false),
+        ("VICTORY_CARD_WINDOW", CARD_WINDOW, false),
     ];
 }
 

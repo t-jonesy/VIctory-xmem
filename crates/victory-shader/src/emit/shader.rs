@@ -113,6 +113,17 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// (32 bits, then 8). Dword 2: that byte's title address in 64-byte nodes.
 /// Dword 3: how many nodes the card holds from that one on (0: none yet).
 pub const USER_MEMORY_CARD: u32 = 0x10A;
+/// `RootType::Other` code of eight user-data dwords the host computes for
+/// reads at the card's own address ([`super::walk::CARD_WINDOW`]), as
+/// four 64-bit numbers, low dword first. Dwords 0-1: how many bytes the card
+/// holds from the first title byte it holds (at least 64: before the card
+/// holds any, the page of zeros of dwords 6-7 stands in for title memory
+/// from address 0 on). Dwords 2-3: the card's address of that first byte
+/// (canonical, sign-extended). Dwords 4-5: its title address. Dwords 6-7:
+/// the card's address of at least 64 bytes of zeros the host keeps, which a
+/// read outside the window reads. (The held count first: the host reads
+/// the four as one snapshot, `um::window_words`.)
+pub const USER_MEMORY_WINDOW: u32 = 0x10B;
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
 /// extent, origin, direction and inverse direction (ten floats); four

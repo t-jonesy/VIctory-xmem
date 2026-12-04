@@ -22,6 +22,9 @@ fn main() {
     // `K_CARD=1`: reads of title memory by address at the card's own
     // addresses (`VICTORY_BVH_CARD_READS`; needs the driver that has them).
     victory_shader::emit::set_card_reads(std::env::var("K_CARD").is_ok_and(|v| v == "1"));
+    // As the game's host does with them: a page of zeros for reads outside
+    // the window (`VICTORY_CARD_WINDOW=1` still decides).
+    victory_shader::emit::set_card_window(std::env::var("K_CARD").is_ok_and(|v| v == "1"));
     if std::env::var("K_RECORDS").map_or(true, |v| v != "0") {
         let views = 1u32 << 21;
         victory_shader::emit::set_view_heap_limit(views - 1);

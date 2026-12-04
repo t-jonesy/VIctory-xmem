@@ -2066,8 +2066,31 @@ pub fn host_settings() -> [u32; 5] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_bvh()) | u32::from(card_reads()) << 1,
+        u32::from(host_bvh()) | u32::from(card_reads()) << 1 | u32::from(card_window()) << 2,
     ]
+}
+
+static CARD_WINDOW_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host keeps a page of zeros on the card and
+/// computes [`super::shader::USER_MEMORY_WINDOW`], for
+/// [`super::walk::CARD_WINDOW`].
+pub fn set_card_window(on: bool) {
+    CARD_WINDOW_HOST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `VICTORY_CARD_WINDOW=1` asks for [`card_window`].
+pub fn card_window_asked() -> bool {
+    super::walk_on(super::walk::CARD_WINDOW)
+}
+
+/// Whether reads at the card's own address ([`card_reads`]) take their
+/// window from [`super::shader::USER_MEMORY_WINDOW`] and read a page of
+/// zeros outside it ([`super::walk::CARD_WINDOW`]): asked for, and the host
+/// made the page ([`set_card_window`]; a test brings its own).
+pub fn card_window() -> bool {
+    card_window_asked()
+        && (cfg!(test) || CARD_WINDOW_HOST.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static HOST_BVH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5020,6 +5043,9 @@ impl<'a> Lower<'a> {
         } else {
             (lo, hi)
         };
+        if super::card_window() {
+            return self.card_read_windowed(lo, hi, guard, n);
+        }
         let card: [V; 4] =
             std::array::from_fn(|k| self.host_word(RootType::Other(USER_MEMORY_CARD), 0, k as u32));
         let c = self.cur;
@@ -5050,6 +5076,41 @@ impl<'a> Lower<'a> {
         read.into_iter()
             .map(|x| self.s.m.select(c, there, x, zero))
             .collect()
+    }
+
+    /// [`Self::card_read`] with [`super::card_window`]: from the host's
+    /// 64-bit words ([`super::shader::USER_MEMORY_WINDOW`]), `from` = the
+    /// address less the first held one, one unsigned compare with what is
+    /// held less the read's bytes, and the card's address of it, or of the
+    /// page of zeros for a read outside the window or a lane that does not
+    /// run (`guard`): what the load reads is the answer. The 64-bit numbers
+    /// are pairs of dwords ([`Self::pack64`]).
+    fn card_read_windowed(&mut self, lo: V, hi: V, guard: Option<V>, n: u8) -> Vec<V> {
+        use super::shader::USER_MEMORY_WINDOW;
+        let w: [V; 8] = std::array::from_fn(|k| {
+            self.host_word(RootType::Other(USER_MEMORY_WINDOW), 0, k as u32)
+        });
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let held = self.pack64(w[0], w[1]);
+        let card = self.pack64(w[2], w[3]);
+        let first = self.pack64(w[4], w[5]);
+        let zeros = self.pack64(w[6], w[7]);
+        let top = self.s.m.i32(0xff);
+        let hi = self.s.m.bin(c, Bin::And, hi, top);
+        let address = self.pack64(lo, hi);
+        let from = self.s.m.bin(c, Bin::Sub, address, first);
+        // (The host holds at least 64 bytes: no wrap.)
+        let size = self.s.m.int_const(i64t, 4 * i64::from(n));
+        let last = self.s.m.bin(c, Bin::Sub, held, size);
+        let mut there = self.s.m.cmp(c, pred::IULE, from, last);
+        if let Some(g) = guard {
+            there = self.s.m.bin(c, Bin::And, there, g);
+        }
+        let va = self.s.m.bin(c, Bin::Add, card, from);
+        let va = self.s.m.select(c, there, va, zeros);
+        self.s.flags |= flags::INT64;
+        self.card_pieces(va, n)
     }
 
     /// `n` dwords at the card's address `va` (64 bits), 4 at a time from

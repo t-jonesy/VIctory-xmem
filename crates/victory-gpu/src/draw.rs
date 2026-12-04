@@ -1638,6 +1638,9 @@ impl State {
         if kind == victory_shader::emit::USER_MEMORY_CARD {
             return crate::um::card_words()[dword as usize & 3];
         }
+        if kind == victory_shader::emit::USER_MEMORY_WINDOW {
+            return crate::um::window_words()[dword as usize & 7];
+        }
         if kind == victory_shader::emit::USER_RECORDS {
             return match self.heaps[0] {
                 0 => 0,
@@ -2125,11 +2128,10 @@ impl State {
                 .host
                 .root_srvs
                 .contains(&victory_shader::emit::SLOT_MEMORY);
-            let uses_card = t
-                .host
-                .user_data
-                .iter()
-                .any(|u| u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD));
+            let uses_card = t.host.user_data.iter().any(|u| {
+                u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD)
+                    || u.root == RootType::Other(victory_shader::emit::USER_MEMORY_WINDOW)
+            });
             let memory = if uses_memory || uses_card {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
@@ -2178,25 +2180,28 @@ impl State {
                         &mut more
                     }
                 };
+                // The window's eight dwords from one snapshot.
+                let mut window: Option<[u32; 8]> = None;
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
-                        use victory_shader::emit::USER_ROOT_ADDRESS;
-                        values[u.index as usize] =
-                            if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
-                                self.root_word(
-                                    list,
-                                    compute,
-                                    kind == USER_ROOT_ADDRESS,
-                                    u.slot,
-                                    t.used.iter().any(|v| {
-                                        v.slot == u.slot
-                                            && v.root == RootType::Descriptor
-                                            && v.kind == ResourceType::Uav
-                                    }),
-                                )
-                            } else {
-                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
-                            };
+                        use victory_shader::emit::{USER_MEMORY_WINDOW, USER_ROOT_ADDRESS};
+                        values[u.index as usize] = if kind == USER_MEMORY_WINDOW {
+                            window.get_or_insert_with(crate::um::window_words)[u.dword as usize & 7]
+                        } else if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+                            self.root_word(
+                                list,
+                                compute,
+                                kind == USER_ROOT_ADDRESS,
+                                u.slot,
+                                t.used.iter().any(|v| {
+                                    v.slot == u.slot
+                                        && v.root == RootType::Descriptor
+                                        && v.kind == ResourceType::Uav
+                                }),
+                            )
+                        } else {
+                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                        };
                         continue;
                     }
                     let fresh = made

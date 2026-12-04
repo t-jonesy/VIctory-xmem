@@ -2927,7 +2927,18 @@ fn a_guarded_first_lane_read_reads_the_same_lane_with_a_lane_every_lane_agrees_o
 /// `VICTORY_TEST_CARD_READS=1` asks for them.
 #[test]
 fn title_memory_reads_at_the_cards_own_addresses() {
-    use super::USER_MEMORY_CARD;
+    title_memory_reads_at_the_cards_own_addresses_with(0);
+}
+
+/// The same with the window from the host's words and a page of zeros
+/// ([`super::walk::CARD_WINDOW`]).
+#[test]
+fn title_memory_reads_at_the_cards_own_addresses_in_a_window() {
+    title_memory_reads_at_the_cards_own_addresses_with(super::walk::CARD_WINDOW);
+}
+
+fn title_memory_reads_at_the_cards_own_addresses_with(walk: u32) {
+    use super::{USER_MEMORY_CARD, USER_MEMORY_WINDOW};
     let body = [
         0x3402_0084,             // v_lshlrev_b32 v1, 4, v0 (16 bytes a lane)
         0x3604_0002,             // v_and_b32 v2, s2, v0
@@ -2951,8 +2962,10 @@ fn title_memory_reads_at_the_cards_own_addresses() {
     ];
     let build = |on: bool| {
         super::lower::CARD_READS_HERE.set(Some(on));
+        super::WALK_CODEGEN_HERE.set(Some(walk));
         let shader = build_cs(&body, 32, 0);
         super::lower::CARD_READS_HERE.set(None);
+        super::WALK_CODEGEN_HERE.set(None);
         shader
     };
     let (off, on) = (build(false), build(true));
@@ -2960,14 +2973,7 @@ fn title_memory_reads_at_the_cards_own_addresses() {
     assert!(off.root_srvs.contains(&super::SLOT_MEMORY));
     assert!(!on.root_srvs.contains(&super::SLOT_MEMORY), "no directory");
     assert!(!on.root_uavs.contains(&super::SLOT_FAULTS), "no fault list");
-    let card = |k: u32| {
-        on.user_data
-            .iter()
-            .find(|u| u.root == RootType::Other(USER_MEMORY_CARD) && u.dword == k)
-            .map(|u| u.index as usize)
-            .expect("the card's words are asked for")
-    };
-    let (card0, card1) = (card(0), card(1));
+    let (words, window) = card_places(&on);
     let base = 0x1_0000u32;
     let memory: Vec<u32> = (0..2 * 16384).map(|i| 0x3000_0000 + i).collect();
     let asked = std::env::var("VICTORY_TEST_CARD_READS").is_ok_and(|v| v == "1");
@@ -2996,6 +3002,7 @@ fn title_memory_reads_at_the_cards_own_addresses() {
                     3 => pages << 10,
                     _ => 0,
                 },
+                (RootType::Other(USER_MEMORY_WINDOW), _) => 0,
                 other => panic!("unexpected user data {other:?}"),
             };
         }
@@ -3008,8 +3015,9 @@ fn title_memory_reads_at_the_cards_own_addresses() {
                         0,
                         Root::CardConstants {
                             data: ud,
-                            memory: memory.clone(),
-                            words: [card0, card1],
+                            memory: memory[..pages as usize * 16384].to_vec(),
+                            words,
+                            window: window.map(|at| (at, u64::from(base))),
                         },
                     )],
                     views: &[View::RawUav(33 * 8)],
@@ -3041,6 +3049,31 @@ fn title_memory_reads_at_the_cards_own_addresses() {
     }
 }
 
+/// Where `shader` asks for the card's words ([`super::USER_MEMORY_CARD`]
+/// dwords 0 and 1; `usize::MAX` where it does not) and for the window's
+/// ([`super::USER_MEMORY_WINDOW`]), for [`Root::CardConstants`].
+pub(super) fn card_places(shader: &HostShader) -> ([usize; 2], Option<[usize; 8]>) {
+    use super::{USER_MEMORY_CARD, USER_MEMORY_WINDOW};
+    let place = |root: u32, k: u32| {
+        shader
+            .user_data
+            .iter()
+            .find(|u| u.root == RootType::Other(root) && u.dword == k)
+            .map(|u| u.index as usize)
+    };
+    let words = [0, 1].map(|k| place(USER_MEMORY_CARD, k).unwrap_or(usize::MAX));
+    let window: [Option<usize>; 8] = std::array::from_fn(|k| place(USER_MEMORY_WINDOW, k as u32));
+    let window = window
+        .iter()
+        .all(Option::is_some)
+        .then(|| window.map(Option::unwrap));
+    assert!(
+        words[0] != usize::MAX || window.is_some(),
+        "the card's words or the window's are asked for"
+    );
+    (words, window)
+}
+
 /// `s_load_dwordx16 s[16:31], s[0:1], 0` read at the card's own addresses
 /// ([`super::card_reads`]), with each of `walks` ([`super::walk_codegen`]):
 /// the window held from title address 0x1_0000 on (one or two 64 KiB pages),
@@ -3048,7 +3081,7 @@ fn title_memory_reads_at_the_cards_own_addresses() {
 /// dwords at 64 bytes a lane from byte 64. Skipped as
 /// [`title_memory_reads_at_the_cards_own_addresses`] is.
 fn card_reads_of_sixteen_dwords(walks: &[u32]) {
-    use super::USER_MEMORY_CARD;
+    use super::{USER_MEMORY_CARD, USER_MEMORY_WINDOW};
     let mut body = vec![
         0x3D << 26 | 0x04 << 18 | 16 << 6, // s_load_dwordx16 s[16:31], s[0:1], 0
         125 << 25,
@@ -3084,14 +3117,7 @@ fn card_reads_of_sixteen_dwords(walks: &[u32]) {
                 return;
             }
         };
-        let card = |k: u32| {
-            shader
-                .user_data
-                .iter()
-                .find(|u| u.root == RootType::Other(USER_MEMORY_CARD) && u.dword == k)
-                .map(|u| u.index as usize)
-                .expect("the card's words are asked for")
-        };
+        let (words, window) = card_places(&shader);
         // (address, pages held, how many of the 16 dwords are read)
         let cases = [
             (base + 64, 2u32, 16usize),
@@ -3118,6 +3144,7 @@ fn card_reads_of_sixteen_dwords(walks: &[u32]) {
                         3 => pages << 10,
                         _ => 0,
                     },
+                    (RootType::Other(USER_MEMORY_WINDOW), _) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }
@@ -3130,8 +3157,9 @@ fn card_reads_of_sixteen_dwords(walks: &[u32]) {
                             0,
                             Root::CardConstants {
                                 data: ud,
-                                memory: memory.clone(),
-                                words: [card(0), card(1)],
+                                memory: memory[..pages as usize * 16384].to_vec(),
+                                words,
+                                window: window.map(|at| (at, u64::from(base))),
                             },
                         )],
                         views: &[View::RawUav(33 * 16)],
@@ -3158,7 +3186,8 @@ fn card_reads_of_sixteen_dwords(walks: &[u32]) {
 
 #[test]
 fn sixteen_dwords_read_at_the_cards_own_addresses() {
-    card_reads_of_sixteen_dwords(&[0, super::walk::SMEM_ONE_CHECK]);
+    use super::walk::{CARD_WINDOW, SMEM_ONE_CHECK};
+    card_reads_of_sixteen_dwords(&[0, SMEM_ONE_CHECK, CARD_WINDOW, CARD_WINDOW | SMEM_ONE_CHECK]);
 }
 
 /// Title memory by address (`global_load_dwordx4` per lane, `s_load_dwordx4`
