@@ -20,7 +20,8 @@ static WINDOWS: [AtomicUsize; POOLS] = [const { AtomicUsize::new(0) }; POOLS];
 static SIZES: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
 static WARMED: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
 static WARMING: RwLock<()> = RwLock::new(());
-static MOVING: RwLock<()> = RwLock::new(());
+static MOVING: [RwLock<()>; super::residency::MOST_POOLS] =
+    [const { RwLock::new(()) }; super::residency::MOST_POOLS];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WANT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static ONWARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -659,8 +660,56 @@ fn make(entry: u64, base: usize) -> bool {
     true
 }
 
-pub(super) fn moving() -> std::sync::RwLockWriteGuard<'static, ()> {
-    MOVING.write().unwrap_or_else(|e| e.into_inner())
+/// `VICTORY_UM_POOL_LOCKS=1` (upstream #392, off by default): a residency
+/// pass holds the moving lock of only the pools it migrates, so a first
+/// touch of a page of another pool (`materialize`) does not wait for it, and
+/// a closing pool's ID is not given to a new pool until its backing is
+/// freed (`um::close_pool`). Off: one lock for every pool (`MOVING[0]`),
+/// and no ID is held back, as before. Always on in tests.
+pub(super) fn pool_locks_on() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_UM_POOL_LOCKS");
+            if on {
+                tracing::info!(
+                    "lazy pages: residency moves lock only the pools they move (upstream #392, VICTORY_UM_POOL_LOCKS=1)"
+                );
+            }
+            on
+        })
+    }
+}
+
+/// The moving lock a page of pool `id` waits on, with its place in
+/// `MOVING`: its own with [`pool_locks_on`] (none past the pools residency
+/// moves), else the one of every pool.
+fn moving_lock(id: usize) -> Option<(usize, &'static RwLock<()>)> {
+    if pool_locks_on() {
+        MOVING.get(id).map(|lock| (id, lock))
+    } else {
+        Some((0, &MOVING[0]))
+    }
+}
+
+pub(super) fn moving(
+    pools: &[bool; super::residency::MOST_POOLS],
+) -> Vec<std::sync::RwLockWriteGuard<'static, ()>> {
+    if !pool_locks_on() {
+        return vec![MOVING[0].write().unwrap_or_else(|e| e.into_inner())];
+    }
+    // Take each participating pool once, in ID order, even when it has several runs.
+    MOVING
+        .iter()
+        .zip(pools)
+        .filter(|(_, included)| **included)
+        .map(|(lock, _)| lock.write().unwrap_or_else(|e| e.into_inner()))
+        .collect()
 }
 
 pub(crate) fn materialize(at: usize) -> bool {
@@ -680,22 +729,39 @@ pub(crate) fn materialize(at: usize) -> bool {
             return true;
         }
         let kept = entry & KEPT != 0;
+        let id = (entry >> POOL) as usize & (POOLS - 1);
+        let waits_on = moving_lock(id);
+        // bind() may have replaced this mapping while we waited without the page lock.
+        if still.as_ref().is_some_and(|(held, _)| Some(*held) != waits_on.map(|(place, _)| place)) {
+            drop(still.take());
+        }
+        let Some((held_at, moving)) = waits_on else {
+            break (entry, kept);
+        };
         if (kept && entry & ZAPPED == 0) || still.is_some() {
             break (entry, kept);
         }
         unlock(page, entry);
-        still = Some(MOVING.read().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(all(test, windows))]
+        let start = moving_bench::before_read(id);
+        still = Some((held_at, moving.read().unwrap_or_else(|e| e.into_inner())));
+        #[cfg(all(test, windows))]
+        moving_bench::after_read(start);
     };
     let made = if kept {
         let mut old = 0;
         unsafe {
-            mem::VirtualProtect((page << 16) as *const c_void, K64, mem::PAGE_READWRITE, &mut old)
-                != 0
+            mem::VirtualProtect(
+                (page << 16) as *const c_void,
+                K64,
+                mem::PAGE_READWRITE,
+                &mut old,
+            ) != 0
         }
     } else {
         make(entry, page << 16)
     };
-    if made && still.is_some() {
+    if made && (!kept || entry & ZAPPED != 0 || still.is_some()) {
         unsafe { ((page << 16) as *const u8).read_volatile() };
     }
     unlock(
@@ -732,7 +798,12 @@ pub(crate) fn retire(at: usize) -> bool {
     TABLE[page].store((entry & !REAL) | KEPT | BUSY, Ordering::Release);
     let mut old = 0;
     let kept = unsafe {
-        mem::VirtualProtect((page << 16) as *const c_void, K64, mem::PAGE_NOACCESS, &mut old)
+        mem::VirtualProtect(
+            (page << 16) as *const c_void,
+            K64,
+            mem::PAGE_NOACCESS,
+            &mut old,
+        )
     } != 0;
     unlock(page, if kept { (entry & !REAL) | KEPT } else { entry });
     if kept {
@@ -928,4 +999,293 @@ pub(super) fn line() -> Option<String> {
         n[REFUSED],
         n[WARM]
     ))
+}
+
+#[cfg(all(test, windows))]
+mod moving_bench {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::mpsc::sync_channel;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static LOCK_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+        static READ_ATTEMPT: std::cell::RefCell<Option<std::sync::mpsc::Sender<usize>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_read(id: usize) -> Option<Instant> {
+        READ_ATTEMPT.with_borrow(|tx| {
+            if let Some(tx) = tx {
+                tx.send(id).unwrap();
+            }
+        });
+        LOCK_WAIT.get().map(|_| Instant::now())
+    }
+
+    pub(super) fn after_read(start: Option<Instant>) {
+        if let Some(start) = start {
+            LOCK_WAIT.set(Some(start.elapsed()));
+        }
+    }
+
+    struct View(usize);
+
+    impl Drop for View {
+        fn drop(&mut self) {
+            unlock(self.0 / K64, 0);
+            unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 as _ }) };
+        }
+    }
+
+    fn views<const N: usize>() -> [View; N] {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        let section = unsafe {
+            mem::CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE,
+                0,
+                K64 as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        let views = std::array::from_fn(|_| {
+            (1..=7)
+                .find_map(|i| {
+                    let address = i * (16usize << 30);
+                    let view = unsafe {
+                        mem::MapViewOfFileEx(
+                            section,
+                            mem::FILE_MAP_ALL_ACCESS,
+                            0,
+                            0,
+                            K64,
+                            address as _,
+                        )
+                    };
+                    (!view.Value.is_null()).then(|| View(view.Value as usize))
+                })
+                .expect("a free address in title space")
+        });
+        unsafe { CloseHandle(section) };
+        views
+    }
+
+    #[test]
+    #[ignore = "run alone; rebinds a test address while materialize is waiting"]
+    fn materialize_rechecks_pool_after_rebind() {
+        let [view] = views();
+        let at = view.0;
+        const OLD: usize = 3;
+        const NEW: usize = 4;
+        let entry = |id| BOUND | KEPT | ZAPPED | (id as u64) << POOL;
+        let timeout = Duration::from_secs(5);
+        assert!(!ACTIVE.swap(true, Ordering::AcqRel));
+        unlock(at / K64, entry(OLD));
+        std::thread::scope(|scope| {
+            let old = MOVING[OLD].write().unwrap();
+            let new = MOVING[NEW].write().unwrap();
+            let (attempt, observed) = std::sync::mpsc::channel();
+            let reader = scope.spawn(move || {
+                READ_ATTEMPT.replace(Some(attempt));
+                materialize(at)
+            });
+            assert_eq!(observed.recv_timeout(timeout).unwrap(), OLD);
+            assert_eq!(lock(at / K64), entry(OLD));
+            unlock(at / K64, entry(NEW));
+            drop(old);
+            assert_eq!(observed.recv_timeout(timeout).unwrap(), NEW);
+            assert_eq!(TABLE[at / K64].load(Ordering::Acquire), entry(NEW));
+            drop(new);
+            assert!(reader.join().unwrap());
+        });
+        assert_eq!(
+            TABLE[at / K64].load(Ordering::Acquire),
+            BOUND | REAL | (NEW as u64) << POOL
+        );
+        uncount(NOW_REAL);
+        ACTIVE.store(false, Ordering::Release);
+    }
+
+    #[test]
+    #[ignore = "run alone; closes and reuses a physical pool during a pending fault"]
+    fn materialize_during_pool_close_and_reuse() {
+        const ID: usize = 3;
+        const OLD: u32 = 0xdecade;
+        const NEW: u32 = 0xcafe;
+        const WRITTEN: u32 = 0x1234;
+        let entry = BOUND | KEPT | ZAPPED | (ID as u64) << POOL;
+        use crate::um::tests::test_pool;
+        assert!(
+            !ACTIVE.swap(true, Ordering::AcqRel),
+            "run in an isolated test process"
+        );
+        for reopen in [false, true] {
+            let state = Mutex::new(State::default());
+            let [view, old_alias] = views();
+            let [rival] = views();
+            let at = view.0;
+            let page = at / K64;
+            // Keep lower slots occupied. The old and replacement pools use the same
+            // ID, title address, physical offset and entry bits, but distinct sections.
+            for id in 0..ID {
+                assert_eq!(state.lock().unwrap().insert_pool(test_pool(0)), id);
+            }
+            assert_eq!(
+                state.lock().unwrap().insert_pool(test_pool(old_alias.0)),
+                ID
+            );
+            pool_opened(ID, old_alias.0, K64 as u64);
+            unsafe { (old_alias.0 as *mut u32).write_volatile(OLD) };
+            unlock(page, entry);
+            std::thread::scope(|scope| {
+                let writer = MOVING[ID].write().unwrap();
+                let (send, attempted) = std::sync::mpsc::channel();
+                let reader = scope.spawn(move || {
+                    READ_ATTEMPT.replace(Some(send));
+                    materialize(at).then(|| unsafe {
+                        let found = (at as *const u32).read_volatile();
+                        (at as *mut u32).write_volatile(WRITTEN);
+                        found
+                    })
+                });
+                assert_eq!(attempted.recv_timeout(Duration::from_secs(5)).unwrap(), ID);
+                drop(view); // Remove both the title mapping and the synthetic lazy entry.
+                close_pool(&state, ID, |_| {
+                    // Run another allocator while the old pool's destructor is active.
+                    let other = state.lock().unwrap().insert_pool(test_pool(rival.0));
+                    pool_opened(other, rival.0, K64 as u64);
+                    drop(pool_closing(ID));
+                    assert_eq!(WINDOWS[other].load(Ordering::Acquire), rival.0);
+                    assert_ne!(other, ID);
+                    drop(pool_closing(other));
+                });
+                let replacement = reopen.then(|| {
+                    let [new_view, alias] = views();
+                    assert_eq!(new_view.0, at);
+                    assert_eq!(state.lock().unwrap().insert_pool(test_pool(alias.0)), ID);
+                    pool_opened(ID, alias.0, K64 as u64);
+                    unsafe { (alias.0 as *mut u32).write_volatile(NEW) };
+                    let mut old = 0;
+                    assert_ne!(
+                        unsafe { mem::VirtualProtect(at as _, K64, mem::PAGE_NOACCESS, &mut old) },
+                        0
+                    );
+                    unlock(page, entry);
+                    (new_view, alias)
+                });
+                drop(writer);
+                assert_eq!(reader.join().unwrap(), reopen.then_some(NEW));
+                assert_eq!(unsafe { (old_alias.0 as *const u32).read_volatile() }, OLD);
+                if let Some((_view, alias)) = replacement {
+                    assert_eq!(unsafe { (alias.0 as *const u32).read_volatile() }, WRITTEN);
+                    uncount(NOW_REAL);
+                    drop(pool_closing(ID));
+                }
+            });
+        }
+        ACTIVE.store(false, Ordering::Release);
+    }
+
+    #[test]
+    #[ignore = "run alone; exercises lazy materialization with synthetic Windows RAM"]
+    fn materialize_while_batch_holds_moving() {
+        const SAMPLES: usize = 240;
+        const A: usize = 3;
+        const B: usize = 4;
+        assert!(
+            !ACTIVE.swap(true, Ordering::AcqRel),
+            "run in an isolated test process"
+        );
+        let [writer, alias] = views();
+        let [independent] = views();
+        let writer_at = writer.0;
+        let (request, work) = sync_channel::<(Duration, u32)>(0);
+        let (ready, acquired) = sync_channel::<()>(0);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut pools = [false; super::super::residency::MOST_POOLS];
+                pools[A] = true;
+                while let Ok((hold, marker)) = work.recv() {
+                    let guard = moving(&pools);
+                    if ready.send(()).is_err() {
+                        return;
+                    }
+                    let start = Instant::now();
+                    while start.elapsed() < hold {
+                        std::hint::spin_loop();
+                    }
+                    unsafe { &*((writer_at + 64) as *const AtomicU32) }
+                        .store(marker, Ordering::Release);
+                    drop(guard);
+                }
+            });
+            for (label, id, zapped, hold_us) in [
+                ("idle", B, true, 0),
+                ("independent 100us", B, true, 100),
+                ("independent 500us", B, true, 500),
+                ("independent 2000us", B, true, 2000),
+                ("alias 2000us", A, true, 2000),
+                ("kept independent 2000us", B, false, 2000),
+            ] {
+                let at = if id == A { alias.0 } else { independent.0 };
+                let pool_bits = (id as u64) << POOL;
+                let state = pool_bits | BOUND | KEPT | if zapped { ZAPPED } else { 0 };
+                let mut total = Vec::with_capacity(SAMPLES);
+                let mut lock = Vec::with_capacity(SAMPLES);
+                for i in 0..SAMPLES + 12 {
+                    let mut old = 0;
+                    let guarded = unsafe {
+                        mem::VirtualProtect(at as *const c_void, K64, mem::PAGE_NOACCESS, &mut old)
+                    };
+                    assert_ne!(guarded, 0);
+                    TABLE[at / K64].store(state, Ordering::Release);
+                    let marker = i as u32 + 1;
+                    if hold_us != 0 {
+                        request
+                            .send((Duration::from_micros(hold_us), marker))
+                            .unwrap();
+                        acquired.recv().unwrap();
+                    }
+                    LOCK_WAIT.set(Some(Duration::ZERO));
+                    let start = Instant::now();
+                    let made = materialize(at);
+                    let duration = start.elapsed();
+                    let wait = LOCK_WAIT.replace(None).unwrap();
+                    assert!(made);
+                    assert_eq!(
+                        TABLE[at / K64].load(Ordering::Acquire),
+                        pool_bits | BOUND | REAL
+                    );
+                    if id == A {
+                        assert_eq!(
+                            unsafe { &*((at + 64) as *const AtomicU32) }.load(Ordering::Acquire),
+                            marker
+                        );
+                    }
+                    uncount(NOW_REAL);
+                    if i >= 12 {
+                        total.push(duration);
+                        lock.push(wait);
+                    }
+                }
+                total.sort_unstable();
+                lock.sort_unstable();
+                let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+                let percentile = |values: &[Duration], percent: usize| {
+                    ms(values[(values.len() * percent).div_ceil(100) - 1])
+                };
+                println!(
+                    "{label}: total p50={:.6} p99={:.6} ms; lock p50={:.6} p99={:.6} ms ({SAMPLES} samples)",
+                    percentile(&total, 50),
+                    percentile(&total, 99),
+                    percentile(&lock, 50),
+                    percentile(&lock, 99),
+                );
+            }
+            drop(request);
+        });
+        ACTIVE.store(false, Ordering::Release);
+    }
 }

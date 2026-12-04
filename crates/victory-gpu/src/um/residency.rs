@@ -54,7 +54,7 @@ fn most() -> usize {
 }
 const RETIRES: usize = 48;
 const VIEWS: usize = 4;
-const MOST_POOLS: usize = 255;
+pub(super) const MOST_POOLS: usize = 255;
 
 const ON_CARD: u8 = 1;
 const RETIRED: u8 = 2;
@@ -825,11 +825,13 @@ fn tick(ticks: u64, budget: &mut usize) {
     let started = Instant::now();
     let moving_before = COUNTS[MOVE_MICROS].load(Ordering::Relaxed);
     let quick_before = COUNTS[QUICK_RETURN].load(Ordering::Relaxed);
+    let mut moving_pools = [false; MOST_POOLS];
     for (runs, card, _) in &plan {
         for &(id, first, n) in runs {
             let Some(paged) = by_id(id) else {
                 continue;
             };
+            moving_pools[id] = true;
             for index in first..first + n {
                 let views: Vec<usize> = paged
                     .views_of(index)
@@ -850,7 +852,7 @@ fn tick(ticks: u64, budget: &mut usize) {
     }
     let mut moved = 0u64;
     let pass_ms = crate::host::now_ms() + 1;
-    let moving = lazy::moving();
+    let moving = lazy::moving(&moving_pools);
     for (runs, card, what) in plan {
         for (id, first, n) in runs {
             let Some(paged) = by_id(id) else {
@@ -889,12 +891,7 @@ fn tick(ticks: u64, budget: &mut usize) {
             }
         }
     }
-    // Every placement of the pass is told and every view it retired is
-    // marked: the guard goes before the kick. The kick is where the kernel
-    // moves the pages (and waits up to a second for that): under the guard,
-    // every title thread that touched a page for the first time meanwhile
-    // (`lazy::materialize`), any page, waited for the whole move. Now only
-    // a thread that touches a page being moved waits, in the kernel.
+    // Let faults enter the participating pools before the kernel kick waits for the move.
     drop(moving);
     if moved != 0 {
         kick();
