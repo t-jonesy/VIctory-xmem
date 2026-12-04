@@ -337,10 +337,16 @@ pub mod walk {
     /// one wide scalar load of them again. (A read that straddles the end of
     /// the window then reads all zeros rather than its first pieces.)
     pub const SMEM_ONE_CHECK: u32 = 1 << 1;
+    /// R3, `VICTORY_JOIN64_PAIRS=1`: a 64-bit value made of two dwords is the
+    /// pair itself (`MakeDouble`, then the double's bits), not
+    /// `zext(lo) | zext(hi) << 32`, which RADV does not fold (a 64-bit
+    /// shift and two ORs, `v_lshlrev_b64 .., 32`, at every join).
+    pub const JOIN_PAIRS: u32 = 1 << 2;
     /// Each switch's variable, bit and default.
     pub(super) const SWITCHES: &[(&str, u32, bool)] = &[
         ("VICTORY_BVH_NO_GATE", NO_GATE, false),
         ("VICTORY_CARD_SMEM_ONE_CHECK", SMEM_ONE_CHECK, false),
+        ("VICTORY_JOIN64_PAIRS", JOIN_PAIRS, false),
     ];
 }
 

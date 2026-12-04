@@ -48,6 +48,25 @@ fn check(name: &str, body: &[u32], cases: &[[u32; 4]], reference: impl Fn([u32; 
 
 #[test]
 fn shifts_of_64_bits_use_the_low_six_bits_of_the_count() {
+    shifts();
+}
+
+#[test]
+fn multiply_add_of_32_by_32_plus_64_matches_the_definition() {
+    multiply_adds();
+}
+
+/// The same, with the 64-bit operands made of their dwords as pairs
+/// ([`super::walk::JOIN_PAIRS`]).
+#[test]
+fn the_64_bit_operations_match_with_joins_as_pairs() {
+    super::WALK_CODEGEN_HERE.set(Some(super::walk::JOIN_PAIRS));
+    shifts();
+    multiply_adds();
+    super::WALK_CODEGEN_HERE.set(None);
+}
+
+fn shifts() {
     // v_{lshl,lshr,ashr}rev_b64 v[0:1], v1, v[2:3]: the count is the first
     // operand, the value the second.
     let mut cases = Vec::new();
@@ -75,8 +94,7 @@ fn shifts_of_64_bits_use_the_low_six_bits_of_the_count() {
     }
 }
 
-#[test]
-fn multiply_add_of_32_by_32_plus_64_matches_the_definition() {
+fn multiply_adds() {
     // v_mad_{u64_u32,i64_i32} v[0:1], v1, v2, v[3:4]: a * b + c, the factors
     // 32 bits (unsigned or signed), the addend and the result 64.
     let mut cases = Vec::new();

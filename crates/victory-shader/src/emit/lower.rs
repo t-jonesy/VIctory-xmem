@@ -15081,6 +15081,9 @@ impl<'a> Lower<'a> {
     }
 
     fn join64(&mut self, lo: V, hi: V) -> V {
+        if super::walk_on(super::walk::JOIN_PAIRS) {
+            return self.pack64(lo, hi);
+        }
         let c = self.cur;
         let ty = self.s.m.int(64);
         let lo = self.s.m.cast(c, Cast::ZExt, lo, ty);
@@ -15151,6 +15154,22 @@ impl<'a> Lower<'a> {
         let quiet = self.s.m.select(c, nan, quiet, zero);
         let special_bits = self.s.m.bin(c, Bin::Or, inf, quiet);
         self.s.m.select(c, special, special_bits, r)
+    }
+
+    /// The i64 whose dwords are `lo` and `hi`, made as the pair itself: a
+    /// double of the two dwords (`MakeDouble`, a 64-bit pair to the host
+    /// compiler), then its bits. No float operation touches it. The host
+    /// compiler does not fold `zext(lo) | zext(hi) << 32` ([`Self::join64`]):
+    /// RADV/ACO makes a 64-bit shift and two ORs of it.
+    pub(super) fn pack64(&mut self, lo: V, hi: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::DOUBLES | flags::INT64;
+        let f64t = self.s.m.double();
+        let pair = self
+            .s
+            .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo, hi]);
+        let i64t = self.s.m.int(64);
+        self.s.m.cast(c, Cast::Bitcast, pair, i64t)
     }
 
     /// The low and high dwords of an i64.
