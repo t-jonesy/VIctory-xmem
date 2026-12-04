@@ -534,9 +534,9 @@ fn record_key(handle: u64) -> u64 {
 /// view of a texture that takes exactly that span. A console title need
 /// not clear a descriptor when it streams a texture out, so a newer view
 /// that cannot be there together with an older one is all that says the
-/// older one is stale ([`Spans::note`] says when that is). Views of one span with
-/// different descriptions (the formats of one family, say) are one
-/// texture's.
+/// older one is stale ([`Spans::note_shaped`] says when that is). Views
+/// of one span with different descriptions (the formats of one family,
+/// say) are one texture's.
 ///
 /// Spans may overlap: a texture's smallest levels lie at the start of its
 /// memory, and a title that holds only those puts the next texture where
@@ -594,7 +594,7 @@ pub(crate) fn keep_same_start() -> bool {
 }
 
 /// Since the start, slots of placed texture views found clashing with a
-/// newer view ([`Spans::note`]): made stale as it starts at the same address
+/// newer view ([`Spans::note_shaped`]): made stale as it starts at the same address
 /// with another length; made stale as it starts elsewhere within
 /// [`HEAD`]; and left as they were (same start, another length) under
 /// `VICTORY_STALE_SAME_START=keep`.
@@ -696,6 +696,12 @@ impl Spans {
             .collect()
     }
 
+    /// [`Spans::note_shaped`] with no shape.
+    #[cfg(test)]
+    fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
+        self.note_shaped(index, start, end, newer, [0; 4])
+    }
+
     /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
     /// the title wrote it now, so the slots whose views cannot be there
     /// with it are stale: they are returned, and forgotten. Those are the
@@ -713,12 +719,8 @@ impl Spans {
     /// another length is not stale: both views' slots share the span,
     /// which then ends where the longer of them does (what memory names
     /// its slots is then the most either reads; an extra upload at most).
-    fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
-        self.note_shaped(index, start, end, newer, [0; 4])
-    }
-
-    /// [`Spans::note`], with the shape of the texture the view is of
-    /// ([`Shape`]), said in the stale census.
+    /// `shape`: of the texture the view is of ([`Shape`]), said in the
+    /// stale census.
     fn note_shaped(
         &mut self,
         index: u32,
@@ -3073,7 +3075,7 @@ impl HostHeap {
     /// write was a texture view a pass may upload, those not read through a
     /// table lately (picked by index), and of them those whose host slot
     /// shows nothing of it now (made from no record: null, or the neutral
-    /// texture while it waits), by why: made stale ([`Spans::note`]),
+    /// texture while it waits), by why: made stale ([`Spans::note_shaped`]),
     /// made null as its memory went ([`HostHeap::texture_slot_gone`]),
     /// waiting in the queue for an upload, or none of these (not made).
     /// On the meter thread, every 5 s: one pass over a byte per slot.
@@ -3306,15 +3308,15 @@ impl HostHeap {
                     start.saturating_add(placed.bytes(resource)?),
                     first,
                     held,
+                    shape_of(resource),
                 ))
             });
             match span {
-                Some((start, end, first, held)) => {
+                Some((start, end, first, held, shape)) => {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     self.spanned.put(index);
-                    let stale =
-                        placed.note_shaped(index, start, end, !seen, shape_of(resource));
+                    let stale = placed.note_shaped(index, start, end, !seen, shape);
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)

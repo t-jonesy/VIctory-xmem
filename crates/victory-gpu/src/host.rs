@@ -7756,11 +7756,6 @@ struct Presenter {
     last_present: Option<std::time::Instant>,
 }
 
-/// The frame rate, shown in the window's caption every second and logged every
-/// few seconds. Makes the frame meter's lines of every 5 s: on a thread of ours
-/// ("victory-meter"), so presenting goes on. Their counters are taken a moment
-/// later than the frames they are divided by; they are only logged. Never
-/// waits: the thread takes them in order.
 /// Every 5 s, lod-black D2 and D3: textures sampled while their host copy
 /// was blank ([`crate::blankwatch`]), and the census of the slots the title
 /// wrote with a texture view that we show nothing of
@@ -7787,6 +7782,11 @@ fn lod_black_line() {
     );
 }
 
+/// The frame rate, shown in the window's caption every second and logged every
+/// few seconds. Makes the frame meter's lines of every 5 s: on a thread of ours
+/// ("victory-meter"), so presenting goes on. Their counters are taken a moment
+/// later than the frames they are divided by; they are only logged. Never
+/// waits: the thread takes them in order.
 fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     type Lines = Box<dyn FnOnce() + Send>;
     static TO: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Lines>>>> = OnceLock::new();

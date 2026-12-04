@@ -77,8 +77,8 @@ fn texture_of(view: &View) -> Option<(u64, [u32; 14], u32, bool)> {
                     .cast::<[u32; 14]>()
                     .read_unaligned()
             };
-            let copied = crate::texture::host_wrote(*object)
-                || crate::texture::host_written_at(at as u64);
+            let copied =
+                crate::texture::host_wrote(*object) || crate::texture::host_written_at(at as u64);
             Some((
                 at as u64,
                 words,
