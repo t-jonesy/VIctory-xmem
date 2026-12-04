@@ -237,6 +237,14 @@ pub(crate) struct HostHeap {
     /// any other view needs nothing of `placed`.
     spanned: Slots,
     content: std::sync::Arc<ContentWrites>,
+    /// Hardware ray tracing (`VICTORY_HW_RT=1`): the slots holding a view of
+    /// a host structure, by the console structure's address, so
+    /// [`HostHeap::refresh_tlas`] points them at its host structure when it
+    /// is made again elsewhere. Empty without the switch; any other write
+    /// of a slot takes it out ([`HostHeap::keep`]). (After VIctory-NVIDIA
+    /// PR #3706.)
+    has_tlas_slots: std::sync::atomic::AtomicBool,
+    tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -1297,6 +1305,16 @@ impl TextureQueue {
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
+        // The slots held back for want of room on the card, and those of
+        // them counted as waiting for their memory too (looked at before
+        // they were held).
+        let both = self
+            .held
+            .keys()
+            .filter(|index| self.slots.get(index).is_some_and(|w| w.mapped == 0 && w.looks > 0))
+            .count();
+        QUEUE_HELD[0].store(self.held.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        QUEUE_HELD[1].store(both as u64, std::sync::atomic::Ordering::Relaxed);
         for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
             let Some(w) = self.slots.get(&index) else {
                 continue;
@@ -1325,6 +1343,13 @@ impl TextureQueue {
         self.scan(frame, false).1
     }
 }
+
+/// Slots of the texture queue held back for want of room on the card at the
+/// last census, and those of them the census counts as waiting for their
+/// memory too (the report's: "waiting for their memory" alone is mostly the
+/// title's own streaming).
+pub(crate) static QUEUE_HELD: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
@@ -1873,6 +1898,8 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
+            tlas_slots: Mutex::default(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -3062,6 +3089,51 @@ impl HostHeap {
         }
     }
 
+    /// Notes (or forgets) a slot holding a host structure's view, for
+    /// [`HostHeap::refresh_tlas`]. Only with hardware ray tracing on the
+    /// card: otherwise nothing is kept and nothing is locked.
+    fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if let Some(va) = console_va.filter(|_| crate::hwrt::active()) {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.insert(index, va);
+            self.has_tlas_slots.store(true, Release);
+        } else if self.has_tlas_slots.load(Acquire) {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.remove(&index);
+            if slots.is_empty() {
+                self.has_tlas_slots.store(false, Release);
+            }
+        }
+    }
+
+    /// Makes every slot whose view names the console structure at
+    /// `console_va` a view of its host structure at `host_va` (just made, or
+    /// made again in a larger buffer), holding `kept`.
+    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let matching: Vec<u32> = {
+            let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.iter().filter_map(|(&idx, &va)| (va == console_va).then_some(idx)).collect()
+        };
+        let Some(host) = host() else { return };
+        let desc = tlas_srv(host_va);
+        for index in matching {
+            let _held = self.made.lock(index);
+            let still = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&index) == Some(&console_va);
+            if !still {
+                continue;
+            }
+            // SAFETY: a slot of this heap and a live host structure.
+            unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            self.put(index);
+            self.keep(index, Some(kept.clone()));
+            self.note_tlas_slot(index, Some(console_va));
+        }
+    }
+
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
         if let Some(made) = self.twins.get(index as usize)
@@ -3074,6 +3146,9 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        // (Whatever it views now, no structure the host may make again; the
+        // path that makes a structure's view notes it after this.)
+        self.note_tlas_slot(index, None);
         if index < self.count {
             crate::host::image_fence::published(resource.as_ref());
         }
@@ -3543,7 +3618,9 @@ impl HostHeap {
                 self.made.set(index, 0);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
+            let structure = kept.is_some().then(|| tlas_view_va(&view)).flatten();
             self.keep(index, kept.flatten());
+            self.note_tlas_slot(index, structure);
             self.quick_is(index, if later || unmade { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -3781,6 +3858,31 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
         base + buffer.FirstElement * element,
         u64::from(buffer.NumElements) * element,
     ))
+}
+
+/// The console structure's address in a ray-tracing structure's view (an
+/// SRV of no resource whose description holds it), or none for any other
+/// view (hardware ray tracing, `crate::hwrt`).
+fn tlas_view_va(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    match view {
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
+            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32).filter(|&va| va != 0)
+        }
+        _ => None,
+    }
+}
+
+/// A view of the host structure at `host_va`.
+fn tlas_srv(host_va: u64) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: host_va },
+        },
+    }
 }
 
 /// The address a shader finds in a descriptor of title memory: where a
@@ -4705,6 +4807,19 @@ fn make_descriptor(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // Hardware ray tracing: the view of a console structure is a
+            // view of its host structure (the empty one until it is built,
+            // then made again, `HostHeap::refresh_tlas`), which a lifted
+            // ray query picks from the heap. Without the switch such a view
+            // is made as before.
+            if crate::hwrt::requested()
+                && let Some(console_va) = tlas_view_va(view)
+                && let Some((host_va, kept)) = crate::hwrt::tlas_for_descriptor(console_va)
+            {
+                // SAFETY: a slot of our heap and a live host structure.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
+                return Some(Some(kept));
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 if shared {

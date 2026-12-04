@@ -968,7 +968,12 @@ impl Memory {
     /// the write watch here: the submission's asking stands.)
     fn land(&mut self, address: u64) {
         let page = address / PAGE;
-        if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
+        // A page that is whole on the card is there by our own table: the
+        // kernel does not count it in the working set, and a byte of each of
+        // its 16 pages was read over the bus (56 us a call). That table knows
+        // whether the page is there, not what is in it: the header is read
+        // below, each time.
+        if !crate::texture::gpu_mapped((page * PAGE) as *const u8, PAGE as usize) {
             return;
         }
         let Some((len, header)) = self.packed_at(address) else {
@@ -1383,6 +1388,8 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        #[cfg(windows)]
+        crate::builder_lean::walked(s.uses[0] as f64 / frames);
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
