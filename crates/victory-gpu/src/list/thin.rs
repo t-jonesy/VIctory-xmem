@@ -40,6 +40,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 const THREADS: usize = 10;
+const MAX_THREADS: usize = 32;
 
 /// Whether list calls are only written down.
 pub(crate) fn on() -> bool {
@@ -314,9 +315,107 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// Worker thread count from `VICTORY_THIN_THREADS` (`1..=MAX_THREADS`), or
+/// `available.clamp(1, THREADS)` when unset or invalid.
+fn worker_count(raw: Option<&str>, available: usize) -> usize {
+    let default = available.clamp(1, THREADS);
+    let Some(spec) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match spec.parse::<usize>() {
+        Ok(n) if n > 0 => n.min(MAX_THREADS),
+        _ => {
+            tracing::warn!(
+                value = spec,
+                default,
+                "VICTORY_THIN_THREADS: expected a positive integer (1..={MAX_THREADS})"
+            );
+            default
+        }
+    }
+}
+
+/// Worker thread Windows scheduling priority from `VICTORY_THIN_PRIORITY`.
+/// Unset defaults to `-1` (`THREAD_PRIORITY_BELOW_NORMAL`).
+fn worker_priority(raw: Option<&str>) -> Option<i32> {
+    let Some(spec) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(-1);
+    };
+    match spec.to_ascii_lowercase().as_str() {
+        "lowest" | "-2" => Some(-2),
+        "below" | "-1" => Some(-1),
+        "normal" | "0" => Some(0),
+        "above" | "1" => Some(1),
+        _ => {
+            tracing::warn!(
+                value = spec,
+                "VICTORY_THIN_PRIORITY: expected lowest, below, normal or above"
+            );
+            Some(-1)
+        }
+    }
+}
+
+/// CPU affinity bitmask from `VICTORY_THIN_AFFINITY`: either a hex mask
+/// (`0xff0000`) or a comma-separated list of logical CPU indices / ranges
+/// (`16-23`, `0-7,16-23`). Returns `None` when unset or invalid.
+fn parse_affinity_mask(raw: Option<&str>) -> Option<usize> {
+    let spec = raw?.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let mask = if let Some(hex) = spec.strip_prefix("0x").or_else(|| spec.strip_prefix("0X")) {
+        usize::from_str_radix(hex, 16).ok()?
+    } else {
+        let mut bits: usize = 0;
+        let max_cpu = usize::BITS as usize;
+        for part in spec.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            if let Some((start, end)) = part.split_once('-') {
+                let start: usize = start.trim().parse().ok()?;
+                let end: usize = end.trim().parse().ok()?;
+                if start > end || end >= max_cpu {
+                    return None;
+                }
+                for cpu in start..=end {
+                    bits |= 1usize << cpu;
+                }
+            } else {
+                let cpu: usize = part.parse().ok()?;
+                if cpu >= max_cpu {
+                    return None;
+                }
+                bits |= 1usize << cpu;
+            }
+        }
+        bits
+    };
+    (mask != 0).then_some(mask)
+}
+
 fn start() {
-    let threads = std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
-    let priority: Option<i32> = Some(-1);
+    let available = std::thread::available_parallelism().map_or(THREADS, |n| n.get());
+    let threads = worker_count(
+        std::env::var("VICTORY_THIN_THREADS").ok().as_deref(),
+        available,
+    );
+    let priority = worker_priority(std::env::var("VICTORY_THIN_PRIORITY").ok().as_deref());
+    let affinity_env = std::env::var("VICTORY_THIN_AFFINITY").ok();
+    let affinity = parse_affinity_mask(affinity_env.as_deref());
+    if let Some(raw) = affinity_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && affinity.is_none()
+    {
+        tracing::warn!(
+            value = raw,
+            "VICTORY_THIN_AFFINITY: expected a non-zero hex mask (e.g. 0xff0000) or CPU list (e.g. 16-23)"
+        );
+    }
     for i in 0..threads {
         let worker = move || {
             if let Some(p) = priority {
@@ -325,6 +424,21 @@ fn start() {
                     windows_sys::Win32::System::Threading::SetThreadPriority(
                         windows_sys::Win32::System::Threading::GetCurrentThread(),
                         p,
+                    );
+                }
+            }
+            if let Some(mask) = affinity {
+                // SAFETY: restricts only this worker thread's Windows CPU affinity mask.
+                let prev = unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadAffinityMask(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        mask,
+                    )
+                };
+                if prev == 0 && i == 0 {
+                    tracing::warn!(
+                        affinity = format_args!("{mask:#x}"),
+                        "SetThreadAffinityMask failed for list translation workers"
                     );
                 }
             }
@@ -355,6 +469,8 @@ fn start() {
     }
     tracing::info!(
         threads,
+        priority = ?priority,
+        affinity = affinity.map(|m| format!("{m:#x}")),
         "list calls are written down and translated by threads of ours"
     );
 }
@@ -1136,5 +1252,41 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn worker_count_defaults_and_clamps() {
+        assert_eq!(worker_count(None, 24), THREADS);
+        assert_eq!(worker_count(None, 6), 6);
+        assert_eq!(worker_count(None, 0), 1);
+        assert_eq!(worker_count(Some("8"), 24), 8);
+        assert_eq!(worker_count(Some("16"), 24), 16);
+        assert_eq!(worker_count(Some("99"), 24), MAX_THREADS);
+        assert_eq!(worker_count(Some("0"), 12), THREADS);
+        assert_eq!(worker_count(Some("bad"), 6), 6);
+    }
+
+    #[test]
+    fn worker_priority_parses_names_and_numbers() {
+        assert_eq!(worker_priority(None), Some(-1));
+        assert_eq!(worker_priority(Some("lowest")), Some(-2));
+        assert_eq!(worker_priority(Some("below")), Some(-1));
+        assert_eq!(worker_priority(Some("normal")), Some(0));
+        assert_eq!(worker_priority(Some("above")), Some(1));
+        assert_eq!(worker_priority(Some("0")), Some(0));
+        assert_eq!(worker_priority(Some("invalid")), Some(-1));
+    }
+
+    #[test]
+    fn affinity_mask_parses_hex_and_cpu_ranges() {
+        assert_eq!(parse_affinity_mask(None), None);
+        assert_eq!(parse_affinity_mask(Some("")), None);
+        assert_eq!(parse_affinity_mask(Some("0x0")), None);
+        assert_eq!(parse_affinity_mask(Some("0xff0000")), Some(0xff0000));
+        assert_eq!(parse_affinity_mask(Some("16-23")), Some(0xff0000));
+        assert_eq!(parse_affinity_mask(Some("0,2-3,5")), Some(0b101101));
+        assert_eq!(parse_affinity_mask(Some("5-2")), None);
+        assert_eq!(parse_affinity_mask(Some("999")), None);
+        assert_eq!(parse_affinity_mask(Some("0,,1")), None);
     }
 }
