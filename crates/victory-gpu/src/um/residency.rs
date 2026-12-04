@@ -30,6 +30,9 @@ const DOWN_MOST: usize = 512;
 /// Ticks between passes that move pages: `VICTORY_PAGE_PASS_MS` (rounded to
 /// whole ticks, 200 ms to 5 s), else [`WAVE`].
 fn wave() -> u64 {
+    if let Some(ms) = crate::live::PAGE_PASS_MS.get() {
+        return (ms.max(0) as u64 / TICK.as_millis() as u64).clamp(1, 25);
+    }
     static ON: OnceLock<u64> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VICTORY_PAGE_PASS_MS")
@@ -44,6 +47,9 @@ fn wave() -> u64 {
 /// reach the card at the kick that ends it, so more of them make that kick
 /// take longer.
 fn most() -> usize {
+    if let Some(mb) = crate::live::PAGE_MOVE_MB.get() {
+        return ((mb.clamp(1, 1024) as u64) << 20) as usize / K64;
+    }
     static ON: OnceLock<usize> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VICTORY_PAGE_MOVE_MB")
@@ -85,7 +91,153 @@ const FREE_MB: usize = 11;
 const UP_SEEN: usize = 12;
 const QUICK_RETURN: usize = 13;
 const PASS_MICROS: usize = 14;
+/// [`Hold`]: page-passes a page that would have gone up was held back.
+const HOLDS: usize = 15;
+/// [`Hold`]: pages held back, once each time they became a candidate.
+const HELD_PAGES: usize = 16;
+/// [`Hold`]: held pages the processor touched before their hold ran out,
+/// each a promotion and a pull-back that did not happen.
+const AVOIDED: usize = 17;
+/// [`Hold`]: held pages that went up once their hold ran out.
+const RELEASED: usize = 18;
 const QUICK_MS: u64 = 2_000;
+
+/// Anti-churn hold, `VICTORY_PAGE_HOLD=1` (off unless asked; live: `page_hold`).
+///
+/// Without it a page goes up the pass it qualifies, and the processor brings
+/// most of them back: run play-best1204b moved 273,333 pages up and 232,291
+/// back down for a touch (56,439 within two seconds), almost all in the
+/// general heap (pool 15: 5.5 GB of its 6.2 GB struck at least once). Each
+/// round trip is two moves, and the passes that carry them hold the VM's
+/// root lock, so the title's CS ioctls stall: 64% of the worst 1% of frames
+/// of the 1204 RT-off drive carried 16 moves or more, none of them for lack
+/// of room (`local/scratch/rtoff-team/trace.md`, Q4 #1).
+///
+/// With it a page that qualifies must stay a candidate on so many passes in
+/// a row ([`Hold::passes_for`]), each with all of its title addresses
+/// unmapped from the processor, so that any touch faults, is seen
+/// ([`touched`]) and starts the count again:
+/// - at least `VICTORY_PAGE_HOLD_PASSES` passes (default [`HOLD_PASSES`]),
+///   for every page;
+/// - a page the processor brought down `s` times (its strikes) at least
+///   `VICTORY_PAGE_HOLD_MS << s` (default [`HOLD_MS`]: 4, 8, 16 s ...), up to
+///   `VICTORY_PAGE_HOLD_MAX_MS` (default [`HOLD_MAX_MS`]);
+/// - a page never struck, in a pool most of whose promotions came back for a
+///   touch ([`churning`]), at least `VICTORY_PAGE_HOLD_MS`.
+///
+/// So a page the title rewrites more often than its hold stays in the PC's
+/// memory, and each bounce doubles the hold. The state is one byte a page
+/// (`Paged::streak`) and two counters a pool, all atomics written by the
+/// residency thread and reset by the touch path; nothing is allocated or
+/// locked per event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hold {
+    base_ms: u64,
+    max_ms: u64,
+    passes: u8,
+}
+
+const HOLD_MS: u64 = 2_000;
+const HOLD_MAX_MS: u64 = 64_000;
+const HOLD_PASSES: u8 = 3;
+/// [`churning`]: promotions a pool must have had before its ratio counts.
+const CHURN_FLOOR: u64 = 256;
+/// [`churning`]: past so many promotions a pool's two counts are halved, so
+/// the ratio follows the last few thousand.
+const CHURN_HALVE: u64 = 1 << 13;
+
+impl Hold {
+    /// Passes in a row a candidate with `strikes`, in a pool `churning` or
+    /// not, waits untouched before it goes up, with a pass every `pass_ms`.
+    fn passes_for(&self, strikes: u8, churning: bool, pass_ms: u64) -> u8 {
+        let ms = if strikes == 0 && !churning {
+            0
+        } else {
+            self.base_ms
+                .saturating_mul(1 << strikes.min(20))
+                .min(self.max_ms)
+        };
+        ms.div_ceil(pass_ms.max(1))
+            .max(u64::from(self.passes))
+            .min(u64::from(u8::MAX)) as u8
+    }
+}
+
+/// Whether a pool with `ups` promotions saw `backs` of them come back for a
+/// touch of the processor's: half or more, past [`CHURN_FLOOR`].
+fn churning(ups: u64, backs: u64) -> bool {
+    ups >= CHURN_FLOOR && backs.saturating_mul(2) >= ups
+}
+
+/// [`Hold`]'s settings, `None` while it is off.
+fn hold() -> Option<Hold> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !crate::live::PAGE_HOLD.on(|| *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_HOLD"))) {
+        return None;
+    }
+    static SET: OnceLock<Hold> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        Hold {
+            base_ms: var("VICTORY_PAGE_HOLD_MS").map_or(HOLD_MS, |ms| ms.min(600_000)),
+            max_ms: var("VICTORY_PAGE_HOLD_MAX_MS").map_or(HOLD_MAX_MS, |ms| ms.min(600_000)),
+            passes: var("VICTORY_PAGE_HOLD_PASSES").map_or(HOLD_PASSES, |n| n.clamp(1, 255) as u8),
+        }
+    });
+    Some(Hold {
+        base_ms: crate::live::PAGE_HOLD_MS
+            .get()
+            .map_or(set.base_ms, |ms| ms.clamp(0, 600_000) as u64),
+        passes: crate::live::PAGE_HOLD_PASSES
+            .get()
+            .map_or(set.passes, |n| n.clamp(1, 255) as u8),
+        ..set
+    })
+}
+
+/// [`Hold`], at a pass, for a page that would go up: one more pass in its
+/// streak; whether it still falls short of `need` and stays down.
+fn held(paged: &Paged, index: usize, need: u8) -> bool {
+    let was = paged.streak[index].load(Ordering::Acquire);
+    let streak = was.saturating_add(1);
+    // A touch that reset the streak meanwhile wins.
+    let streak = match paged.streak[index].compare_exchange(
+        was,
+        streak,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => streak,
+        Err(now) => now,
+    };
+    if streak >= need {
+        return false;
+    }
+    count(HOLDS, 1);
+    if paged.note[index].load(Ordering::Relaxed) & HELD == 0 {
+        paged.note[index].fetch_or(HELD, Ordering::Relaxed);
+        count(HELD_PAGES, 1);
+    }
+    true
+}
+
+/// [`Hold`]: the processor touched a page (or a touch brought it down):
+/// its streak starts again, and a page the hold kept down counts as a
+/// ping-pong avoided.
+fn hold_touched(paged: &Paged, index: usize) {
+    if paged.streak[index].load(Ordering::Relaxed) != 0 {
+        paged.streak[index].store(0, Ordering::Release);
+    }
+    if paged.note[index].load(Ordering::Relaxed) & HELD != 0
+        && paged.note[index].fetch_and(!HELD, Ordering::AcqRel) & HELD != 0
+    {
+        count(AVOIDED, 1);
+    }
+}
 
 static PRESENT_US: AtomicU64 = AtomicU64::new(0);
 
@@ -104,6 +256,8 @@ const COMBINED: u8 = 3;
 /// Something marked the page as read by the card ([`heat`]) since it came
 /// to the card.
 const HEATED_UP: u8 = 4;
+/// [`Hold`] kept the page down since it last became a candidate.
+const HELD: u8 = 8;
 
 /// Pages that came to the card, by origin (`OPENED` to `COMBINED`).
 static UP_FROM: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -174,7 +328,7 @@ fn bucket_of(paged: &Paged, index: usize) -> Option<Bucket> {
 
 pub(crate) fn adaptive() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_ADAPTIVE"))
+    crate::live::PAGE_ADAPTIVE.on(|| *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_ADAPTIVE")))
 }
 
 pub(crate) fn present_interval(interval: Duration) {
@@ -207,11 +361,44 @@ struct Paged {
     quiet: Box<[AtomicU8]>,
     promoted: Box<[AtomicU64]>,
     views: Box<[AtomicU32]>,
-    /// For the log alone: `ORIGIN` and `HEATED_UP`.
+    /// For the log alone: `ORIGIN`, `HEATED_UP` and `HELD`.
     note: Box<[AtomicU8]>,
+    /// [`Hold`]: passes in a row the page was a candidate, untouched.
+    streak: Box<[AtomicU8]>,
+    /// [`Hold`]: pages of the pool that went up, and of them those a touch
+    /// brought back ([`churning`]); halved past [`CHURN_HALVE`].
+    ups: AtomicU64,
+    backs: AtomicU64,
 }
 
 impl Paged {
+    fn new(window: usize, bytes: u64, card: bool, combined: bool) -> Paged {
+        let pages = bytes.div_ceil(K64 as u64) as usize;
+        let bytes_of = |n: usize| {
+            (0..n)
+                .map(|_| AtomicU8::new(0))
+                .collect::<Box<[AtomicU8]>>()
+        };
+        Paged {
+            window,
+            bytes,
+            opened: BUSY_TICKS.load(Ordering::Relaxed),
+            combined: AtomicBool::new(combined),
+            age: (0..pages).map(|_| AtomicU8::new(u8::MAX)).collect(),
+            hits: bytes_of(pages),
+            flags: (0..pages)
+                .map(|_| AtomicU8::new(if card { ON_CARD } else { 0 }))
+                .collect(),
+            quiet: bytes_of(pages),
+            promoted: (0..pages).map(|_| AtomicU64::new(0)).collect(),
+            views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
+            note: bytes_of(pages),
+            streak: bytes_of(pages),
+            ups: AtomicU64::new(0),
+            backs: AtomicU64::new(0),
+        }
+    }
+
     fn pages(&self) -> usize {
         self.flags.len()
     }
@@ -232,7 +419,7 @@ impl Paged {
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -265,26 +452,7 @@ pub(super) fn takes(id: usize, bytes: u64) -> bool {
 
 pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined: bool) {
     let pages = bytes.div_ceil(K64 as u64) as usize;
-    let bytes_of = |n: usize| {
-        (0..n)
-            .map(|_| AtomicU8::new(0))
-            .collect::<Box<[AtomicU8]>>()
-    };
-    let paged = Arc::new(Paged {
-        window,
-        bytes,
-        opened: BUSY_TICKS.load(Ordering::Relaxed),
-        combined: AtomicBool::new(combined),
-        age: (0..pages).map(|_| AtomicU8::new(u8::MAX)).collect(),
-        hits: bytes_of(pages),
-        flags: (0..pages)
-            .map(|_| AtomicU8::new(if card { ON_CARD } else { 0 }))
-            .collect(),
-        quiet: bytes_of(pages),
-        promoted: (0..pages).map(|_| AtomicU64::new(0)).collect(),
-        views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
-        note: bytes_of(pages),
-    });
+    let paged = Arc::new(Paged::new(window, bytes, card, combined));
     if card {
         UP_FROM[OPENED as usize].fetch_add(pages as u64, Ordering::Relaxed);
     }
@@ -475,6 +643,7 @@ pub(super) fn touched(at: usize) {
     if paged.combined.load(Ordering::Relaxed) {
         return;
     }
+    hold_touched(&paged, index);
     let flags = paged.flags[index].load(Ordering::Acquire);
     if flags & (ON_CARD | RETIRED) == 0 {
         return;
@@ -539,6 +708,7 @@ fn strike(paged: &Paged, index: usize) {
         (u32::from(PROBATION) << strikes.min(5)).min(255) as u8,
         Ordering::Release,
     );
+    hold_touched(paged, index);
     count(STRUCK, 1);
 }
 
@@ -652,6 +822,12 @@ fn tick(ticks: u64, budget: &mut usize) {
     let Some((_, room)) = um.vram else {
         return;
     };
+    let room = crate::live::ROOM_MB
+        .get()
+        .map_or(room, |mb| (mb.clamp(0, 12288) as u64) << 20);
+    let warm_hits = crate::live::WARM
+        .get()
+        .map_or(WARM, |v| v.clamp(1, 200) as u8);
     let Some((total, used)) = um.usage() else {
         return;
     };
@@ -667,9 +843,23 @@ fn tick(ticks: u64, budget: &mut usize) {
     let pressed = free < LOW || live > room;
     let pass = ticks.is_multiple_of(wave());
     let want_seen = pass && !pressed && moves() && seen_moves();
+    let holding = hold();
+    let hold = holding.filter(|_| pass);
+    let pass_every_ms = wave() * TICK.as_millis() as u64;
     let mut retires = RETIRES;
     for (id, paged) in active() {
         let combined = paged.combined.load(Ordering::Relaxed);
+        let ups = paged.ups.load(Ordering::Relaxed);
+        if ups > CHURN_HALVE {
+            paged.ups.store(ups / 2, Ordering::Relaxed);
+            paged
+                .backs
+                .store(paged.backs.load(Ordering::Relaxed) / 2, Ordering::Relaxed);
+        }
+        let churning = churning(
+            paged.ups.load(Ordering::Relaxed),
+            paged.backs.load(Ordering::Relaxed),
+        );
         let settled = BUSY_TICKS
             .load(Ordering::Relaxed)
             .saturating_sub(paged.opened)
@@ -697,9 +887,16 @@ fn tick(ticks: u64, budget: &mut usize) {
                 continue;
             }
             let hits = paged.hits[index].load(Ordering::Relaxed);
-            if age > 1 || hits < WARM {
+            if age > 1 || hits < warm_hits {
                 if flags & RETIRED != 0 && age >= COLD {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
+                }
+                // Gone cold first: had it gone up, it would have come down cold.
+                if holding.is_some()
+                    && age >= COLD
+                    && paged.note[index].load(Ordering::Relaxed) & HELD != 0
+                {
+                    paged.note[index].fetch_and(!HELD, Ordering::Relaxed);
                 }
                 if want_seen
                     && !combined
@@ -760,6 +957,15 @@ fn tick(ticks: u64, budget: &mut usize) {
                 }
             }
             if pass {
+                if let Some(hold) = hold
+                    && held(
+                        paged,
+                        index,
+                        hold.passes_for((flags & STRIKES) >> 4, churning, pass_every_ms),
+                    )
+                {
+                    continue;
+                }
                 up.push(Move {
                     id,
                     index,
@@ -864,6 +1070,11 @@ fn tick(ticks: u64, budget: &mut usize) {
             for index in first..first + n {
                 if card {
                     paged.promoted[index].store(pass_ms, Ordering::Relaxed);
+                    paged.streak[index].store(0, Ordering::Relaxed);
+                    paged.ups.fetch_add(1, Ordering::Relaxed);
+                    if paged.note[index].load(Ordering::Relaxed) & HELD != 0 {
+                        count(RELEASED, 1);
+                    }
                     let origin = origin_of(
                         paged.combined.load(Ordering::Relaxed),
                         paged.flags[index].load(Ordering::Relaxed),
@@ -924,6 +1135,7 @@ fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
         count(QUICK_RETURN, 1);
     }
     if touched {
+        paged.backs.fetch_add(1, Ordering::Relaxed);
         let origin = paged.note[index].load(Ordering::Relaxed) & ORIGIN;
         BACK_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -971,6 +1183,100 @@ mod tests {
         assert_eq!(next_budget(256, 512, 500, 33_000), 288);
         assert_eq!(next_budget(512, 512, 500, 33_000), 512);
         assert_eq!(next_budget(256, 512, 500, 0), 256);
+    }
+
+    const SET: Hold = Hold {
+        base_ms: HOLD_MS,
+        max_ms: HOLD_MAX_MS,
+        passes: HOLD_PASSES,
+    };
+
+    #[test]
+    fn the_hold_grows_with_each_bounce_and_stops_at_its_cap() {
+        // A page never struck, in a quiet pool: the passes in a row alone.
+        assert_eq!(SET.passes_for(0, false, 400), HOLD_PASSES);
+        // In a churning pool it waits the base first (2 s at 400 ms passes).
+        assert_eq!(SET.passes_for(0, true, 400), 5);
+        // Each strike doubles it: 4, 8, 16 s.
+        assert_eq!(SET.passes_for(1, false, 400), 10);
+        assert_eq!(SET.passes_for(2, false, 400), 20);
+        assert_eq!(SET.passes_for(3, true, 400), 40);
+        // Up to the cap (64 s), and never past what a byte counts.
+        assert_eq!(SET.passes_for(5, false, 400), 160);
+        assert_eq!(SET.passes_for(15, false, 400), 160);
+        assert_eq!(SET.passes_for(15, false, 200), 255);
+        // Slow passes: the floor in passes still holds.
+        assert_eq!(SET.passes_for(1, false, 5_000), HOLD_PASSES);
+        assert_eq!(SET.passes_for(3, false, 5_000), 4);
+        // A base of 0 leaves only the passes in a row.
+        let none = Hold { base_ms: 0, ..SET };
+        assert_eq!(none.passes_for(3, true, 400), HOLD_PASSES);
+        assert_eq!(Hold { passes: 1, ..none }.passes_for(0, false, 0), 1);
+    }
+
+    #[test]
+    fn a_pool_churns_when_half_its_promotions_come_back() {
+        assert!(!churning(0, 0));
+        assert!(
+            !churning(CHURN_FLOOR - 1, CHURN_FLOOR - 1),
+            "too few to tell"
+        );
+        assert!(churning(CHURN_FLOOR, CHURN_FLOOR / 2));
+        assert!(!churning(CHURN_FLOOR, CHURN_FLOOR / 2 - 1));
+        // play-best1204b: pool 15 brought back 9 of 10, write-combined pools almost none.
+        assert!(churning(250_000, 220_000));
+        assert!(!churning(6_600, 96));
+    }
+
+    #[test]
+    fn a_touch_starts_the_streak_again_and_counts_a_ping_pong_avoided() {
+        let paged = Paged::new(0, 4 * K64 as u64, false, false);
+        let avoided = COUNTS[AVOIDED].load(Ordering::Relaxed);
+        // Three passes in a row: held twice, up at the third.
+        assert!(held(&paged, 0, 3));
+        assert_eq!(paged.note[0].load(Ordering::Relaxed) & HELD, HELD);
+        assert!(held(&paged, 0, 3));
+        assert!(!held(&paged, 0, 3));
+        // The processor touches it while it waits: from the start again, one
+        // round trip that did not happen.
+        let other = Paged::new(0, 4 * K64 as u64, false, false);
+        assert!(held(&other, 1, 3));
+        assert!(held(&other, 1, 3));
+        hold_touched(&other, 1);
+        assert_eq!(other.streak[1].load(Ordering::Relaxed), 0);
+        assert_eq!(other.note[1].load(Ordering::Relaxed) & HELD, 0);
+        assert!(COUNTS[AVOIDED].load(Ordering::Relaxed) >= avoided + 1);
+        assert!(held(&other, 1, 3));
+        assert!(held(&other, 1, 3));
+        assert!(!held(&other, 1, 3));
+        // A touch of a page never held counts nothing and keeps its note.
+        other.note[2].store(WATCHED | HEATED_UP, Ordering::Relaxed);
+        hold_touched(&other, 2);
+        assert_eq!(other.note[2].load(Ordering::Relaxed), WATCHED | HEATED_UP);
+        // Need of one pass: never held.
+        assert!(!held(&other, 3, 1));
+    }
+
+    #[test]
+    fn a_strike_starts_the_streak_again_and_lengthens_the_hold() {
+        let paged = Paged::new(0, K64 as u64, false, false);
+        let strikes = |p: &Paged| (p.flags[0].load(Ordering::Relaxed) & STRIKES) >> 4;
+        for _ in 0..4 {
+            held(&paged, 0, 255);
+        }
+        assert_eq!(paged.streak[0].load(Ordering::Relaxed), 4);
+        strike(&paged, 0);
+        assert_eq!(paged.streak[0].load(Ordering::Relaxed), 0);
+        assert_eq!(strikes(&paged), 1);
+        // The page bounced once: it now waits 4 s of passes, not 1.2 s.
+        let need = SET.passes_for(strikes(&paged), false, 400);
+        let mut passes = 0;
+        while held(&paged, 0, need) {
+            passes += 1;
+        }
+        assert_eq!(passes, 9);
+        strike(&paged, 0);
+        assert_eq!(SET.passes_for(strikes(&paged), false, 400), 20);
     }
 
     #[test]
@@ -1024,7 +1330,8 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
 
 fn moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
+    crate::live::PAGES
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0")))
 }
 
 /// Whether pages the card was shown and the title never touched go up as
@@ -1038,7 +1345,8 @@ fn moves() -> bool {
 /// where measured: 41.1 to 41.4 fps (RX 9070).
 fn seen_moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1"))
+    crate::live::PAGES_SEEN
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1")))
 }
 
 pub(super) fn line() -> Option<String> {
@@ -1090,7 +1398,7 @@ pub(super) fn line() -> Option<String> {
             );
         }
     }
-    Some(format!(
+    let mut line = format!(
         "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; of the pages that came to the card {} were in pools opened there, {} went up never touched by the processor, {} after the processor's mapping was taken and watched and {} back up in write-combined pools, and a touch of the processor's or a read of ours brought down {}, {}, {} and {} of them; the card's reads marked {} pages in the last tick, {:.0} a tick over {} ticks ({} of them busy); last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
@@ -1120,7 +1428,44 @@ pub(super) fn line() -> Option<String> {
         BUSY_TICKS.load(Ordering::Relaxed),
         n[PASS_MICROS],
         n[HELD_BACK],
-    ))
+    );
+    line.push_str(&hold_text(&n, &pools));
+    Some(line)
+}
+
+/// [`line`]'s tail for [`Hold`]: empty while it is off and never was on.
+fn hold_text(n: &[u64], pools: &[Option<Arc<Paged>>]) -> String {
+    let set = hold();
+    if set.is_none() && n[HOLDS] == 0 {
+        return String::new();
+    }
+    let churning: Vec<String> = pools
+        .iter()
+        .enumerate()
+        .filter_map(|(id, p)| {
+            let p = p.as_ref()?;
+            let ups = p.ups.load(Ordering::Relaxed);
+            churning(ups, p.backs.load(Ordering::Relaxed)).then(|| id.to_string())
+        })
+        .collect();
+    format!(
+        "; hold {}: promotions {}, pull-backs for a touch {}, {} page-passes held back, {} pages held, {} of them touched by the processor before their hold ran out (ping-pongs avoided), {} went up after it; pools churning: {}",
+        set.map_or("off".to_string(), |h| format!(
+            "on ({} passes at least, {} ms doubling per strike up to {} ms)",
+            h.passes, h.base_ms, h.max_ms
+        )),
+        n[UP] + n[UP_SEEN],
+        n[DOWN_TOUCHED],
+        n[HOLDS],
+        n[HELD_PAGES],
+        n[AVOIDED],
+        n[RELEASED],
+        if churning.is_empty() {
+            "none".to_string()
+        } else {
+            churning.join(",")
+        },
+    )
 }
 
 /// A second line after [`line`]: the pages on the card by what is known of
