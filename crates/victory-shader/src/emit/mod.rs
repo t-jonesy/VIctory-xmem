@@ -295,6 +295,53 @@ pub fn uniform_memory() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_MEMORY").is_some_and(|v| v == "1"))
 }
 
+/// The switches of the walkers' code on a card that runs the node test
+/// itself (HW RT off: `local/scratch/rtoff-team/codegen.md`), a set of
+/// [`walk`]'s bits. Each has its own variable, `=1` on and `=0` off; all
+/// are off by default. They change translations:
+/// the shader cache keys on the set when it is not empty.
+pub fn walk_codegen() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = WALK_CODEGEN_HERE.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        walk::SWITCHES
+            .iter()
+            .filter(|&&(name, _, default)| match crate::envs::var_os(name) {
+                Some(v) => v == "1",
+                None => default,
+            })
+            .fold(0, |bits, &(_, bit, _)| bits | bit)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`walk_codegen`], for its thread only.
+    pub(crate) static WALK_CODEGEN_HERE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The bits of [`walk_codegen`].
+pub mod walk {
+    /// R5, `VICTORY_BVH_NO_GATE=1`: the card's node test runs in every lane,
+    /// without a branch around it: a lane that does not run (its guard) gets
+    /// a pointer of kind 7, which the instruction answers without reading
+    /// memory, and only the write of the result keeps the old value there.
+    pub const NO_GATE: u32 = 1 << 0;
+    /// Each switch's variable, bit and default.
+    pub(super) const SWITCHES: &[(&str, u32, bool)] = &[
+        ("VICTORY_BVH_NO_GATE", NO_GATE, false),
+    ];
+}
+
+/// Whether switch `bit` of [`walk_codegen`] is on.
+pub(crate) fn walk_on(bit: u32) -> bool {
+    walk_codegen() & bit != 0
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

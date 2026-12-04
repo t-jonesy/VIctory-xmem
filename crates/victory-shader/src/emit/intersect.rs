@@ -214,7 +214,16 @@ impl<'a> Lower<'a> {
             Test::Card(_, _, at) => at,
         };
         let zero = self.s.m.i32(0);
-        let gate = self.begin_guarded(guard);
+        // `VICTORY_BVH_NO_GATE`: the card's test in every lane, no branch
+        // around it; a lane that does not run asks for no node (kind 7) and
+        // the write below keeps its old value.
+        let ungated = matches!(test, Test::Card(_, _, None))
+            && crate::emit::walk_on(crate::emit::walk::NO_GATE);
+        let gate = if ungated {
+            None
+        } else {
+            self.begin_guarded(guard)
+        };
         if self.ray_probe {
             self.ray_probe_increment(0, None);
         }
@@ -234,7 +243,8 @@ impl<'a> Lower<'a> {
         let mut results = Vec::with_capacity(4);
         match test {
             Test::Card(number, last, at) => {
-                let found = self.bvh_hardware(number, last, kind, sort, &ray);
+                let lanes = if ungated { guard } else { None };
+                let found = self.bvh_hardware(number, last, kind, sort, &ray, lanes);
                 if let (true, Some(at)) = (self.ray_probe, at) {
                     let seen = self.begin_guarded(Some(is_triangle));
                     self.ray_probe_triangle(at, pointers, &ray, found);
@@ -538,8 +548,17 @@ impl<'a> Lower<'a> {
     /// number into the biased pointer base, with a zero-based, full-range
     /// BVH descriptor (matching RADV). A node outside what the card holds, or
     /// past what the title's descriptor spans (`last`), is given a pointer of
-    /// kind 7, which returns no child.
-    fn bvh_hardware(&mut self, number: V, last: V, kind: V, sort: bool, ray: &Ray) -> [V; 4] {
+    /// kind 7, which returns no child; so is a lane that does not run
+    /// (`lanes`, when the test is not under a branch).
+    fn bvh_hardware(
+        &mut self,
+        number: V,
+        last: V,
+        kind: V,
+        sort: bool,
+        ray: &Ray,
+        lanes: Option<V>,
+    ) -> [V; 4] {
         use crate::emit::USER_MEMORY_CARD;
         let card: [V; 4] =
             std::array::from_fn(|k| self.host_word(RootType::Other(USER_MEMORY_CARD), 0, k as u32));
@@ -551,7 +570,10 @@ impl<'a> Lower<'a> {
         let end = self.s.m.bin(c, Bin::Add, number, tail);
         let on_card = card_contains(&mut self.s, c, [card[2], card[3]], number, end);
         let spanned = self.s.m.cmp(c, pred::IULE, end, last);
-        let there = self.s.m.bin(c, Bin::And, on_card, spanned);
+        let mut there = self.s.m.bin(c, Bin::And, on_card, spanned);
+        if let Some(lanes) = lanes {
+            there = self.s.m.bin(c, Bin::And, there, lanes);
+        }
         let triangle_limit = self.s.m.i32(4);
         let triangle = self.s.m.cmp(c, pred::IULT, kind, triangle_limit);
         let pointer = card_pointer(&mut self.s, c, [card[0], card[1]], number, kind);

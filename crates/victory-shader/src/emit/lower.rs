@@ -2082,7 +2082,18 @@ pub fn set_host_bvh(on: bool) {
 /// Whether the node test is translated to the card's own instruction
 /// ([`set_host_bvh`]).
 pub fn host_bvh() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HOST_BVH_HERE.get() {
+        return on;
+    }
     HOST_BVH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_bvh`], for its thread only.
+    pub(super) static HOST_BVH_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 static CARD_READS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

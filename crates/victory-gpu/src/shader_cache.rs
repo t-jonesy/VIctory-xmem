@@ -139,6 +139,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::uniform_memory() {
             bytes.extend_from_slice(b"uniform memory\0");
         }
+        // The walkers' code switches (`VICTORY_BVH_NO_GATE` and the others of
+        // `walk_codegen`): only when one is on, likewise.
+        let walk = victory_shader::emit::walk_codegen();
+        if walk != 0 {
+            bytes.extend_from_slice(b"walk codegen\0");
+            bytes.extend_from_slice(&walk.to_le_bytes());
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         if victory_shader::emit::uniform_guest_loads() {
