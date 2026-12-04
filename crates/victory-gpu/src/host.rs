@@ -350,15 +350,20 @@ fn sweep_steps(all: bool) {
     static LAST: [std::sync::atomic::AtomicU64; STEPS] =
         [const { std::sync::atomic::AtomicU64::new(0) }; STEPS];
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let spaced = 1000 / STEPS as u64;
+    // A look at the textures for the card's memory spread over looks
+    // (`VICTORY_SWEEP_LAP=1`, `resource::lap_open`) goes on at every other
+    // turn until it is done (upstream af41742).
+    if !all && sweep_lap_turn(now, NAMES[STEPS - 1]) {
+        return;
+    }
     for _ in 0..STEPS {
         let step = NEXT.load(Ordering::Relaxed) % STEPS;
         let last = LAST[step].load(Ordering::Relaxed);
         // Each step once a second, and (unless `all`) one step per a fifth
         // of a second, so that two never fall on one submission.
-        if now < last + 1000 || (!all && now < STEP_AT.load(Ordering::Relaxed) + spaced) {
+        if now < last + 1000 || (!all && now < SWEEP_STEP_AT.load(Ordering::Relaxed) + spaced) {
             return;
         }
         if LAST[step]
@@ -368,7 +373,7 @@ fn sweep_steps(all: bool) {
             return;
         }
         NEXT.store(step + 1, Ordering::Relaxed);
-        STEP_AT.store(now, Ordering::Relaxed);
+        SWEEP_STEP_AT.store(now, Ordering::Relaxed);
         let began = crate::clock::Instant::now();
         let _span = crate::timeline::span(NAMES[step]);
         match step {
@@ -388,6 +393,31 @@ fn sweep_steps(all: bool) {
             return;
         }
     }
+}
+
+/// When the last of the sweep's steps ran ([`sweep_steps`], [`sweep_lap_turn`]).
+static SWEEP_STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The next look of a lap of the textures' look left half done
+/// (`VICTORY_SWEEP_LAP=1`, [`crate::resource::lap_open`]): at every other of
+/// the sweep's turns, a fifth of a second apart, so a lap of some 60,000
+/// textures in looks of 4 ms takes about a second and a half (upstream
+/// af41742, whose gather here lets the sweep's members go before a
+/// texture's own lock: see `resource::gather_lap`). True if it ran.
+fn sweep_lap_turn(now: u64, name: &'static str) -> bool {
+    static LAP_TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !crate::resource::lap_open()
+        || now < SWEEP_STEP_AT.load(Ordering::Relaxed) + 1000 / 5
+        || LAP_TURN.fetch_xor(true, Ordering::Relaxed)
+    {
+        return false;
+    }
+    SWEEP_STEP_AT.store(now, Ordering::Relaxed);
+    let began = crate::clock::Instant::now();
+    let _span = crate::timeline::span(name);
+    crate::resource::let_go_idle();
+    sweep_step_timed(name, began.elapsed());
+    true
 }
 
 /// A sweep step of 5 ms or more gets a line (at most 1,000 of them), to
@@ -5086,6 +5116,11 @@ impl Host {
             // (upstream #355), drained or not.
             sweep_steps(true);
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if !sweep_drains() {
+            // At an interval without a drain: a lap of the textures' look
+            // (`VICTORY_SWEEP_LAP=1`) goes on behind flights between the
+            // sweeps, as the sweep itself runs there.
+            sweep_lap_turn(now_ms(), "sweep: host copies of textures");
         }
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
