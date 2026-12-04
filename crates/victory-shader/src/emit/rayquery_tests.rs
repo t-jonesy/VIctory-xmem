@@ -106,6 +106,36 @@ fn with_hw_rt_lift_0_the_program_keeps_the_software_walk() {
     }
 }
 
+/// The host's live "lift off" (`with_hw_rt_lift(false, ..)`): the same
+/// software walk as `VICTORY_HW_RT_LIFT=0`, on this thread only, and the
+/// choice goes back after it.
+#[test]
+fn with_hw_rt_lift_false_for_a_thread_the_program_keeps_the_software_walk() {
+    for wide in [true, false] {
+        let words = program(wide, WHOLE);
+        let walk = {
+            let _g = HwRt::on(false);
+            lowered(&words).0
+        };
+        let _g = HwRt::on(true);
+        let (unlifted, rq) = super::with_hw_rt_lift(false, || {
+            assert!(!super::hw_rt_lift());
+            lowered(&words)
+        });
+        assert_eq!(rq.lifted, [0, 0], "wide={wide}: nothing lifted");
+        assert!(rq.tlas_srvs.is_empty(), "wide={wide}: no structure bound");
+        assert_eq!(unlifted, walk, "wide={wide}: the software walk");
+        assert!(super::hw_rt_lift(), "the thread's choice goes back");
+    }
+    // Nested, and only on the thread that asked.
+    super::with_hw_rt_lift(false, || {
+        super::with_hw_rt_lift(true, || assert!(super::hw_rt_lift()));
+        assert!(!super::hw_rt_lift());
+        std::thread::spawn(|| assert!(super::hw_rt_lift())).join().unwrap();
+    });
+    assert!(super::hw_rt_lift());
+}
+
 #[test]
 fn a_node_test_of_the_32_bit_form_alone_is_not_lifted_either() {
     let words = program(false, WHOLE);

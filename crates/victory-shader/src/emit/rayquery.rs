@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::{Attr, Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, flags, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -697,6 +697,20 @@ fn primary_write(inst: &Inst) -> Option<Value> {
     }
 }
 
+/// What makes value `v` (for the `HWRT-LIFT` line): the instruction, its
+/// offset and block, or the PHI's block, or "input" for a value no
+/// instruction of the program makes.
+fn value_source(ir: &IrIndex<'_>, p: &Program, v: Value) -> String {
+    if let Some(&(b, i)) = ir.def_inst.get(&v) {
+        let inst = &p.blocks[b].insts[i];
+        return format!("v{} {} @{:#x} B{b}", v.0, inst.name(), inst.machine.offset);
+    }
+    if let Some(&(b, _)) = ir.def_phi.get(&v) {
+        return format!("v{} phi B{b}", v.0);
+    }
+    format!("v{} input", v.0)
+}
+
 // ---------------------------------------------------------------------------
 // Main Analysis Entry Point
 // ---------------------------------------------------------------------------
@@ -1055,8 +1069,22 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         };
 
         if why {
+            // (With what the TMin, the ray flags given whole to
+            // `TraceRayInline` and the instance mask were taken from: the
+            // instruction that makes each value, review 1204 S3-S5.)
+            let src = |v: Value| value_source(&ir, parts.p, v);
+            let tmin = match query.tmin {
+                TMin::Zero => "Zero".to_owned(),
+                TMin::Value(v) => format!("Value({})", src(v)),
+            };
+            let dyn_flags = query.dyn_ray_flags.map_or_else(|| "none".to_owned(), src);
+            let mask_src = match query.instance_mask {
+                InstanceMask::Const(m) => format!("Const({m:#x})"),
+                InstanceMask::Value(v) => format!("Value({})", src(v)),
+                InstanceMask::ValueShr24(v) => format!("ValueShr24({})", src(v)),
+            };
             eprintln!(
-                "HWRT-LIFT {tag} Q{qidx}: header=B{} latch=B{} exit=B{} tlas={:?} flags={:#x} mask={:?} active={} cb={} live_outs={} attrs={} dead={}",
+                "HWRT-LIFT {tag} Q{qidx}: header=B{} latch=B{} exit=B{} tlas={:?} flags={:#x} mask={:?} active={} cb={} live_outs={} attrs={} dead={} tmin={tmin} dyn_ray_flags={dyn_flags} mask_src={mask_src}",
                 query.header,
                 query.latch,
                 query.exit,
@@ -7355,6 +7383,45 @@ fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>)
 // ---------------------------------------------------------------------------
 
 impl<'a> Lower<'a> {
+    /// `VICTORY_HW_RT_FLAGS_PROBE=1`: the ray flags `flags_v` this query gives
+    /// `TraceRayInline` (a value) are noted at the program's place of the
+    /// probe at `SLOT_RT_FLAGS`: the wave's OR and AND of its lanes', the
+    /// wave counted, and counted again when a lane's has a bit above
+    /// `0x3FF`. From the first lane of the wave alone (four atomics a wave),
+    /// in a block of its own; `self.cur` goes on after it.
+    fn probe_ray_flags(&mut self, flags_v: V) {
+        use super::super::shader::{RT_FLAGS_WORDS, SLOT_RT_FLAGS};
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k_and = self.s.m.i8(0);
+        let k_or = self.s.m.i8(1);
+        let or = self.s.op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[flags_v, k_or]);
+        let and = self.s.op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[flags_v, k_and]);
+        let i1 = self.s.t.i1;
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1, 110, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let note = self.s.m.new_block();
+        let after = self.s.m.new_block();
+        self.s.m.terminate(c, Term::CondBr(first, note, after));
+        let storage = self.s.root_uav_handle(SLOT_RT_FLAGS);
+        let base = 4 * RT_FLAGS_WORDS * super::super::flags_slot();
+        let high_mask = self.s.m.i32(!0x3FFu32);
+        let high = self.s.m.bin(note, Bin::And, or, high_mask);
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let any_high = self.s.m.cmp(note, pred::NE, high, zero);
+        let high_count = self.s.m.select(note, any_high, one, zero);
+        let undef = self.s.m.undef(i32t);
+        // DXIL atomic operations: Add 0, And 1, Or 2.
+        for (word, op, value) in [(0u32, 2u32, or), (1, 1, and), (2, 0, one), (3, 0, high_count)] {
+            let op = self.s.m.i32(op);
+            let byte = self.s.m.i32(base + 4 * word);
+            self.s.op(note, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[storage, op, byte, undef, undef, value]);
+        }
+        self.s.m.terminate(note, Term::Br(after));
+        self.cur = after;
+    }
+
     /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`.
     pub(super) fn emit_ray_query(&mut self, header_block: usize) -> Result<(), Stop> {
         let qidx = self.rq.by_header[&header_block];
@@ -7508,13 +7575,17 @@ impl<'a> Lower<'a> {
             None
         };
 
-        let trace_c = self.cur;
-
         // 4. Emit `dx.op.rayQuery_TraceRayInline`!
         let dyn_flags = match q.dyn_ray_flags {
             Some(df) => self.i32_of(df).map_err(fail)?,
             None => self.s.m.i32(0),
         };
+        // (`VICTORY_HW_RT_FLAGS_PROBE=1`: ray flags that are a value are
+        // noted, a wave at a time, review 1204 S3.)
+        if q.dyn_ray_flags.is_some() && super::super::hw_rt_flags_probe() {
+            self.probe_ray_flags(dyn_flags);
+        }
+        let trace_c = self.cur;
         self.s.ray_query_trace_inline(
             trace_c,
             rq,

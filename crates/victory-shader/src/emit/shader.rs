@@ -80,6 +80,26 @@ pub const SLOT_FAULTS: u8 = 253;
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
+/// Root UAV `u<n>` in [`ROOT_CBV_SPACE`] of the ray-flags probe
+/// (`VICTORY_HW_RT_FLAGS_PROBE=1`, [`super::hw_rt_flags_probe`]): a lifted
+/// query whose ray flags are a value notes them there, a wave at a time,
+/// [`RT_FLAGS_WORDS`] dwords for each of [`RT_FLAGS_SLOTS`] programs.
+pub const SLOT_RT_FLAGS: u8 = 242;
+/// Programs the ray-flags probe tells apart ([`SLOT_RT_FLAGS`]): a program's
+/// place is [`rt_flags_slot`] of its container.
+pub const RT_FLAGS_SLOTS: u32 = 64;
+/// Dwords of a program's place in the ray-flags probe: the OR of every
+/// flags word its waves gave, their AND (the host sets it to all ones),
+/// waves, and waves one of whose lanes gave a bit above `0x3FF` (no
+/// `RAY_FLAG_*` of D3D12 is there).
+pub const RT_FLAGS_WORDS: u32 = 4;
+
+/// A program's place in the ray-flags probe: the first byte of its
+/// container's BLAKE3, modulo [`RT_FLAGS_SLOTS`] (the host computes the
+/// same to name it).
+pub fn rt_flags_slot(container: &[u8]) -> u32 {
+    u32::from(blake3::hash(container).as_bytes()[0]) % RT_FLAGS_SLOTS
+}
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address

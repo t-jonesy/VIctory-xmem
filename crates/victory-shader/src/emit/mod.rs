@@ -146,7 +146,7 @@ pub use shader::{
     RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
-    SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_RT_FLAGS, RT_FLAGS_SLOTS, RT_FLAGS_WORDS, rt_flags_slot,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
     USER_MEMORY_CARD, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
@@ -242,8 +242,60 @@ pub fn hw_rt_lift() -> bool {
     if let Some(on) = TEST_HW_RT_LIFT.get() {
         return on;
     }
+    if let Some(on) = LIFT_HERE.get() {
+        return on;
+    }
+    hw_rt_lift_asked()
+}
+
+/// [`hw_rt_lift`] as the environment has it, whatever this thread's
+/// [`with_hw_rt_lift`] says.
+pub fn hw_rt_lift_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !crate::envs::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+thread_local! {
+    /// [`with_hw_rt_lift`]'s choice for this thread.
+    static LIFT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` (a translation, and the cache key it is filed under) with
+/// [`hw_rt_lift`] as `lift` on this thread: the host's live "lift off"
+/// (`victory-gpu`'s `VICTORY_LIVE` key `hw_rt_lift=0`) translates a lifted
+/// program again on the software walk, as `VICTORY_HW_RT_LIFT=0` would.
+/// The translator runs on the calling thread only.
+pub fn with_hw_rt_lift<R>(lift: bool, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<bool>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LIFT_HERE.set(self.0);
+        }
+    }
+    let _back = Back(LIFT_HERE.replace(Some(lift)));
+    f()
+}
+
+/// `VICTORY_HW_RT_FLAGS_PROBE=1` (off by default; with [`hw_rt`]): a lifted
+/// query whose ray flags are a value (not a constant) notes them in the
+/// probe at [`SLOT_RT_FLAGS`] before its `TraceRayInline`, from the first
+/// lane of each wave (the wave's OR and AND of them, a count, and a count
+/// of waves with a bit above `0x3FF`), which the host reads each frame
+/// (review 1204, S3). Part of the translation: the shader cache keys on it.
+pub fn hw_rt_flags_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hw_rt() && crate::envs::var_os("VICTORY_HW_RT_FLAGS_PROBE").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The place in the ray-flags probe of the container this thread is
+    /// translating ([`rt_flags_slot`]).
+    static FLAGS_SLOT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`FLAGS_SLOT`] of the container this thread translates now.
+pub(crate) fn flags_slot() -> u32 {
+    FLAGS_SLOT.get()
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].
@@ -608,6 +660,9 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
 }
 
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    if hw_rt_flags_probe() {
+        FLAGS_SLOT.set(rt_flags_slot(container));
+    }
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
