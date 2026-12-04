@@ -1881,12 +1881,15 @@ pub(crate) fn room_lately() -> bool {
 const ROOM_PERCENT: u64 = 86;
 
 /// The card's memory in use, less the free space of texture blocks, under
-/// which [`room`] lets new textures be made: `VICTORY_TEXTURE_ROOM_PERCENT`
+/// which [`room`] lets new textures be made: the live control
+/// `texture_room_percent` while set, else `VICTORY_TEXTURE_ROOM_PERCENT`
 /// (50 to 97), else [`ROOM_PERCENT`].
 #[cfg(windows)]
 pub(crate) fn room_percent() -> u64 {
     static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_PERCENT", ROOM_PERCENT))
+    let launched =
+        || *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_PERCENT", ROOM_PERCENT));
+    live_percent(crate::live::TEXTURE_ROOM_PERCENT.get()).unwrap_or_else(launched)
 }
 
 /// The card's memory in use, all of it, under which [`room`] lets new
@@ -1895,9 +1898,18 @@ pub(crate) fn room_percent() -> u64 {
 /// fit to the PC's memory, which the card then reads over the bus. Raised,
 /// fewer textures wait; too high, frames stall at random.
 #[cfg(windows)]
+/// The live control `texture_room_cap_percent` overrides it while set.
 pub(crate) fn room_cap_percent() -> u64 {
     static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_CAP_PERCENT", 92))
+    let launched = || *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_CAP_PERCENT", 92));
+    live_percent(crate::live::TEXTURE_ROOM_CAP_PERCENT.get()).unwrap_or_else(launched)
+}
+
+/// A room line the live controls give (`crate::live`), held to the
+/// environment's range, 50 to 97.
+#[cfg(windows)]
+fn live_percent(given: Option<i64>) -> Option<u64> {
+    given.map(|percent| percent.clamp(50, 97) as u64)
 }
 
 #[cfg(windows)]

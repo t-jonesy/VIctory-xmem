@@ -381,10 +381,38 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
-fn neutral() -> Option<&'static ID3D12Resource> {
-    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
+/// The resources of the neutral textures ([`neutral`]): 2D, 2D of six
+/// slices (cubes), 1D and 3D, each 1 texel (a slice) across.
+const NEUTRAL_SHAPES: [(D3D12_RESOURCE_DIMENSION, u16); 4] = [
+    (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1),
+    (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6),
+    (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
+    (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1),
+];
+
+/// The colours of the neutral textures (RGBA8): grey (2D textures and
+/// arrays: a flat normal, half a mask), white (other dimensions: a tint or
+/// palette of 1.0), and with `VICTORY_SLOT_DEBUG_COLORS` magenta (a stand-in
+/// while an upload waits) and cyan (a slot not made yet).
+const GREY: usize = 0;
+const WHITE: usize = 1;
+const MAGENTA: usize = 2;
+const CYAN: usize = 3;
+const NEUTRAL_COLOURS: [[u8; 4]; 4] = [
+    [0x80, 0x80, 0x80, 0x80],
+    [0xff, 0xff, 0xff, 0xff],
+    [0xff, 0x00, 0xff, 0xff],
+    [0x00, 0xff, 0xff, 0xff],
+];
+
+/// A 1x1 texture of shape `shape` ([`NEUTRAL_SHAPES`]) and colour `colour`
+/// ([`NEUTRAL_COLOURS`]), in the place of one that is not there yet.
+fn neutral(shape: usize, colour: usize) -> Option<&'static ID3D12Resource> {
+    static TEXTURES: [[std::sync::OnceLock<Option<ID3D12Resource>>; 4]; 4] =
+        [const { [const { std::sync::OnceLock::new() }; 4] }; 4];
+    let &(dimension, slices) = NEUTRAL_SHAPES.get(shape)?;
+    let texel = *NEUTRAL_COLOURS.get(colour)?;
+    TEXTURES[colour][shape]
         .get_or_init(|| {
             let host = host()?;
             let device = &host.device;
@@ -392,7 +420,9 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                for at in (0..256).step_by(4) {
+                    std::ptr::copy_nonoverlapping(texel.as_ptr(), data.add(at), 4);
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -402,10 +432,10 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                         },
                         D3D12_HEAP_FLAG_NONE,
                         &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Dimension: dimension,
                             Width: 1,
                             Height: 1,
-                            DepthOrArraySize: 1,
+                            DepthOrArraySize: slices,
                             MipLevels: 1,
                             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                             SampleDesc: DXGI_SAMPLE_DESC {
@@ -432,13 +462,6 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 let list: ID3D12GraphicsCommandList = device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
                     .ok()?;
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&made),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: 0,
-                    },
-                };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -449,14 +472,24 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                         RowPitch: 256,
                     },
                 };
-                let source = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&from),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: footprint,
-                    },
-                };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                // (Each slice from the same grey texel.)
+                for slice in 0..u32::from(slices) {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&made),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: slice,
+                        },
+                    };
+                    let source = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&from),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: footprint,
+                        },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                }
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
@@ -471,46 +504,154 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
-/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
-/// view is a 2D texture's or an array's; else a null one of its kind.
-fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    const TEXTURE2D: u32 = 4;
-    const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
-    };
-    let desc = match dimension {
-        TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+/// The colour of the neutral texture of a view of the title's dimension
+/// `dimension`: grey for 2D textures and arrays (as before), white (1.0, the
+/// neutral of a tint or palette a material multiplies by) for the others.
+fn neutral_colour(dimension: u32) -> usize {
+    if matches!(dimension, 4 | 5) {
+        GREY
+    } else {
+        WHITE
+    }
+}
+
+/// The neutral texture ([`NEUTRAL_SHAPES`]) and view of a slot whose view
+/// is of the title's view dimension `dimension`: 2D textures and arrays
+/// always; with `every`, 1D textures and arrays, 3D textures, cubes and
+/// cube arrays too. `None`: a null view (multisampled, a buffer, unknown).
+fn neutral_view(dimension: u32, every: bool) -> Option<(usize, D3D12_SHADER_RESOURCE_VIEW_DESC)> {
+    let (shape, view_dimension, anonymous) = match dimension {
+        4 => (
+            0,
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2D: D3D12_TEX2D_SRV {
                     MipLevels: 1,
                     ..Default::default()
                 },
             },
-        },
-        TEXTURE2D_ARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+        ),
+        5 => (
+            0,
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
                     MipLevels: 1,
                     ArraySize: 1,
                     ..Default::default()
                 },
             },
-        },
-        _ => {
-            null_for(view, at);
-            return None;
-        }
+        ),
+        _ if !every => return None,
+        2 => (
+            2,
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        3 => (
+            2,
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        8 => (
+            3,
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        9 => (
+            1,
+            D3D12_SRV_DIMENSION_TEXTURECUBE,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        10 => (
+            1,
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MipLevels: 1,
+                    NumCubes: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        _ => return None,
     };
-    let (Some(texture), Some(host)) = (neutral(), host()) else {
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: view_dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: anonymous,
+    };
+    Some((shape, desc))
+}
+
+/// Makes the descriptor of the neutral texture for a slot of `view` at
+/// `at`, if the view is a 2D texture's or an array's (with
+/// [`slot_keep_old`] on or [`slot_debug_colors`], of any dimension but
+/// multisampled ones); else a null one of its kind. Grey for 2D textures and
+/// arrays, white for the others; magenta with [`slot_debug_colors`].
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let debug = slot_debug_colors();
+    neutral_shaped(
+        view,
+        at,
+        slot_keep_old() != 0 || debug,
+        debug.then_some(MAGENTA),
+    )
+}
+
+/// A slot of `view` at `at` that is not made (yet): a null view of its
+/// kind, or with [`slot_debug_colors`] the cyan texture of a texture view's
+/// dimension.
+fn unmade_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if slot_debug_colors() && is_texture_view(view) {
+        return neutral_shaped(view, at, true, Some(CYAN));
+    }
+    null_for(view, at);
+    None
+}
+
+/// [`neutral_for`], of every dimension or not, of colour `colour`
+/// ([`NEUTRAL_COLOURS`]; `None`: grey for 2D textures and arrays, white for
+/// the others).
+fn neutral_shaped(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    every: bool,
+    colour: Option<usize>,
+) -> Option<ID3D12Resource> {
+    let dimension = match view {
+        View::Shader(_, Some(desc)) => desc[1],
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        _ => 0,
+    };
+    let Some((shape, desc)) = neutral_view(dimension, every) else {
+        null_for(view, at);
+        return None;
+    };
+    let colour = colour.unwrap_or(neutral_colour(dimension));
+    let (Some(texture), Some(host)) = (neutral(shape, colour), host()) else {
         null_for(view, at);
         return None;
     };
@@ -3205,6 +3346,21 @@ impl HostHeap {
         }
     }
 
+    /// [`meanwhile`] of a slot that shows record `shown` (0: nothing) and is
+    /// written with `view`, under the switch in force now.
+    fn meanwhile(&self, shown: u64, view: &View) -> Meanwhile {
+        let old = (shown != 0)
+            .then(|| view_at(shown as u32, (shown >> 32) as u32))
+            .flatten();
+        let keep_old = slot_keep_old();
+        meanwhile(
+            shown,
+            old.map(|old| kin_for(&old, view, kin(&old, view), keep_old)),
+            keep_old,
+            crate::resource::room_lately,
+        )
+    }
+
     /// What slot `index` shows until the texture the record at `handle` views
     /// is shown. False: it shows it, or there is none.
     fn show_later(&self, index: u32, handle: u64) -> bool {
@@ -3224,12 +3380,8 @@ impl HostHeap {
             }
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
-            let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => kin.kept(KEEP_SHOWN),
-            });
-            if shown == 0 || !kept {
+            let what = self.meanwhile(shown, &view);
+            if let Meanwhile::Stand(_) = what {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
@@ -3238,7 +3390,10 @@ impl HostHeap {
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
+                note_meanwhile(what, Path::Pass, kept.is_none());
                 self.keep(index, kept);
+            } else {
+                note_meanwhile(what, Path::Pass, false);
             }
             stale
         };
@@ -3296,6 +3451,7 @@ impl HostHeap {
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        meanwhile_line();
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3379,6 +3535,7 @@ impl HostHeap {
                 );
                 if let Some(since) = f.late {
                     let frames = crate::frame::current().saturating_sub(since);
+                    note_waited(frames);
                     let n = LATE[0].fetch_add(1, Relaxed) + 1;
                     let all = LATE[1].fetch_add(frames, Relaxed) + frames;
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
@@ -4108,10 +4265,30 @@ impl HostHeap {
             return;
         }
         let _made = self.made.lock(index);
+        let was = self.made.get(index).unwrap_or(0);
         self.quick_is(index, 0);
         self.made.set(index, 0);
         self.make_null(index);
+        self.unmade_look(index, was);
         let _ = self.note_buffer(index, None, false);
+    }
+
+    /// With [`slot_debug_colors`]: slot `index`, made null a moment ago,
+    /// which showed record `was`, shows the cyan texture of that view's
+    /// dimension if it was a texture's. Under its lock ([`Made`]).
+    fn unmade_look(&self, index: u32, was: u64) {
+        if was == 0 || self.sampler || !slot_debug_colors() {
+            return;
+        }
+        let Some(view) = view_at(was as u32, (was >> 32) as u32) else {
+            return;
+        };
+        if is_texture_view(&view)
+            && let Some(cyan) = unmade_for(&view, self.at(index))
+        {
+            self.put(index);
+            self.keep(index, Some(cyan));
+        }
     }
 
     pub(crate) fn rests(&self, index: u32) -> bool {
@@ -4139,10 +4316,10 @@ impl HostHeap {
         let (Some(old), Some(new)) = (view(shown), view(key)) else {
             return false;
         };
-        let kin = kin(&old, &new);
-        if !is_texture_view(&old)
-            || !(kin == Kin::Same || kin.kept(KEEP_SHOWN))
-        {
+        let keep_old = slot_keep_old();
+        let kin = kin_for(&old, &new, kin(&old, &new), keep_old);
+        let what = meanwhile(shown, Some(kin), keep_old, crate::resource::room_lately);
+        if !is_texture_view(&old) || !matches!(what, Meanwhile::Old(_)) {
             return false;
         }
         let _made = self.made.lock(to);
@@ -4416,6 +4593,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
+                self.unmade_look(index, shown);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -4460,9 +4638,17 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = kin.kept(KEEP_SHOWN);
+                    let keep_old = slot_keep_old();
+                    let what = meanwhile(
+                        shown,
+                        Some(kin_for(&old, &view, kin, keep_old)),
+                        keep_old,
+                        crate::resource::room_lately,
+                    );
+                    let kept = matches!(what, Meanwhile::Old(_));
                     rewritten(kin, kept);
                     if kept {
+                        note_meanwhile(what, Path::Waiting, false);
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
@@ -4490,12 +4676,8 @@ impl HostHeap {
                     self.unmake_stale(index, stale);
                     return Some(view);
                 }
-                let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => kin.kept(KEEP_SHOWN),
-                });
-                if shown == 0 || !kept {
+                let what = self.meanwhile(shown, &view);
+                if let Meanwhile::Stand(_) = what {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
@@ -4503,7 +4685,10 @@ impl HostHeap {
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
+                    note_meanwhile(what, Path::Draw, kept.is_none());
                     self.keep(index, kept);
+                } else {
+                    note_meanwhile(what, Path::Draw, false);
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip {
@@ -4527,8 +4712,25 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            // A shader view of a texture object with no host copy yet: until
+            // it has one, null (zeros: black), or with `slot_keep_old` the
+            // neutral texture of its dimension, as a slot whose upload waits.
+            let waits = later && waiting.is_some() && !self.sampler && is_texture_view(&view);
             let kept = if later {
-                None
+                if waits {
+                    let what = self.meanwhile(shown, &view);
+                    let neutral = if slot_debug_colors() {
+                        unmade_for(&view, self.at(index))
+                    } else if slot_keep_old() != 0 {
+                        neutral_for(&view, self.at(index))
+                    } else {
+                        None
+                    };
+                    note_meanwhile(what, Path::Waiting, neutral.is_none());
+                    neutral.map(Some)
+                } else {
+                    None
+                }
             } else {
                 make_descriptor(&view, self.at(index), self.twin(index), true)
             };
@@ -5925,7 +6127,11 @@ fn unmade_shader_texture(
                 "placed shader texture view at address 0 (no memory yet): resource {resource:?}, view {desc:?}"
             );
         }
-        return neutral_for(view, at).map(Some);
+        return if slot_debug_colors() {
+            unmade_for(view, at).map(Some)
+        } else {
+            neutral_for(view, at).map(Some)
+        };
     }
     static SAID: Mutex<std::collections::BTreeSet<u64>> =
         Mutex::new(std::collections::BTreeSet::new());
@@ -6052,11 +6258,241 @@ fn kin(old: &View, new: &View) -> Kin {
     }
 }
 
+/// The kind of number a shader reads through a view of the title's format
+/// `format`: 0 floats (normalized ones too), 1 unsigned integers, 2 signed.
+fn read_as(format: u32) -> u8 {
+    match crate::resource::pc_format(format) {
+        3 | 7 | 12 | 17 | 20 | 22 | 25 | 30 | 36 | 42 | 45 | 47 | 50 | 57 | 62 => 1,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => 2,
+        _ => 0,
+    }
+}
+
+/// Whether shaders read the texture views `old` and `new` as the same kind
+/// of number ([`read_as`]); not known: alike.
+fn reads_alike(old: &View, new: &View) -> bool {
+    let format = |view: &View| match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => Some(desc[0]),
+        View::Shader(_, Some(desc)) => Some(desc[0]),
+        _ => None,
+    };
+    match (format(old), format(new)) {
+        (Some(a), Some(b)) => read_as(a) == read_as(b),
+        _ => true,
+    }
+}
+
+/// [`kin`] `kin` of `old` and `new` as [`meanwhile`] goes by under
+/// [`slot_keep_old`] `keep_old`: with it on, a view read as another kind of
+/// number than the new one ([`reads_alike`]) stands for nothing (an
+/// unsigned texture read as floats can give NaNs, which the title's history
+/// passes keep).
+fn kin_for(old: &View, new: &View, kin: Kin, keep_old: u8) -> Kin {
+    if keep_old != 0 && kin != Kin::Same && !reads_alike(old, new) {
+        Kin::None
+    } else {
+        kin
+    }
+}
+
 /// Which texture a slot that is written with a view of another goes on
 /// showing until the new one is made and its upload has run: 1: one of the
 /// same kind in another place or size (2 would be any of the same dimension;
 /// with 0 it reads as zeros, then as the neutral texture).
 const KEEP_SHOWN: u8 = 1;
+
+/// What a slot that shows a texture goes on showing while the upload of a
+/// new one it was written with waits (`VICTORY_SLOT_KEEP_OLD`, the live
+/// control `slot_keep_old` while set):
+///
+/// - 0: as before: its old view if the new one is of the same texture, or,
+///   while the card has room (`crate::resource::room_lately`), of one of its
+///   kind (moved, or another size); else the neutral texture (2D textures
+///   and arrays) or a null view (zeros, black: other dimensions). At 94 % of
+///   the budget no slot kept its old view: 76,532 of 135,000 slots shown
+///   after their upload read grey or black meanwhile (trace3c), and whole
+///   objects went dark for a frame as the camera turned (n98).
+/// - 1 (the default): its old view whatever the card's room, of any texture
+///   of the same dimension (its host copy stays the slot's until the new
+///   one's upload has run: two copies for a frame or two); a stand-in only
+///   for a slot that showed nothing, whose old view is not known any more, or
+///   of another dimension. A stand-in is the neutral grey of every
+///   dimension but multisampled ones.
+/// - 2: as 1, but not of another texture that is not of its kind (a frame
+///   or two of a stand-in rather than of another material).
+pub(crate) fn slot_keep_old() -> u8 {
+    static LAUNCHED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let launched = || {
+        *LAUNCHED.get_or_init(|| {
+            keep_old_from(
+                std::env::var("VICTORY_SLOT_KEEP_OLD")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<i64>().ok()),
+            )
+        })
+    };
+    crate::live::SLOT_KEEP_OLD
+        .get()
+        .map_or_else(launched, |v| keep_old_from(Some(v)))
+}
+
+/// `VICTORY_SLOT_DEBUG_COLORS=1` (the live control `slot_debug_colors`
+/// while set; off by default): stand-ins while an upload waits are magenta,
+/// slots not made yet (put to rest, their record gone, waiting for a texture
+/// object's host copy, placed at address 0) cyan, of every dimension but
+/// multisampled ones. In a capture, black left is a stale null (a slot made
+/// null as its memory went or a newer view clashed) or an upload of zeros.
+pub(crate) fn slot_debug_colors() -> bool {
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::SLOT_DEBUG_COLORS.on(|| {
+        *LAUNCHED.get_or_init(|| {
+            std::env::var("VICTORY_SLOT_DEBUG_COLORS").is_ok_and(|v| v.trim() == "1")
+        })
+    })
+}
+
+/// [`slot_keep_old`] of a value given: 1 when none, else 0 to 2.
+fn keep_old_from(given: Option<i64>) -> u8 {
+    given.map_or(1, |v| v.clamp(0, 2) as u8)
+}
+
+/// What a slot written with a view of another texture shows until the new
+/// one's upload has run ([`meanwhile`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meanwhile {
+    /// What it shows (its host copy): true where the rule before
+    /// [`slot_keep_old`] would have given it a stand-in.
+    Old(bool),
+    /// A stand-in, and why.
+    Stand(Why),
+}
+
+/// Why a slot shows a stand-in until its texture's upload has run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// It showed nothing.
+    New = 0,
+    /// What it showed is not known any more (the title let its resource
+    /// go).
+    Gone = 1,
+    /// What it showed is of another dimension ([`Kin::None`]).
+    Shape = 2,
+    /// The rule in force keeps it not: [`slot_keep_old`] 0 with the card out
+    /// of room, or another texture not of its kind.
+    Rule = 3,
+}
+
+/// What a slot that shows `shown` (0: nothing), whose view is of [`Kin`]
+/// `kin` to the new one (`None`: not known), shows meanwhile under
+/// [`slot_keep_old`] `keep_old`; `room` is asked only for the rule of 0, and
+/// to tell what that would have done.
+fn meanwhile(shown: u64, kin: Option<Kin>, keep_old: u8, room: impl FnOnce() -> bool) -> Meanwhile {
+    if shown == 0 {
+        return Meanwhile::Stand(Why::New);
+    }
+    let Some(kin) = kin else {
+        return Meanwhile::Stand(Why::Gone);
+    };
+    let before = kin == Kin::Same || kin.kept(KEEP_SHOWN) && room();
+    let kept = match keep_old {
+        0 => before,
+        1 => kin != Kin::None,
+        _ => kin.kept(KEEP_SHOWN),
+    };
+    match (kept, kin) {
+        (true, _) => Meanwhile::Old(!before),
+        (false, Kin::None) => Meanwhile::Stand(Why::Shape),
+        (false, _) => Meanwhile::Stand(Why::Rule),
+    }
+}
+
+/// Where a slot was given a stand-in or kept its old view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    /// The texture pass, the upload asked for ([`HostHeap::texture_slot_show_after`]).
+    Pass = 0,
+    /// A draw or a pass made a texture new to lists that may still run.
+    Draw = 1,
+    /// Written with a view of a texture object with no host copy yet.
+    Waiting = 2,
+}
+
+/// For the five-second line ([`meanwhile_line`]), since the last one:
+/// stand-ins by [`Why`] (0-3), those of them that were null (4), by
+/// [`Path`] (5-7); slots that kept their old view (8), of them those the
+/// rule before [`slot_keep_old`] would have given a stand-in (9); slots
+/// shown after their upload (10), the most frames one waited (11).
+static MEANWHILE: [std::sync::atomic::AtomicU64; 12] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+/// Counts what [`meanwhile`] gave a slot by `path`; `null`: its stand-in was
+/// a null view.
+fn note_meanwhile(what: Meanwhile, path: Path, null: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match what {
+        Meanwhile::Old(beyond) => {
+            MEANWHILE[8].fetch_add(1, Relaxed);
+            MEANWHILE[9].fetch_add(u64::from(beyond), Relaxed);
+        }
+        Meanwhile::Stand(why) => {
+            MEANWHILE[why as usize].fetch_add(1, Relaxed);
+            MEANWHILE[4].fetch_add(u64::from(null), Relaxed);
+            MEANWHILE[5 + path as usize].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// A slot was shown `frames` after its upload was asked for.
+fn note_waited(frames: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    MEANWHILE[10].fetch_add(1, Relaxed);
+    MEANWHILE[11].fetch_max(frames, Relaxed);
+}
+
+/// Every five seconds, if anything was counted: the stand-ins slots showed
+/// by why and where, the slots that kept their old view, and the longest
+/// wait ([`MEANWHILE`]). Cheap: one clock look a call.
+fn meanwhile_line() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now.saturating_sub(last) < 5000
+        || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
+        return;
+    }
+    let n: [u64; 12] = std::array::from_fn(|i| MEANWHILE[i].swap(0, Relaxed));
+    if n.iter().all(|&n| n == 0) {
+        return;
+    }
+    tracing::info!("{}", meanwhile_text(&n, slot_keep_old()));
+}
+
+/// The words of [`meanwhile_line`].
+fn meanwhile_text(n: &[u64; 12], keep_old: u8) -> String {
+    let room = format!(
+        "; room lines {}% / cap {}%",
+        crate::resource::room_percent(),
+        crate::resource::room_cap_percent()
+    );
+    format!(
+        "slot stand-ins (5 s, slot_keep_old={keep_old}): {} shown ({} new slots, {} whose old view is gone, {} of another dimension, {} refused by the rule), {} of them null; {} by the texture pass, {} by draws, {} waiting for a texture; {} slots kept their old copy ({} the old rule would not have kept); {} shown after their upload, the longest wait {} frames{room}",
+        n[0] + n[1] + n[2] + n[3],
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[5],
+        n[6],
+        n[7],
+        n[8],
+        n[9],
+        n[10],
+        n[11]
+    )
+}
 
 /// Slots that showed a texture and were written with a view of another,
 /// since the start, by [`Kin`] (moved, sized, other, none), and those of
@@ -6433,7 +6869,9 @@ mod tests {
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
     }
 
-    /// 2D textures and arrays have a neutral stand-in, others a null view.
+    /// Before `VICTORY_SLOT_KEEP_OLD`, 2D textures and arrays have a neutral
+    /// stand-in, others a null view; with it, every dimension but
+    /// multisampled ones has one.
     #[test]
     fn a_texture_not_there_yet_has_a_neutral_stand_in() {
         let Some(host) = host() else { return };
@@ -6450,12 +6888,214 @@ mod tests {
             let at = heap.GetCPUDescriptorHandleForHeapStart();
             let view =
                 |dimension| View::Shader(0, Some([98, dimension, 5768, 0, 0, 1, 0, 1, 0, 0]));
-            assert!(neutral_for(&view(4), at).is_some());
-            assert!(neutral_for(&view(5), at).is_some());
-            assert!(neutral_for(&view(9), at).is_none());
-            assert!(neutral_for(&view(8), at).is_none());
+            assert!(neutral_shaped(&view(4), at, false, None).is_some());
+            assert!(neutral_shaped(&view(5), at, false, None).is_some());
+            assert!(neutral_shaped(&view(9), at, false, None).is_none());
+            assert!(neutral_shaped(&view(8), at, false, None).is_none());
+            for dimension in [2, 3, 4, 5, 8, 9, 10] {
+                for colour in [None, Some(MAGENTA), Some(CYAN)] {
+                    assert!(
+                        neutral_shaped(&view(dimension), at, true, colour).is_some(),
+                        "dimension {dimension} {colour:?}"
+                    );
+                }
+            }
+            for dimension in [0, 1, 6, 7, 11] {
+                assert!(
+                    neutral_shaped(&view(dimension), at, true, Some(CYAN)).is_none(),
+                    "dimension {dimension}"
+                );
+            }
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// The neutral views: 2D and arrays always, the other dimensions only
+    /// with every shape, each on a resource of its own shape.
+    #[test]
+    fn neutral_views_match_their_resources() {
+        let shape = |dimension, every| {
+            neutral_view(dimension, every).map(|(shape, d)| (shape, d.ViewDimension))
+        };
+        assert_eq!(shape(4, false), Some((0, D3D12_SRV_DIMENSION_TEXTURE2D)));
+        assert_eq!(
+            shape(5, false),
+            Some((0, D3D12_SRV_DIMENSION_TEXTURE2DARRAY))
+        );
+        for dimension in [2, 3, 8, 9, 10] {
+            assert_eq!(shape(dimension, false), None, "{dimension}");
+        }
+        assert_eq!(shape(2, true), Some((2, D3D12_SRV_DIMENSION_TEXTURE1D)));
+        assert_eq!(
+            shape(3, true),
+            Some((2, D3D12_SRV_DIMENSION_TEXTURE1DARRAY))
+        );
+        assert_eq!(shape(8, true), Some((3, D3D12_SRV_DIMENSION_TEXTURE3D)));
+        assert_eq!(shape(9, true), Some((1, D3D12_SRV_DIMENSION_TEXTURECUBE)));
+        assert_eq!(
+            shape(10, true),
+            Some((1, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY))
+        );
+        // Multisampled, buffers, structures and none: null.
+        for dimension in [0, 1, 6, 7, 11] {
+            assert_eq!(shape(dimension, true), None, "{dimension}");
+        }
+        // Cubes read six slices; the others one.
+        for (shape, (dimension, slices)) in NEUTRAL_SHAPES.iter().enumerate() {
+            let want = if shape == 1 { 6 } else { 1 };
+            assert_eq!(*slices, want);
+            assert_eq!(*dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D, shape < 2);
+        }
+        // SAFETY: the member its dimension says.
+        let cubes = unsafe { neutral_view(10, true).unwrap().1.Anonymous.TextureCubeArray };
+        assert_eq!((cubes.NumCubes, cubes.MipLevels), (1, 1));
+    }
+
+    /// Neutral colours: grey for 2D textures and arrays as before, white
+    /// (a tint of 1.0, not 0) for the other dimensions; the debug colours
+    /// are opaque magenta and cyan.
+    #[test]
+    fn neutral_colours_by_dimension() {
+        assert_eq!((neutral_colour(4), neutral_colour(5)), (GREY, GREY));
+        for dimension in [2, 3, 8, 9, 10] {
+            assert_eq!(neutral_colour(dimension), WHITE, "{dimension}");
+        }
+        assert_eq!(NEUTRAL_COLOURS[GREY], [0x80; 4]);
+        assert_eq!(NEUTRAL_COLOURS[WHITE], [0xff; 4]);
+        assert_eq!(NEUTRAL_COLOURS[MAGENTA], [0xff, 0, 0xff, 0xff]);
+        assert_eq!(NEUTRAL_COLOURS[CYAN], [0, 0xff, 0xff, 0xff]);
+    }
+
+    /// `VICTORY_SLOT_KEEP_OLD` 0 is the rule before it: a slot keeps its
+    /// old view of the same texture, and of one of its kind only while the
+    /// card has room.
+    #[test]
+    fn without_keep_old_slots_keep_their_view_only_with_room() {
+        let m = |shown, kin, room| meanwhile(shown, kin, 0, || room);
+        assert_eq!(m(7, Some(Kin::Same), false), Meanwhile::Old(false));
+        assert_eq!(m(7, Some(Kin::Moved), true), Meanwhile::Old(false));
+        assert_eq!(m(7, Some(Kin::Sized), true), Meanwhile::Old(false));
+        // Out of room (trace3c, 94 % of the budget): the stand-in.
+        assert_eq!(m(7, Some(Kin::Moved), false), Meanwhile::Stand(Why::Rule));
+        assert_eq!(m(7, Some(Kin::Sized), false), Meanwhile::Stand(Why::Rule));
+        assert_eq!(m(7, Some(Kin::Other), true), Meanwhile::Stand(Why::Rule));
+        assert_eq!(m(7, Some(Kin::None), true), Meanwhile::Stand(Why::Shape));
+        assert_eq!(m(7, None, true), Meanwhile::Stand(Why::Gone));
+        assert_eq!(m(0, Some(Kin::Same), true), Meanwhile::Stand(Why::New));
+    }
+
+    /// With `VICTORY_SLOT_KEEP_OLD` (1, the default) a slot that shows a
+    /// texture never shows a stand-in for one of the same dimension, room
+    /// or not; and says where the old rule would have.
+    #[test]
+    fn with_keep_old_a_slot_that_shows_a_texture_keeps_it() {
+        for room in [false, true] {
+            let m = |kin| meanwhile(7, Some(kin), 1, || room);
+            assert_eq!(m(Kin::Same), Meanwhile::Old(false));
+            assert_eq!(m(Kin::Moved), Meanwhile::Old(!room));
+            assert_eq!(m(Kin::Sized), Meanwhile::Old(!room));
+            assert_eq!(m(Kin::Other), Meanwhile::Old(true));
+            // A view of another dimension cannot stand for it.
+            assert_eq!(m(Kin::None), Meanwhile::Stand(Why::Shape));
+        }
+        // Brand-new slots and ones whose old view is gone: the stand-in.
+        assert_eq!(
+            meanwhile(0, Some(Kin::Same), 1, || false),
+            Meanwhile::Stand(Why::New)
+        );
+        assert_eq!(meanwhile(7, None, 1, || false), Meanwhile::Stand(Why::Gone));
+        // 2: not another material.
+        for room in [false, true] {
+            let m = |kin| meanwhile(7, Some(kin), 2, || room);
+            assert_eq!(m(Kin::Same), Meanwhile::Old(false));
+            assert_eq!(m(Kin::Moved), Meanwhile::Old(!room));
+            assert_eq!(m(Kin::Sized), Meanwhile::Old(!room));
+            assert_eq!(m(Kin::Other), Meanwhile::Stand(Why::Rule));
+            assert_eq!(m(Kin::None), Meanwhile::Stand(Why::Shape));
+        }
+    }
+
+    /// With the switch on, a view read as another kind of number (floats,
+    /// unsigned or signed integers) stands for nothing; off, as before.
+    #[test]
+    fn views_read_as_other_numbers_stand_for_nothing() {
+        let view = |format: u32, address: u32| {
+            let resource = [3, 0, 0, 0, 512, 0, 512, 0x8_0001, format, 1, 0, 0x105, 0, 0];
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[5], desc[10], desc[11]) = (format, 4, 1, address, 0xb);
+            View::Placed(false, resource, desc)
+        };
+        // BC7 against BC1 (floats both), R32_UINT, R16_SINT.
+        let (bc7, bc1, uint, sint) = (
+            view(98, 0x1000),
+            view(71, 0x2000),
+            view(42, 0x3000),
+            view(59, 0x4000),
+        );
+        assert!(reads_alike(&bc7, &bc1));
+        assert!(!reads_alike(&bc7, &uint) && !reads_alike(&uint, &sint));
+        assert!(reads_alike(&uint, &view(62, 0x5000)), "unsigned both");
+        assert_eq!(kin(&bc7, &bc1), Kin::Other);
+        assert_eq!(kin_for(&bc7, &bc1, kin(&bc7, &bc1), 1), Kin::Other);
+        assert_eq!(kin_for(&bc7, &uint, kin(&bc7, &uint), 1), Kin::None);
+        assert_eq!(kin_for(&bc7, &uint, kin(&bc7, &uint), 0), kin(&bc7, &uint));
+        // The same texture is the same whatever its view says.
+        assert_eq!(kin_for(&bc7, &bc7, Kin::Same, 1), Kin::Same);
+        // Depth-stencil's stencil plane (X24_TYPELESS_G8_UINT, the console's 120) is read unsigned.
+        assert_eq!((read_as(47), read_as(120), read_as(41)), (1, 1, 0));
+    }
+
+    /// The card's room is asked only where the rule before the switch
+    /// needs it.
+    #[test]
+    fn the_room_is_asked_only_where_it_matters() {
+        let asked = std::cell::Cell::new(0);
+        let room = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let _ = meanwhile(0, Some(Kin::Moved), 1, room);
+        let _ = meanwhile(7, None, 1, room);
+        let _ = meanwhile(7, Some(Kin::Same), 1, room);
+        let _ = meanwhile(7, Some(Kin::None), 0, room);
+        assert_eq!(asked.get(), 0);
+        let _ = meanwhile(7, Some(Kin::Moved), 0, room);
+        assert_eq!(asked.get(), 1);
+    }
+
+    /// The switch: on unless set, held to 0 to 2.
+    #[test]
+    fn keep_old_is_on_unless_set() {
+        assert_eq!(keep_old_from(None), 1);
+        assert_eq!(keep_old_from(Some(0)), 0);
+        assert_eq!(keep_old_from(Some(2)), 2);
+        assert_eq!(keep_old_from(Some(-3)), 0);
+        assert_eq!(keep_old_from(Some(9)), 2);
+    }
+
+    /// The counters land where the five-second line reads them, by why and
+    /// where; kept slots are no stand-ins.
+    #[test]
+    fn stand_ins_are_counted_by_why_and_where() {
+        // (Counters of the process: by how much they grew.)
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = |i: usize| MEANWHILE[i].load(Relaxed);
+        let before: [u64; 12] = std::array::from_fn(at);
+        note_meanwhile(Meanwhile::Stand(Why::Shape), Path::Waiting, true);
+        note_meanwhile(Meanwhile::Stand(Why::New), Path::Pass, false);
+        note_meanwhile(Meanwhile::Old(true), Path::Draw, false);
+        note_waited(1_000_000);
+        let grew: [u64; 12] = std::array::from_fn(|i| at(i).saturating_sub(before[i]));
+        assert!(grew[Why::Shape as usize] >= 1 && grew[Why::New as usize] >= 1);
+        assert!(grew[4] >= 1, "null");
+        assert!(grew[5 + Path::Waiting as usize] >= 1 && grew[5 + Path::Pass as usize] >= 1);
+        assert!(grew[8] >= 1 && grew[9] >= 1, "kept, beyond the old rule");
+        assert!(grew[10] >= 1 && at(11) >= 1_000_000);
+        let text = meanwhile_text(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 1);
+        assert!(text.contains("slot_keep_old=1"), "{text}");
+        assert!(text.contains("10 shown (1 new slots"), "{text}");
+        assert!(text.contains("9 slots kept their old copy (10 "), "{text}");
+        assert!(text.contains("the longest wait 12 frames"), "{text}");
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.

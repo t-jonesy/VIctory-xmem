@@ -12,6 +12,10 @@
 //!   containers hold them);
 //! - `census=<anything>`: when its value changes, what ran since the last
 //!   census is written to `<file>.census`, by name;
+//! - `texture_room_percent`, `texture_room_cap_percent` (50 to 97) and
+//!   `slot_keep_old` (0, 1, 2): the texture room lines and what a slot shows
+//!   while its new texture uploads; `slot_debug_colors` (0, 1): stand-ins
+//!   magenta, unmade slots cyan; each change is logged;
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -77,6 +81,19 @@ knobs! {
     EARLY_MS "early_ms",
     TURN "turn",
     THROTTLE "throttle",
+    // Texture room lines (`crate::resource::room_percent`,
+    // `room_cap_percent`): each overrides its `VICTORY_TEXTURE_ROOM_*`
+    // percent while set (50 to 97), from the next tenth of a second.
+    TEXTURE_ROOM_PERCENT "texture_room_percent",
+    TEXTURE_ROOM_CAP_PERCENT "texture_room_cap_percent",
+    // What a slot shows while its new texture uploads
+    // (`crate::descriptor::host::slot_keep_old`, `VICTORY_SLOT_KEEP_OLD`):
+    // 0, 1 or 2.
+    SLOT_KEEP_OLD "slot_keep_old",
+    // Stand-ins magenta, slots not made yet cyan
+    // (`crate::descriptor::host::slot_debug_colors`,
+    // `VICTORY_SLOT_DEBUG_COLORS`): 0 or 1.
+    SLOT_DEBUG_COLORS "slot_debug_colors",
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -185,10 +202,21 @@ fn set(key: &str, value: Option<&str>) {
         return set_skips(value.unwrap_or(""));
     }
     match KNOBS.iter().find(|k| k.name == key) {
-        Some(k) => k.value.store(
-            value.and_then(|v| v.parse::<i64>().ok()).unwrap_or(UNSET),
-            Relaxed,
-        ),
+        Some(k) => {
+            let now = value.and_then(|v| v.parse::<i64>().ok()).unwrap_or(UNSET);
+            let was = k.value.swap(now, Relaxed);
+            // (The texture room lines and what slots show meanwhile: logged.)
+            if was != now && (k.name.starts_with("texture_room") || k.name.starts_with("slot_")) {
+                tracing::info!(
+                    "live: {} = {}",
+                    k.name,
+                    k.get().map_or_else(
+                        || "unset (back to the launch's value)".to_string(),
+                        |v| v.to_string()
+                    )
+                );
+            }
+        }
         None => tracing::warn!(key, "live: no such control"),
     }
 }
@@ -447,6 +475,27 @@ mod tests {
         for bad in ["", "6", "1;a=0|1", "6;a=0", "6;a"] {
             assert_eq!(turns(bad), None, "{bad}");
         }
+    }
+
+    /// The texture room lines follow the file while it gives them, held
+    /// to 50 to 97, and go back to the launch's when it no longer does.
+    #[cfg(windows)]
+    #[test]
+    fn texture_room_lines_follow_the_file() {
+        use crate::resource::{room_cap_percent, room_percent};
+        let launched = (room_percent(), room_cap_percent());
+        set("texture_room_percent", Some("97"));
+        set("texture_room_cap_percent", Some("40"));
+        assert_eq!((room_percent(), room_cap_percent()), (97, 50));
+        set("texture_room_percent", Some("120"));
+        set("texture_room_cap_percent", Some("95"));
+        assert_eq!((room_percent(), room_cap_percent()), (97, 95));
+        set("texture_room_percent", None);
+        set("texture_room_cap_percent", None);
+        assert_eq!((room_percent(), room_cap_percent()), launched);
+        assert_eq!(knob("texture_room_percent"), None);
+        assert!(KNOBS.iter().any(|k| k.name == "slot_keep_old"));
+        assert!(KNOBS.iter().any(|k| k.name == "slot_debug_colors"));
     }
 
     #[test]
