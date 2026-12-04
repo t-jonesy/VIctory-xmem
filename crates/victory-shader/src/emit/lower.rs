@@ -738,6 +738,10 @@ struct Lower<'a> {
     write_pages: bool,
     ray_probe: bool,
     loop_probe: bool,
+    /// Whether the program stores or does atomics to title memory by
+    /// address (`global_store_*`, `global_atomic_*`): no card reads in it
+    /// ([`super::walk::COHERENT`]).
+    writes_by_address: bool,
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
@@ -2147,6 +2151,13 @@ pub fn card_reads() -> bool {
     CARD_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a program that writes title memory by address keeps its reads
+/// by address off the card's addresses ([`super::walk::COHERENT`],
+/// `VICTORY_CARD_READS_COHERENT`, on unless `=0`).
+pub fn card_reads_coherent() -> bool {
+    super::walk_on(super::walk::COHERENT)
+}
+
 /// Whether `VICTORY_BVH_CARD_READS=1` asks for [`card_reads`].
 pub fn card_reads_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2837,6 +2848,11 @@ impl<'a> Lower<'a> {
             write_pages: false,
             ray_probe: false,
             loop_probe: false,
+            writes_by_address: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                let n = i.name();
+                (n.starts_with("global_") || n.starts_with("flat_"))
+                    && (n.contains("store") || n.contains("atomic"))
+            }),
             fault_tag: None,
             sick: false,
             sick_marks: HashMap::new(),
@@ -5000,14 +5016,19 @@ impl<'a> Lower<'a> {
     /// with [`super::card_reads`], in a program that runs the node test (a
     /// walker). Those already ask for the card's words, so the host puts the
     /// same barrier in front of them as before; a program that only reads
-    /// title memory by address would get one of its own. (A test's choice,
+    /// title memory by address would get one of its own. Not in a program
+    /// that also writes title memory by address ([`super::walk::COHERENT`]):
+    /// card reads may be moved above its stores and, scalar, read a cache
+    /// its vector stores do not reach. (A test's choice,
     /// [`CARD_READS_HERE`], is for every program.)
     fn card_reads_here(&self) -> bool {
         #[cfg(test)]
         if let Some(on) = CARD_READS_HERE.get() {
-            return on;
+            return on && !(card_reads_coherent() && self.writes_by_address);
         }
-        super::card_reads() && !self.x.res.bvh.is_empty()
+        super::card_reads()
+            && !self.x.res.bvh.is_empty()
+            && !(card_reads_coherent() && self.writes_by_address)
     }
 
     /// Whether this program's reads by address are [`Self::card_read`]s

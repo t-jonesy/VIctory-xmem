@@ -3049,6 +3049,53 @@ fn title_memory_reads_at_the_cards_own_addresses_with(walk: u32) {
     }
 }
 
+/// A program that also stores to title memory by address reads it through
+/// the directory, not at the card's own addresses
+/// ([`super::walk::COHERENT`], on by default); with the switch off its
+/// reads are card reads again.
+#[test]
+fn a_program_that_writes_title_memory_by_address_reads_it_coherently() {
+    use super::USER_MEMORY_CARD;
+    let body = [
+        0x3402_0084,             // v_lshlrev_b32 v1, 4, v0 (16 bytes a lane)
+        0x4A06_0200,             // v_add_nc_u32 v3, s0, v1
+        vop1(0x001, 4, sgpr(1)), // v_mov_b32 v4, s1
+        0xDC38_8000,             // global_load_dwordx4 v[5:8], v[3:4], off
+        0x057D_0003,
+        0xDC70_8000, // global_store_dword v[3:4], v5, off
+        0x007D_0503,
+    ];
+    let build = |walk: Option<u32>| {
+        super::lower::CARD_READS_HERE.set(Some(true));
+        super::WALK_CODEGEN_HERE.set(walk);
+        let shader = build_cs(&body, 32, 0);
+        super::lower::CARD_READS_HERE.set(None);
+        super::WALK_CODEGEN_HERE.set(None);
+        shader
+    };
+    let asks_card = |shader: &HostShader| {
+        shader
+            .user_data
+            .iter()
+            .any(|u| u.root == RootType::Other(USER_MEMORY_CARD))
+    };
+    if std::env::var_os("VICTORY_CARD_READS_COHERENT").is_none() {
+        assert!(!asks_card(&build(None)), "on by default");
+    }
+    let coherent = build(Some(super::walk::COHERENT));
+    assert!(!asks_card(&coherent), "no card reads");
+    assert!(coherent.root_srvs.contains(&super::SLOT_MEMORY));
+    assert!(asks_card(&build(Some(0))), "card reads with the switch off");
+    // Without the store the reads are card reads, switch or not.
+    let reads_only = &body[..5];
+    super::lower::CARD_READS_HERE.set(Some(true));
+    super::WALK_CODEGEN_HERE.set(Some(super::walk::COHERENT));
+    let shader = build_cs(reads_only, 32, 0);
+    super::lower::CARD_READS_HERE.set(None);
+    super::WALK_CODEGEN_HERE.set(None);
+    assert!(asks_card(&shader));
+}
+
 /// Where `shader` asks for the card's words ([`super::USER_MEMORY_CARD`]
 /// dwords 0 and 1; `usize::MAX` where it does not) and for the window's
 /// ([`super::USER_MEMORY_WINDOW`]), for [`Root::CardConstants`].

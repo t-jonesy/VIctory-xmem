@@ -130,9 +130,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, card_reads, card_reads_asked, card_window, card_window_asked,
-    host_bvh, host_settings, quad_guard_on, set_card_reads, set_card_window, set_host_bvh,
-    set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, card_reads, card_reads_asked, card_reads_coherent, card_window,
+    card_window_asked, host_bvh, host_settings, quad_guard_on, set_card_reads, set_card_window,
+    set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
     CARD_LOAD_CASES, CARD_LOAD_RESULT, NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES,
@@ -299,7 +299,7 @@ pub fn uniform_memory() -> bool {
 /// The switches of the walkers' code on a card that runs the node test
 /// itself (HW RT off: `local/scratch/rtoff-team/codegen.md`), a set of
 /// [`walk`]'s bits. Each has its own variable, `=1` on and `=0` off; all
-/// are off by default. They change translations:
+/// are off by default but [`walk::COHERENT`]. They change translations:
 /// the shader cache keys on the set when it is not empty.
 pub fn walk_codegen() -> u32 {
     #[cfg(test)]
@@ -362,6 +362,15 @@ pub mod walk {
     /// on its 48-bit wrap of base plus offset (`intersect_tests.rs` runs it
     /// on the card).
     pub const SCALAR_DESCRIPTOR: u32 = 1 << 4;
+    /// H1, `VICTORY_CARD_READS_COHERENT` (**on** unless `=0`): no reads at the
+    /// card's own address ([`super::card_reads`]) in a program that also
+    /// stores or does atomics to title memory by address: those reads are
+    /// `CAN_REORDER` and `NON_WRITEABLE` to the host compiler, and scalar
+    /// ones go through a cache the vector stores do not reach, so a read
+    /// after the program's own store could miss it. Such a program reads
+    /// through the host's directory as before card reads (the host counts
+    /// them at translation).
+    pub const COHERENT: u32 = 1 << 5;
     /// Each switch's variable, bit and default.
     pub(super) const SWITCHES: &[(&str, u32, bool)] = &[
         ("VICTORY_BVH_NO_GATE", NO_GATE, false),
@@ -369,6 +378,7 @@ pub mod walk {
         ("VICTORY_JOIN64_PAIRS", JOIN_PAIRS, false),
         ("VICTORY_CARD_WINDOW", CARD_WINDOW, false),
         ("VICTORY_BVH_SCALAR_DESCRIPTOR", SCALAR_DESCRIPTOR, false),
+        ("VICTORY_CARD_READS_COHERENT", COHERENT, true),
     ];
 }
 
