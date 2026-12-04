@@ -337,8 +337,9 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
 }
 
 /// Whether a warm worker's end, as `victory warm` words it, means the driver's
-/// compiler crashed or hung on its pipeline: an exception code (`0xC...`,
-/// what a worker ends with on a crash) or no answer in time. An ordinary exit
+/// compiler crashed or hung on its pipeline: an exception code (high bit set:
+/// `0xC...` faults, and also `0x80000003` breakpoints and Wine's `0x80000101`
+/// assertion, what a Mesa/LLVM `abort()` becomes) or no answer in time. An ordinary exit
 /// code is not: a worker that could not write its cache (a full disk exits
 /// with 2) leaves a pipeline the compiler never failed on.
 pub fn ends_compiler(why: &str) -> bool {
@@ -350,7 +351,7 @@ pub fn ends_compiler(why: &str) -> bool {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => code.parse::<i64>().ok().map(|c| c as u32),
     };
-    code.is_none_or(|c| c >= 0xC000_0000)
+    code.is_none_or(|c| c >= 0x8000_0000)
 }
 
 /// The pipeline a line of `warm-bad.txt` leaves out: its first word, unless the
@@ -846,6 +847,8 @@ mod tests {
     fn only_crashes_and_hangs_end_the_compiler() {
         assert!(super::ends_compiler("exit code: 0xc0000005"));
         assert!(super::ends_compiler("exit code: -1073741819"));
+        assert!(super::ends_compiler("exit code: 0x80000003"));
+        assert!(super::ends_compiler("exit code: 0x80000101"));
         assert!(super::ends_compiler("unresponsive for 45 s"));
         assert!(super::ends_compiler("ended the compiler in a run: []"));
         assert!(!super::ends_compiler("exit code: 2"));
