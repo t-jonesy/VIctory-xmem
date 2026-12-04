@@ -2300,11 +2300,40 @@ pub(crate) const MANY_VIEWS: usize = 64;
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Since the start, in every build (logged by the frame meter's 5 s lines):
+/// [0] blocks [`guard_shared`] found on a page shown in more than
+/// `MANY_VIEWS` views, so not told clean (upstream #428; told clean anyway
+/// with `VICTORY_MANY_VIEWS_CLEAN=1`); [1] pages of more than `MANY_VIEWS`
+/// views that `inplace::shown_elsewhere` left out (every cover, the
+/// protecting path's too, which #428 does not gate).
+pub(crate) static MANY_VIEWS_SEEN: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `VICTORY_MANY_VIEWS_CLEAN=1`: a block of a page shown in more than
+/// `MANY_VIEWS` views may be told clean again, as before upstream #428 (the
+/// count of [`MANY_VIEWS_SEEN`] goes on).
+pub(crate) fn many_views_clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_MANY_VIEWS_CLEAN");
+        tracing::info!(
+            "write-watch: a block of a page shown in more than {MANY_VIEWS} views is {} (upstream #428{})",
+            if on { "told clean as before" } else { "never told clean" },
+            if on { " off: VICTORY_MANY_VIEWS_CLEAN=1" } else { "" }
+        );
+        on
+    })
+}
+
 /// A block may be told clean only where every other view of its page can be
 /// made read-only: [`elsewhere`] leaves out pages shown in more than
 /// `MANY_VIEWS` views, so a block of one of those is never clean.
 fn cleanable(block: usize) -> bool {
-    !crate::inplace::shown_in_many_views(block * BLOCK)
+    if !crate::inplace::shown_in_many_views(block * BLOCK) {
+        return true;
+    }
+    MANY_VIEWS_SEEN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    many_views_clean()
 }
 
 /// Of the blocks `[from, to)`, which are read-only by our hand where they

@@ -657,6 +657,9 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
                     page,
                     shown.iter().copied().filter(|&at| at != page).collect(),
                 ));
+            } else if shown.len() > crate::watch::MANY_VIEWS {
+                crate::watch::MANY_VIEWS_SEEN[1]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }

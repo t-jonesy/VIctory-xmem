@@ -8629,6 +8629,21 @@ impl Meter {
                 card[1] as f64 / frames,
             );
             tracing::info!("{}", send::report());
+            tracing::info!(
+                "aliases and many views, since the start: placed views refused an alias for another shape {}; \
+                 write-watch blocks not told clean as their page is shown in more than {} views {} ({}), \
+                 pages of more than {} views left out of a cover {}",
+                crate::resource::ALIAS_MISMATCH.load(Ordering::Relaxed),
+                crate::watch::MANY_VIEWS,
+                crate::watch::MANY_VIEWS_SEEN[0].load(Ordering::Relaxed),
+                if crate::watch::many_views_clean() {
+                    "told clean anyway: VICTORY_MANY_VIEWS_CLEAN=1"
+                } else {
+                    "upstream #428"
+                },
+                crate::watch::MANY_VIEWS,
+                crate::watch::MANY_VIEWS_SEEN[1].load(Ordering::Relaxed),
+            );
             tracing::info!("{}", crate::pool::texture_blocks_report());
             {
                 // Alive is known only of the upload buffers whose holders

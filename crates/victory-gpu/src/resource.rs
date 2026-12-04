@@ -1462,6 +1462,15 @@ fn sweep_members() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// For `crate::popwatch` and the frame meter's 5 s lines, since the start:
+/// placed views whose memory starts at a texture the host writes, but whose
+/// dimensions/format differ from it. `alias_of` refuses the alias, so the
+/// view reads title memory that the host writes never reached; this counts
+/// the warning path (counted in every build: it is that rare).
+#[cfg(windows)]
+pub(crate) static ALIAS_MISMATCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the same
 /// memory, if there is one of the same size, levels and layers with texels of
@@ -1478,14 +1487,6 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// one level and one layer were found at first, and the programs behind the
 /// others read the title's unwritten memory - the sky light cache's second
 /// stage wrote all zeros from a first stage that held light (run 88).
-/// For `crate::popwatch`, since the start: placed views whose memory starts
-/// at a texture the host writes, but whose dimensions/format differ from it.
-/// `alias_of` refuses the alias, so the view reads title memory that the host
-/// writes never reached; this counts the warning path.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) static ALIAS_MISMATCH: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1518,7 +1519,6 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         && target_format(o.desc.format) == o.desc.format
         && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
     if !same && r.desc.sample_count <= 1 {
-        #[cfg(feature = "diagnostics")]
         ALIAS_MISMATCH.fetch_add(1, Relaxed);
         // What shaders wrote there is on the card in the other texture; this
         // one is filled from title memory, which they never reached. Each
