@@ -1491,6 +1491,30 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
     })
 }
 
+/// The list of a submission's hardware RT compactions
+/// ([`crate::hwrt::interlude`]), a pooled prelude list (in `pooled`), if
+/// any was recorded. Under the submission lock, before its lists' steps.
+fn hwrt_interlude(pooled: &mut Vec<Pooled>) -> Option<ID3D12CommandList> {
+    if !crate::hwrt::interlude_due() {
+        return None;
+    }
+    let Some(taken) = host().and_then(take_prelude) else {
+        fail(format_args!("no host list for the hardware RT compactions"));
+    };
+    // SAFETY: a pooled list not executing (its fence has passed).
+    if let Err(e) = unsafe { taken.list.Reset(&taken.allocator.0, None) } {
+        fail(format_args!("the hardware RT compactions' list did not reset ({e})"));
+    }
+    let recorded = crate::hwrt::interlude(&taken.list);
+    // SAFETY: the list was reset above.
+    if let Err(e) = unsafe { taken.list.Close() } {
+        fail(format_args!("the hardware RT compactions' list did not record ({e})"));
+    }
+    let out = (recorded > 0).then(|| taken.list.cast().ok()).flatten();
+    pooled.push(taken);
+    out
+}
+
 fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
     if sent.is_empty() {
         return;
@@ -2387,6 +2411,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// What of ours the list's commands use and that may be used again only
+    /// once the list has run its last time: let go when it is reset
+    /// ([`HostList::hold`]; the scratch memory of `crate::hwrt`'s builds).
+    held: Vec<Box<dyn Send>>,
 }
 
 impl Deferred {
@@ -4554,6 +4582,12 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
+        // Hardware RT compactions decided at this card point: after every
+        // list submitted before, before the first list's steps
+        // (`crate::hwrt::interlude`).
+        if let Some(interlude) = hwrt_interlude(&mut pooled) {
+            lists.push(Some(interlude));
+        }
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
@@ -6313,6 +6347,13 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
+    /// Keeps `object` until the list is reset, after its last execution:
+    /// what it gives back when dropped is used again only then (the scratch
+    /// memory of `crate::hwrt`'s structure builds).
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
@@ -7969,13 +8010,16 @@ impl Meter {
                         .map(|c| c.load(Ordering::Relaxed));
                 let [same, parts, tails] =
                     [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
+                let [held, held_away] =
+                    [0, 1].map(|i| crate::descriptor::host::QUEUE_HELD[i].load(Ordering::Relaxed));
                 tracing::info!(
                     full_upload_rechecks = rechecks,
                     max_overdue_frames = overdue,
                     peak_overdue_frames =
                         crate::draw::HEAP_TEXTURES_OVERDUE_PEAK.swap(0, Ordering::Relaxed),
                     "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
-                         {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
+                         {away} waiting for their memory, {held} held back for want of room on the card ({held_away} of them among \
+                         those waiting for their memory), {partly} uploaded in part; since the start: {} slots found uploaded already by \
                          the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
@@ -8090,6 +8134,7 @@ impl Meter {
                 card[1] as f64 / frames,
             );
             tracing::info!("{}", send::report());
+            tracing::info!("{}", crate::pool::texture_blocks_report());
             {
                 // Alive is known only of the upload buffers whose holders
                 // count them; the others are counted when made alone.

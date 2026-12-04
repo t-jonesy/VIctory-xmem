@@ -33,6 +33,9 @@ pub(crate) mod rpcrt4;
 pub(crate) mod speech;
 pub(crate) mod storage;
 pub(crate) mod xasync;
+/// The tap on the title's ray-tracing structure builder (`VICTORY_HW_RT=1`).
+#[cfg(windows)]
+pub mod xboxbvh;
 pub(crate) mod xg;
 pub(crate) mod xgame;
 pub(crate) mod xgameruntime;

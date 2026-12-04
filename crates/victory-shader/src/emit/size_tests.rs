@@ -375,8 +375,26 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     }
     // Sixteen bits of a number only the card knows may be signed.
     assert!(program([0xF020_1108, 0x8002_0300], 0x7E06_0302).is_err()); // v3 = v2
-    // The first two channels (RG) are a prefix the view's format can hold.
-    program([0xF020_1308, 0x0002_0300], 0x7E06_0289).expect("a two-channel store");
+    // The view has one channel: a store naming more (dmask 0x3, 0x7, 0xF)
+    // writes channel 0, the first data register, as the integer it is, and
+    // the format drops the rest: the same program as the store of one.
+    let one = program([0xF020_1108, 0x0002_0300], 0x7E06_0289).expect("translates");
+    for store in [0xF020_1308u32, 0xF020_1708, 0xF020_1F08] {
+        let shader = program([store, 0x0002_0300], 0x7E06_0289).expect("translates");
+        assert_eq!(shader.dxil, one.dxil, "dmask {:#x}", store >> 8 & 0xF);
+        let texel = [[0.0; 4]; 1];
+        let views = [
+            View::UintTextureUav(1, 1),
+            View::Texture(1, 1, &texel),
+            View::RawUav(2),
+        ];
+        for (label, got) in run(&shader, &views) {
+            assert_eq!(got[0], 10, "{label}: dmask {:#x}", store >> 8 & 0xF);
+        }
+    }
+    // A mask without channel 0 (0x2): whether the console keeps the texel
+    // or writes 0 is not settled.
+    assert!(program([0xF020_1208, 0x0002_0300], 0x7E06_0289).is_err());
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its
