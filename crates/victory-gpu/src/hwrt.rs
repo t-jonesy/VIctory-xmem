@@ -8629,7 +8629,9 @@ impl HwRtManager {
         // size, no stamp), its piece is kept in `cell` and the arguments
         // name it. Nothing is written: no new piece, no copy, and no
         // rewrite of arguments an earlier run in flight may read.
-        let table = stamp.is_none().then_some((cached.version, cap));
+        // Upstream #452 c49d34b: a table with a BLAS left out (not yet made) is
+        // never kept, or a later run would reuse a table missing that BLAS.
+        let table = (stamp.is_none() && cached.left_out == 0).then_some((cached.version, cap));
         if table.is_some() && remap_snapshots_on() {
             let mut run = cell.0.lock().unwrap_or_else(|e| e.into_inner());
             if run.piece.is_some() && run.table == table {
