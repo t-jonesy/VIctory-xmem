@@ -1809,6 +1809,115 @@ fn command_memory_line() {
     );
 }
 
+/// Who made a buffer or heap of ours ([`made_by`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MadeBy {
+    /// `crate::hwrt`: structures and their blocks, build memory, remap
+    /// tables, decoded geometry, read-backs of its own.
+    Rt = 0,
+    /// Upload memory: list scratch, staging, what submissions send.
+    Upload = 1,
+    /// Read-back buffers.
+    ReadBack = 2,
+    /// Memory shared with the processor (host copies of title memory).
+    Shared = 3,
+    /// The title's resources and textures, their twins and read-backs.
+    Resource = 4,
+    /// Heaps of blocks (textures', the card pool's) and the card's own
+    /// buffers (indirect arguments and the like).
+    Heap = 5,
+}
+
+/// How many [`MadeBy`] there are.
+const MADE_BYS: usize = 6;
+
+/// Creations since the start by [`MadeBy`]: count, bytes (0 for a texture:
+/// not known here) and those of at least [`MADE_BIG`] bytes. Each a
+/// `CreateCommittedResource` or `CreateHeap` of ours; vkd3d gives the small
+/// ones a place in memory blocks of its own, the others memory of their own
+/// (a `GEM_CREATE` of the kernel's).
+static MADE_BY: [[std::sync::atomic::AtomicU64; 3]; MADE_BYS] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; MADE_BYS];
+
+/// A buffer of this many bytes or more is one the driver makes memory of its
+/// own for ([`MADE_BY`]).
+const MADE_BIG: u64 = 1 << 20;
+
+/// Counts a buffer or heap of `bytes` (0: not known) made by `by`: three
+/// relaxed additions, no lock.
+pub(crate) fn made_by(by: MadeBy, bytes: u64) {
+    let c = &MADE_BY[by as usize];
+    c[0].fetch_add(1, Ordering::Relaxed);
+    c[1].fetch_add(bytes, Ordering::Relaxed);
+    if bytes >= MADE_BIG {
+        c[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Seconds of [`made_line`]'s window.
+const MADE_WINDOW_S: u64 = 10;
+
+/// [`made_line`]'s window: when it began, the counts at its start and at the
+/// last second, and the most made in one second of it (hardware RT, the
+/// others).
+struct MadeWindow {
+    began: crate::clock::Instant,
+    start: [[u64; 3]; MADE_BYS],
+    last: [[u64; 3]; MADE_BYS],
+    most: [u64; 2],
+}
+
+/// The counts of [`MADE_BY`] now.
+fn made_counts() -> [[u64; 3]; MADE_BYS] {
+    std::array::from_fn(|i| std::array::from_fn(|j| MADE_BY[i][j].load(Ordering::Relaxed)))
+}
+
+/// Each second (the meter's thread): every [`MADE_WINDOW_S`] s, the
+/// buffers and heaps made a second by who made them, hardware RT apart from
+/// the rest, for a drive to tell what the driver's creations
+/// (`GEM_CREATE`) come from.
+fn made_line() {
+    static WINDOW: Mutex<Option<MadeWindow>> = Mutex::new(None);
+    let now = made_counts();
+    let at = crate::clock::Instant::now();
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = window.as_mut() else {
+        *window = Some(MadeWindow { began: at, start: now, last: now, most: [0; 2] });
+        return;
+    };
+    // (This second's: hardware RT, and the others.)
+    let rt = now[0][0] - w.last[0][0];
+    let others: u64 = (1..MADE_BYS).map(|i| now[i][0] - w.last[i][0]).sum();
+    w.most = [w.most[0].max(rt), w.most[1].max(others)];
+    w.last = now;
+    let secs = at.duration_since(w.began).as_secs_f64();
+    if secs < MADE_WINDOW_S as f64 {
+        return;
+    }
+    let d = |i: usize, j: usize| (now[i][j] - w.start[i][j]) as f64 / secs;
+    let rest = |j: usize| (1..MADE_BYS).map(|i| d(i, j)).sum::<f64>();
+    tracing::info!(
+        "buffers and heaps made a second (each a creation of ours; of 1 MiB or more: memory of its own for the \
+         driver, a GEM_CREATE), over {secs:.0} s: hardware RT {:.1} (1 MiB or more {:.1}, {:.1} MB/s, the most in \
+         one second {}), the rest {:.1} (1 MiB or more {:.1}, {:.1} MB/s, the most in one second {}: uploads {:.1}, \
+         read-backs {:.1}, shared {:.1}, the title's resources {:.1}, heaps and card buffers {:.1})",
+        d(0, 0),
+        d(0, 2),
+        d(0, 1) / 1e6,
+        w.most[0],
+        rest(0),
+        rest(2),
+        rest(1) / 1e6,
+        w.most[1],
+        d(1, 0),
+        d(2, 0),
+        d(3, 0),
+        d(4, 0),
+        d(5, 0),
+    );
+    *w = MadeWindow { began: at, start: now, last: now, most: [0; 2] };
+}
+
 #[cfg(test)]
 mod keep_tests {
     use super::{ALLOCATOR_TRIM, COMMAND_COUNTS, command_memory_rates, remake_for_age};
@@ -2574,7 +2683,7 @@ impl Drop for Scratch {
     }
 }
 
-const SCRATCH_CHUNK: u64 = 4 << 20;
+pub(crate) const SCRATCH_CHUNK: u64 = 4 << 20;
 /// A list's first chunk: most
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
@@ -7993,6 +8102,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             ledger::made(ledger::Maker::ReadBack, b);
+            made_by(MadeBy::ReadBack, size);
         }
         match made {
             Ok(()) => buffer,
@@ -8004,7 +8114,13 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_in(size, false)
+        self.upload_in(size, false, MadeBy::Upload)
+    }
+
+    /// [`Host::upload_buffer`] for `crate::hwrt` (counted as its own,
+    /// [`made_by`]).
+    pub(crate) fn upload_buffer_rt(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_in(size, false, MadeBy::Rt)
     }
 
     /// A texture's row-major COPY_SOURCE is streamed once. On a discrete card
@@ -8012,13 +8128,13 @@ impl Host {
     /// Keep only this temporary source in coherent host RAM; frequently fetched
     /// constants, descriptors and geometry still use their normal heap.
     pub(crate) fn texture_staging(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        if let Some(b) = self.upload_in(size, true) {
+        if let Some(b) = self.upload_in(size, true, MadeBy::Upload) {
             return Some(b);
         }
         self.upload_buffer(size)
     }
 
-    fn upload_in(&self, size: u64, host_stage: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    fn upload_in(&self, size: u64, host_stage: bool, by: MadeBy) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = if host_stage {
@@ -8080,6 +8196,7 @@ impl Host {
             range_of(&RANGE_FLOW, RangeKind::Upload, RangeWhat::Made, b);
             let maker = if host_stage { ledger::Maker::Staging } else { ledger::Maker::Upload };
             ledger::made(maker, b);
+            made_by(by, size);
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -8364,6 +8481,7 @@ impl Meter {
             write_pages::line(frames);
             late_line(frames);
             command_memory_line();
+            made_line();
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             crate::framegen::direct_line(frames * ms / 1000.0);
@@ -10000,6 +10118,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             ledger::made(ledger::Maker::Shared, b);
+            made_by(MadeBy::Shared, size);
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -10048,6 +10167,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
+        }
+        if made.is_ok() {
+            made_by(MadeBy::Heap, size);
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(b)));
         match made {

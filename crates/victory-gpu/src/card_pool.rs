@@ -113,6 +113,7 @@ impl Pool {
             Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
+        crate::host::made_by(crate::host::MadeBy::Heap, BLOCK);
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation of a device-local heap.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {

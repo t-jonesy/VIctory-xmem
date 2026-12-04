@@ -1176,9 +1176,161 @@ pub(crate) fn structure_pack() -> StructurePack {
 /// buffer goes as any other.
 fn let_structures_go(set: usize, dropped: Vec<Structures>) {
     STRUCTURE_BLOCKS[set][1].fetch_add(dropped.len() as u64, Ordering::Relaxed);
-    for Structures(buffer, _) in dropped {
+    if dropped.is_empty() {
+        return;
+    }
+    let past = lock(&SPARE_BLOCKS).keep(dropped, now());
+    for Structures(buffer, _) in past {
         crate::host::retire_resource(buffer);
     }
+}
+
+/// `crate::hwrt`'s `VICTORY_HW_RT_POOL`: blocks of structures with nothing
+/// in them, kept for a structure of any [`Lived`] to be cut from rather than
+/// let go and made anew in play, and made ahead off the paths that build
+/// ([`spare_blocks_tick`]). A block comes here exactly when it would have
+/// been retired: once every piece of it came back, which its owners do only
+/// past the submissions that named it; a free piece of a block is used again
+/// at once in the same way.
+struct SpareBlocks<B> {
+    on: bool,
+    /// The most kept.
+    most: usize,
+    /// How many are kept ready: one more for each block made where a
+    /// structure was asked for since the last tick, one less after
+    /// [`SPARE_CALM_MS`] with none (at least 1).
+    ready: usize,
+    /// The blocks, and when each came (ms).
+    blocks: Vec<(B, u64)>,
+    /// When a block was last made where a structure was asked for, or
+    /// `ready` last lowered.
+    missed_at: u64,
+    /// Blocks made where a structure was asked for since the last tick.
+    missed: u64,
+    /// Since the start: 0 taken, 1 made where a structure was asked for
+    /// (none spare), 2 made ahead, 3 given back to it, 4 let go (past `most`
+    /// as they came, or lain too long).
+    counts: [u64; 5],
+}
+
+impl<B> SpareBlocks<B> {
+    const fn new() -> Self {
+        Self { on: false, most: 0, ready: 1, blocks: Vec::new(), missed_at: 0, missed: 0, counts: [0; 5] }
+    }
+
+    /// `dropped` blocks came back at `now`: those it keeps, and the rest to
+    /// let go.
+    fn keep(&mut self, dropped: Vec<B>, now: u64) -> Vec<B> {
+        if !self.on {
+            return dropped;
+        }
+        let mut past = Vec::new();
+        for block in dropped {
+            if self.blocks.len() < self.most {
+                self.counts[3] += 1;
+                self.blocks.push((block, now));
+            } else {
+                self.counts[4] += 1;
+                past.push(block);
+            }
+        }
+        past
+    }
+
+    /// A spare block, the one that came last; `None` (counted a miss when
+    /// on): one is made there and then.
+    fn take(&mut self) -> Option<B> {
+        if !self.on {
+            return None;
+        }
+        match self.blocks.pop() {
+            Some((block, _)) => {
+                self.counts[0] += 1;
+                Some(block)
+            }
+            None => {
+                self.counts[1] += 1;
+                self.missed += 1;
+                None
+            }
+        }
+    }
+
+    /// At `now`: how many blocks to make ahead, and the one to let go (the
+    /// oldest past `ready` that has lain `idle_ms`).
+    fn tick(&mut self, now: u64, idle_ms: u64) -> (usize, Option<B>) {
+        if self.missed > 0 {
+            self.ready = (self.ready + self.missed as usize).min(self.most);
+            self.missed = 0;
+            self.missed_at = now;
+        } else if self.ready > 1 && now.saturating_sub(self.missed_at) >= SPARE_CALM_MS {
+            self.ready -= 1;
+            self.missed_at = now;
+        }
+        let gone = (self.blocks.len() > self.ready)
+            .then(|| {
+                let (i, _) = self.blocks.iter().enumerate().min_by_key(|(_, (_, at))| *at)?;
+                (now.saturating_sub(self.blocks[i].1) >= idle_ms).then(|| self.blocks.remove(i).0)
+            })
+            .flatten();
+        if gone.is_some() {
+            self.counts[4] += 1;
+        }
+        (self.ready.saturating_sub(self.blocks.len()).min(SPARE_STEP), gone)
+    }
+}
+
+/// [`SpareBlocks::ready`] is lowered after this long with no block made where
+/// a structure was asked for (ms).
+const SPARE_CALM_MS: u64 = 60_000;
+/// The most blocks [`spare_blocks_tick`] makes at once.
+const SPARE_STEP: usize = 2;
+
+static SPARE_BLOCKS: Mutex<SpareBlocks<Structures>> = Mutex::new(SpareBlocks::new());
+
+/// Turns the spare blocks of structures on (`VICTORY_HW_RT_POOL`), keeping
+/// at most `most`.
+pub(crate) fn spare_blocks_on(most: usize) {
+    let mut spare = lock(&SPARE_BLOCKS);
+    spare.on = true;
+    spare.most = most.max(1);
+}
+
+/// A spare block of structures for [`structure`]'s `make`, if the switch is
+/// on and one is spare (else counted, and the caller makes one).
+pub(crate) fn spare_block_take() -> Option<Structures> {
+    lock(&SPARE_BLOCKS).take()
+}
+
+/// Off the paths that build (the report, each second): makes blocks ahead
+/// with `make` while fewer than wanted are spare, and lets go one that lay
+/// `idle_ms` past those. The lock is not held while a block is made or let
+/// go.
+pub(crate) fn spare_blocks_tick(idle_ms: u64, mut make: impl FnMut() -> Option<Structures>) {
+    let (n, gone) = {
+        let mut spare = lock(&SPARE_BLOCKS);
+        if !spare.on {
+            return;
+        }
+        spare.tick(now(), idle_ms)
+    };
+    if let Some(Structures(buffer, _)) = gone {
+        crate::host::retire_resource(buffer);
+    }
+    for _ in 0..n {
+        let Some(block) = make() else { break };
+        let mut spare = lock(&SPARE_BLOCKS);
+        spare.counts[2] += 1;
+        let at = now();
+        spare.blocks.push((block, at));
+    }
+}
+
+/// For the report: spare blocks of structures now, kept ready, the most
+/// kept, and [`SpareBlocks::counts`].
+pub(crate) fn spare_blocks() -> (usize, usize, usize, [u64; 5]) {
+    let spare = lock(&SPARE_BLOCKS);
+    (spare.blocks.len(), spare.ready, spare.most, spare.counts)
 }
 
 /// A piece for a structure of `bytes` (rounded up to [`STRUCTURE_GRAIN`])
@@ -1685,6 +1837,7 @@ pub(crate) unsafe fn texture_with_growth(
                 Alignment: 0,
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
             };
+            crate::host::made_by(crate::host::MadeBy::Heap, BLOCK);
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
             if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
@@ -1757,6 +1910,37 @@ pub(crate) unsafe fn texture_with_growth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_HW_RT_POOL`'s spare blocks of structures: off, everything
+    /// goes as before; on, blocks that come back are kept up to the most,
+    /// taken last first, a miss raises how many are kept ready, and one that
+    /// lay past those goes at a tick.
+    #[test]
+    fn spare_blocks_are_kept_made_ahead_and_let_go() {
+        let mut off: SpareBlocks<u32> = SpareBlocks::new();
+        assert_eq!(off.keep(vec![1, 2], 0), [1, 2]);
+        assert_eq!(off.take(), None);
+        assert_eq!(off.counts, [0; 5], "off: not counted");
+        let mut on: SpareBlocks<u32> = SpareBlocks::new();
+        (on.on, on.most) = (true, 3);
+        assert_eq!(on.tick(0, 1000), (1, None), "one made ahead from the start");
+        assert_eq!(on.take(), None, "none spare: a miss");
+        assert_eq!(on.take(), None);
+        assert_eq!(on.tick(10, 1000), (2, None), "two misses: three ready, at most two made at once");
+        assert_eq!(on.ready, 3);
+        assert_eq!(on.keep(vec![1, 2, 3, 4], 20), [4], "past the most");
+        assert_eq!(on.take(), Some(3));
+        assert!(on.keep(vec![3], 30).is_empty());
+        assert_eq!(on.counts, [1, 2, 0, 4, 1]);
+        // Calm for a while: fewer kept ready, and what lay past them goes.
+        assert_eq!(on.tick(10 + SPARE_CALM_MS, 1000), (0, Some(1)));
+        assert_eq!(on.ready, 2);
+        assert_eq!(on.tick(10 + SPARE_CALM_MS + 1, 1000), (0, None), "the rest are the ready ones");
+        assert_eq!(on.tick(10 + 2 * SPARE_CALM_MS + 1, 1000), (0, Some(2)));
+        assert_eq!(on.ready, 1);
+        assert_eq!(on.tick(10 + 4 * SPARE_CALM_MS, 1000), (0, None), "never fewer than one ready");
+        assert_eq!(on.blocks.len(), 1);
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
