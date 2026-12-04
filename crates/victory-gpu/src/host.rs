@@ -7761,6 +7761,32 @@ struct Presenter {
 /// ("victory-meter"), so presenting goes on. Their counters are taken a moment
 /// later than the frames they are divided by; they are only logged. Never
 /// waits: the thread takes them in order.
+/// Every 5 s, lod-black D2 and D3: textures sampled while their host copy
+/// was blank ([`crate::blankwatch`]), and the census of the slots the title
+/// wrote with a texture view that we show nothing of
+/// (`HostHeap::null_census`).
+fn lod_black_line() {
+    let [blank, said, still, still_said] =
+        [0, 1, 2, 3].map(|i| crate::blankwatch::BLANK_SEEN[i].load(Ordering::Relaxed));
+    let census = crate::descriptor::with_view_heap(|heap| heap.null_census());
+    let [picked, stale, gone, waiting, unmade] = census.unwrap_or_default();
+    tracing::info!(
+        picked,
+        null_stale = stale,
+        null_gone = gone,
+        null_waiting = waiting,
+        null_unmade = unmade,
+        blank_uploads = blank,
+        blank_textures_said = said,
+        still_blank_at_third_look = still,
+        still_blank_said = still_said,
+        census = census.is_some(),
+        "lod-black: slots picked by index the title wrote with a texture view, shown null now: {} \
+         ({stale} made stale, {gone} memory gone, {waiting} waiting for an upload, {unmade} not made)",
+        stale + gone + waiting + unmade
+    );
+}
+
 fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     type Lines = Box<dyn FnOnce() + Send>;
     static TO: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Lines>>>> = OnceLock::new();
@@ -7954,9 +7980,11 @@ impl Meter {
             // Over the same frames as the counts above.
             #[cfg(feature = "diagnostics")]
             let drops = crate::pipeline::take_drops();
+            crate::descriptor::host::stale_samples_check();
             if !five {
                 return;
             }
+            lod_black_line();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -7969,6 +7997,10 @@ impl Meter {
                         .map(|c| c.load(Ordering::Relaxed));
                 let [same, parts, tails] =
                     [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
+                let [stale_same, stale_other, stale_kept] = [0, 1, 2]
+                    .map(|i| crate::descriptor::host::STALE_KINDS[i].load(Ordering::Relaxed));
+                let [there_looked, there, there_null, there_not] = [0, 1, 2, 3]
+                    .map(|i| crate::descriptor::host::STALE_THERE[i].load(Ordering::Relaxed));
                 tracing::info!(
                     full_upload_rechecks = rechecks,
                     max_overdue_frames = overdue,
@@ -7978,7 +8010,11 @@ impl Meter {
                          {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
                          the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
-                         {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
+                         {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there \
+                         ({stale_same} at its start with another length, {stale_other} at another start within 4 KiB; \
+                         {stale_kept} kept at the same start by VICTORY_STALE_SAME_START=keep; of {there_looked} made null and \
+                         looked at 2 s later, {there} with their texture's memory still mapped and unchanged, {there_null} of them \
+                         still null, {there_not} unmapped or changed), \
                          {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
                          {} made slots found unmapped and made null",
                     crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),

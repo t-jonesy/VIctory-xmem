@@ -237,7 +237,20 @@ pub(crate) struct HostHeap {
     /// any other view needs nothing of `placed`.
     spanned: Slots,
     content: std::sync::Arc<ContentWrites>,
+    /// Per title slot, for the null-shown census ([`HostHeap::null_census`]):
+    /// [`NULL_TEXTURE`] if the title's last write was a texture view a pass
+    /// may upload, with [`NULL_STALE`] or [`NULL_GONE`] once its host slot
+    /// was made null as stale or as its memory went. A write clears the
+    /// reasons. Empty in sampler heaps.
+    null_why: Box<[std::sync::atomic::AtomicU8]>,
 }
+
+/// [`HostHeap::null_why`]: the slot holds a texture view.
+const NULL_TEXTURE: u8 = 1;
+/// Made null as stale ([`HostHeap::unmake_stale`]).
+const NULL_STALE: u8 = 2;
+/// Made null as its memory went ([`HostHeap::texture_slot_gone`]).
+const NULL_GONE: u8 = 4;
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
 /// texture code, which has no heap at hand ([`first_viewed`]).
@@ -534,7 +547,9 @@ fn record_key(handle: u64) -> u64 {
 /// No host heap is needed, so it is tested without one.
 #[derive(Default)]
 pub(crate) struct Spans {
-    by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
+    /// Per start: the end, the slots, and the shape of the texture first
+    /// noted there ([`Shape`], for the census lines).
+    by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>, Shape)>,
     by_slot: std::collections::HashMap<u32, u64>,
     /// The level each slot's view starts at, and where what it is read from
     /// ends ([`Spans::shows`]).
@@ -543,13 +558,114 @@ pub(crate) struct Spans {
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
     sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
+    /// `VICTORY_STALE_SAME_START=keep` ([`keep_same_start`]): a view at
+    /// the start of an older one with another length leaves the older
+    /// one's slots as they are.
+    keep_same_start: bool,
 }
+
+/// A placed texture's shape for the stale census: width, height, layers
+/// and levels (levels in the high half), format: words 4, 6, 7 and 8 of its
+/// resource description. All 0: not known.
+pub(crate) type Shape = [u32; 4];
+
+/// The shape words of resource description `desc` ([`Shape`]).
+pub(crate) fn shape_of(desc: &[u32; 14]) -> Shape {
+    [desc[4], desc[6], desc[7], desc[8]]
+}
+
+/// `VICTORY_STALE_SAME_START=keep` (off by default): a placed texture view
+/// written at the very start of an older view of other length does not make
+/// the older view's slots stale (null, and out of the queue). Test switch for
+/// distant objects that render black (lod-black H1): a title that streams a
+/// texture's levels in place may keep a view of the levels it had (a far
+/// LOD's material) next to the view of the whole texture, at one start.
+pub(crate) fn keep_same_start() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = std::env::var("VICTORY_STALE_SAME_START").is_ok_and(|v| v.trim() == "keep");
+        if keep {
+            tracing::info!(
+                "VICTORY_STALE_SAME_START=keep: a placed texture view at the start of another with another length leaves that one's slots shown and queued"
+            );
+        }
+        keep
+    })
+}
+
+/// Since the start, slots of placed texture views found clashing with a
+/// newer view ([`Spans::note`]): made stale as it starts at the same address
+/// with another length; made stale as it starts elsewhere within
+/// [`HEAD`]; and left as they were (same start, another length) under
+/// `VICTORY_STALE_SAME_START=keep`.
+pub(crate) static STALE_KINDS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The first bytes of a placed texture that are its own: the 4 KiB block
 /// its smallest levels share. (Of 129
 /// pairs of overlapping neighbours in the listings of runs 188 and 189,
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
+
+/// The first 48 clashes of a newer placed texture view (slot `index`,
+/// `[start, end)`, `shape`) with an older span at `at` are said with both
+/// spans and shapes, to tell a replacement from a neighbour in one
+/// launch's log: those of views at address 0 (some at load) are left out,
+/// and they used all 48 before. `kept`: the older one's slots are left as
+/// they were (`VICTORY_STALE_SAME_START=keep`).
+fn say_clash(
+    index: u32,
+    start: u64,
+    end: u64,
+    shape: Shape,
+    at: u64,
+    span: &(u64, std::collections::BTreeSet<u32>, Shape),
+    kept: bool,
+) {
+    const LOW: u64 = 0x1_0000;
+    if start < LOW || at < LOW {
+        return;
+    }
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 48 {
+        return;
+    }
+    let (old_end, slots, old) = span;
+    let first_slot = slots.iter().next().copied().unwrap_or(u32::MAX);
+    let kind = if at == start {
+        "same start, other length"
+    } else {
+        "other start"
+    };
+    tracing::info!(
+        slot = index,
+        kind,
+        kept,
+        start = format_args!("{start:#x}"),
+        end = format_args!("{end:#x}"),
+        shape = format_args!(
+            "{}x{} levels {} layers {} format {}",
+            shape[0],
+            shape[1],
+            shape[2] >> 16,
+            shape[2] & 0xffff,
+            shape[3]
+        ),
+        stale_start = format_args!("{at:#x}"),
+        stale_end = format_args!("{old_end:#x}"),
+        stale_shape = format_args!(
+            "{}x{} levels {} layers {} format {}",
+            old[0],
+            old[1],
+            old[2] >> 16,
+            old[2] & 0xffff,
+            old[3]
+        ),
+        stale_slots = slots.len(),
+        stale_slot = first_slot,
+        "a placed texture view makes older views of other memory stale"
+    );
+}
 
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
@@ -592,9 +708,29 @@ impl Spans {
     /// out of the queue and off the card, for good.) Otherwise (a draw made
     /// the slot from what it held) a view that clashes with other spans is
     /// left out.
+    ///
+    /// With [`Spans::keep_same_start`] a view at the same start with
+    /// another length is not stale: both views' slots share the span,
+    /// which then ends where the longer of them does (what memory names
+    /// its slots is then the most either reads; an extra upload at most).
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
-        let same = |span: Option<&(u64, std::collections::BTreeSet<u32>)>| {
-            span.is_some_and(|s| s.0 == end)
+        self.note_shaped(index, start, end, newer, [0; 4])
+    }
+
+    /// [`Spans::note`], with the shape of the texture the view is of
+    /// ([`Shape`]), said in the stale census.
+    fn note_shaped(
+        &mut self,
+        index: u32,
+        start: u64,
+        end: u64,
+        newer: bool,
+        shape: Shape,
+    ) -> Vec<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let keep = self.keep_same_start;
+        let same = |span: Option<&(u64, std::collections::BTreeSet<u32>, Shape)>| {
+            span.is_some_and(|s| s.0 == end || keep && s.0 >= end)
         };
         if self.by_slot.get(&index) == Some(&start) && same(self.by_start.get(&start)) {
             return Vec::new();
@@ -611,38 +747,40 @@ impl Spans {
             .collect();
         let mut stale = Vec::new();
         for at in clashing {
-            if at == start && same(self.by_start.get(&at)) {
+            let span = self.by_start.get(&at);
+            if at == start && same(span) {
                 continue;
             }
-            if !newer {
+            // The same start with another length: kept, under the switch.
+            let kept = keep && at == start;
+            if kept || !newer {
+                if kept && newer {
+                    let slots = span.map_or(0, |s| s.1.len());
+                    STALE_KINDS[2].fetch_add(slots as u64, Relaxed);
+                    if let Some(span) = span {
+                        say_clash(index, start, end, shape, at, span, true);
+                    }
+                }
+                if kept {
+                    continue;
+                }
                 return stale;
             }
-            if let Some((old_end, slots)) = self.by_start.remove(&at) {
-                // The first of them are said with both spans, to tell a
-                // replacement from a neighbour in one launch's log.
-                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
-                    tracing::info!(
-                        slot = index,
-                        start = format_args!("{start:#x}"),
-                        end = format_args!("{end:#x}"),
-                        stale_start = format_args!("{at:#x}"),
-                        stale_end = format_args!("{old_end:#x}"),
-                        stale_slots = slots.len(),
-                        "a placed texture view makes older views of other memory stale"
-                    );
-                }
-                for slot in slots {
+            if let Some(span) = self.by_start.remove(&at) {
+                STALE_KINDS[usize::from(at != start)].fetch_add(span.1.len() as u64, Relaxed);
+                say_clash(index, start, end, shape, at, &span, false);
+                for slot in span.1 {
                     self.by_slot.remove(&slot);
                     stale.push(slot);
                 }
             }
         }
-        self.by_start
+        let span = self
+            .by_start
             .entry(start)
-            .or_insert_with(|| (end, Default::default()))
-            .1
-            .insert(index);
+            .or_insert_with(|| (end, Default::default(), shape));
+        span.0 = span.0.max(end);
+        span.1.insert(index);
         self.by_slot.insert(index, start);
         stale
     }
@@ -805,6 +943,153 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 /// ranges; and made slots whose memory was found unmapped (made null).
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A host slot made null as stale ([`HostHeap::unmake_stale`]), looked at
+/// again 2 s later ([`stale_samples_check`]): whether the memory of the
+/// texture it showed is still mapped and unchanged, a texture still there
+/// that we show black (lod-black D1).
+struct StaleSample {
+    slot: u32,
+    at: u64,
+    len: u64,
+    /// When it was made null (`crate::host::now_ms`).
+    blanked: u64,
+    /// The first look's print and mapped bytes (print 0: not looked yet).
+    print: u64,
+    mapped: u64,
+}
+
+/// At most this many samples wait at once: a few dozen a second are looked
+/// at, of the hundreds of slots made stale (a look reads 12 KiB).
+const STALE_SAMPLES_MOST: usize = 64;
+static STALE_SAMPLES: Mutex<Vec<StaleSample>> = Mutex::new(Vec::new());
+/// How many wait (so a full list costs a slot made null no lock).
+static STALE_SAMPLES_WAITING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Since the start, of the slots made null as stale that were sampled: how
+/// many were looked at 2 s later, how many of those found their texture's
+/// memory still mapped and unchanged ("nulled while its texture is still
+/// there"), how many of those the title had not written again by then (still
+/// shown null), and how many found it unmapped or changed.
+pub(crate) static STALE_THERE: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Host slot `slot`, made from the record `key`, was made null as stale:
+/// sampled for [`stale_samples_check`] if there is room. On the writing
+/// thread: no look at memory here.
+fn stale_sample(slot: u32, key: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if STALE_SAMPLES_WAITING.load(Relaxed) >= STALE_SAMPLES_MOST {
+        return;
+    }
+    let Some(View::Placed(false, resource, desc)) = view_at(key as u32, (key >> 32) as u32) else {
+        return;
+    };
+    if resource[0] == 1 {
+        return;
+    }
+    let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let len = crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc))
+        .unwrap_or(0);
+    if at == 0 || len == 0 {
+        return;
+    }
+    let mut samples = STALE_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if samples.len() >= STALE_SAMPLES_MOST {
+        return;
+    }
+    if samples.capacity() == 0 {
+        samples.reserve_exact(STALE_SAMPLES_MOST);
+    }
+    samples.push(StaleSample {
+        slot,
+        at,
+        len,
+        blanked: crate::host::now_ms(),
+        print: 0,
+        mapped: 0,
+    });
+    STALE_SAMPLES_WAITING.store(samples.len(), Relaxed);
+}
+
+/// A print of title memory `[at, at + len)` without side effects (nothing
+/// followed or watched): three 4 KiB windows, at its start, middle and end,
+/// read through the copy that stands unmapped pages; and how many of its
+/// bytes are mapped.
+pub(crate) fn quiet_print(at: u64, len: u64) -> (u64, u64) {
+    const WINDOW: u64 = 4096;
+    let mapped = crate::texture::mapped_bytes(at as *const u8, len as usize);
+    let mut buf = [0u8; WINDOW as usize];
+    let mut print = 0u128;
+    for from in [0, (len / 2) & !0xfff, len.saturating_sub(WINDOW)] {
+        let bytes = WINDOW.min(len - from.min(len)) as usize;
+        buf[..bytes].fill(0);
+        crate::host::copy_mapped(
+            buf.as_mut_ptr(),
+            at.saturating_add(from) as *const u8,
+            bytes,
+            false,
+        );
+        print = print.rotate_left(37) ^ crate::texture::digest(&buf[..bytes]).0;
+    }
+    ((print as u64 ^ (print >> 64) as u64) | 1, mapped)
+}
+
+/// Looks at the sampled stale slots ([`stale_sample`]): first as soon as
+/// can be (the print to compare with), then again 2 s after each was made
+/// null. On the meter thread, about once a second.
+pub(crate) fn stale_samples_check() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const AFTER_MS: u64 = 2000;
+    let now = crate::host::now_ms();
+    let mut samples = std::mem::take(&mut *STALE_SAMPLES.lock().unwrap_or_else(|e| e.into_inner()));
+    if samples.is_empty() {
+        return;
+    }
+    let mut there: Vec<u32> = Vec::new();
+    samples.retain_mut(|s| {
+        if s.print == 0 {
+            (s.print, s.mapped) = quiet_print(s.at, s.len);
+            if s.mapped == 0 {
+                STALE_THERE[0].fetch_add(1, Relaxed);
+                STALE_THERE[3].fetch_add(1, Relaxed);
+                return false;
+            }
+            return true;
+        }
+        if now.saturating_sub(s.blanked) < AFTER_MS {
+            return true;
+        }
+        let (print, mapped) = quiet_print(s.at, s.len);
+        STALE_THERE[0].fetch_add(1, Relaxed);
+        if mapped != 0 && mapped == s.mapped && print == s.print {
+            STALE_THERE[1].fetch_add(1, Relaxed);
+            there.push(s.slot);
+        } else {
+            STALE_THERE[3].fetch_add(1, Relaxed);
+        }
+        false
+    });
+    // Still shown null: the slot not made again since.
+    if !there.is_empty() {
+        let null = crate::descriptor::with_view_heap(|heap| {
+            there
+                .iter()
+                .filter(|&&slot| heap.made.get(slot) == Some(0))
+                .count()
+        })
+        .unwrap_or(0);
+        STALE_THERE[2].fetch_add(null as u64, Relaxed);
+    }
+    let mut waiting = STALE_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    // (Samples taken meanwhile go after the older ones, room permitting.)
+    let newer = std::mem::take(&mut *waiting);
+    samples.extend(newer);
+    samples.truncate(STALE_SAMPLES_MOST);
+    STALE_SAMPLES_WAITING.store(samples.len(), Relaxed);
+    *waiting = samples;
+}
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
 /// about to write it through the kernel (`crate::watch`): the placed
@@ -1874,7 +2159,10 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             placed: {
-                let spans = std::sync::Arc::<Mutex<Spans>>::default();
+                let spans = std::sync::Arc::new(Mutex::new(Spans {
+                    keep_same_start: !sampler && keep_same_start(),
+                    ..Default::default()
+                }));
                 if !sampler {
                     PLACED_SPANS
                         .lock()
@@ -1893,6 +2181,9 @@ impl HostHeap {
                 inbox
             },
             spanned: Slots::new((count + extra) as usize),
+            null_why: (0..if sampler { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2498,6 +2789,7 @@ impl HostHeap {
             }
         }
         self.unmake(index);
+        self.null_because(index, NULL_GONE);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -2772,7 +3064,59 @@ impl HostHeap {
             let _made = self.made.lock(slot);
             if self.made.get(slot) == Some(key) {
                 self.unmake(slot);
+                stale_sample(slot, key);
             }
+        }
+    }
+
+    /// The null-shown census (lod-black D3): of the title slots whose last
+    /// write was a texture view a pass may upload, those not read through a
+    /// table lately (picked by index), and of them those whose host slot
+    /// shows nothing of it now (made from no record: null, or the neutral
+    /// texture while it waits), by why: made stale ([`Spans::note`]),
+    /// made null as its memory went ([`HostHeap::texture_slot_gone`]),
+    /// waiting in the queue for an upload, or none of these (not made).
+    /// On the meter thread, every 5 s: one pass over a byte per slot.
+    pub(crate) fn null_census(&self) -> [u64; 5] {
+        use std::sync::atomic::Ordering::Relaxed;
+        let frame = crate::frame::current();
+        let mut picked = 0;
+        let mut nulls: Vec<(u32, u8)> = Vec::new();
+        for (index, why) in self.null_why.iter().enumerate() {
+            let why = why.load(Relaxed);
+            if why & NULL_TEXTURE == 0 {
+                continue;
+            }
+            let index = index as u32;
+            if self.tabled_lately(index, frame) {
+                continue;
+            }
+            picked += 1;
+            if self.made.get(index) == Some(0) {
+                nulls.push((index, why));
+            }
+        }
+        let mut counts = [picked, 0, 0, 0, 0];
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for (index, why) in nulls {
+            let reason = if why & NULL_STALE != 0 {
+                1
+            } else if why & NULL_GONE != 0 {
+                2
+            } else if textures.slots.contains_key(&index) {
+                3
+            } else {
+                4
+            };
+            counts[reason] += 1;
+        }
+        counts
+    }
+
+    /// Host slot `index` was made null for `why` ([`HostHeap::null_why`]).
+    fn null_because(&self, index: u32, why: u8) {
+        if let Some(w) = self.null_why.get(index as usize) {
+            w.fetch_or(why, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2913,6 +3257,12 @@ impl HostHeap {
             _ => false,
         };
         self.queue_texture(index, texture, seen, crate::frame::current());
+        if let Some(why) = self.null_why.get(index as usize) {
+            let now = if texture { NULL_TEXTURE } else { 0 };
+            if why.load(std::sync::atomic::Ordering::Relaxed) != now {
+                why.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -2963,7 +3313,8 @@ impl HostHeap {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     self.spanned.put(index);
-                    let stale = placed.note(index, start, end, !seen);
+                    let stale =
+                        placed.note_shaped(index, start, end, !seen, shape_of(resource));
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)
@@ -2984,6 +3335,8 @@ impl HostHeap {
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             for &(slot, _) in &stale {
                 textures.remove(slot);
+                // (Made null by the caller if made; else never shown.)
+                self.null_because(slot, NULL_STALE);
             }
         }
         let stride = view.and_then(view_stride);
@@ -6094,6 +6447,40 @@ mod tests {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    /// `VICTORY_STALE_SAME_START=keep`: a view at the start of another with
+    /// another length leaves the other's slots, and their span ends where
+    /// the longer view does; a view at another start within 4 KiB makes
+    /// all of them stale as before.
+    #[test]
+    fn keep_same_start_leaves_the_other_length() {
+        let mut spans = Spans {
+            keep_same_start: true,
+            ..Default::default()
+        };
+        let at = 0x7_0000_0000u64;
+        assert!(spans.note(1, at, at + 0x2c000, true).is_empty());
+        assert!(spans.note(2, at + 0x2000, at + 0x2e000, true).is_empty());
+        // Another length from the same start: slot 1 stays.
+        assert!(spans.note(3, at, at + 0xb000, true).is_empty());
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [1, 2, 3]);
+        assert_eq!(spans.by_start.get(&at).map(|s| s.0), Some(at + 0x2c000));
+        // Either written again: nothing is stale.
+        assert!(spans.note(3, at, at + 0xb000, true).is_empty());
+        assert!(spans.note(1, at, at + 0x2c000, true).is_empty());
+        assert_eq!(spans.slots_at(at), [1, 3]);
+        // A start inside the first 4 KiB: both stale, slot 2 not.
+        assert_eq!(spans.note(4, at + 0x800, at + 0x1800, true), [1, 3]);
+        // A draw's view of another length at the same start joins it.
+        assert!(spans.note(5, at + 0x800, at + 0x2000, false).is_empty());
+        assert_eq!(spans.by_slot.get(&5), Some(&(at + 0x800)));
+        assert_eq!(spans.slots_at(at + 0x800), [4, 5]);
+        let mut left = spans.slots_in(0, u64::MAX);
+        left.sort_unstable();
+        assert_eq!(left, [2, 4, 5]);
     }
 
     /// A slot written with another texture leaves its old span; the same

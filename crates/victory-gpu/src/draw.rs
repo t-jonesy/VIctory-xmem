@@ -3854,6 +3854,13 @@ impl State {
                     let watch = watch.filter(|&since| since != 0);
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
                         (None, _) if blank => {
+                            crate::blankwatch::still_blank(
+                                heap.handle(index).and_then(crate::descriptor::view).as_ref(),
+                                index,
+                                looks.saturating_add(1),
+                                at,
+                                len,
+                            );
                             let wait = BLANK_RECHECK_FRAMES << looks.min(3);
                             host.texture_slot_recheck(
                                 index,
@@ -4106,6 +4113,12 @@ impl State {
                     }
                     if blank {
                         HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                        crate::blankwatch::uploaded_blank(
+                            heap.handle(index).and_then(crate::descriptor::view).as_ref(),
+                            index,
+                            at,
+                            len,
+                        );
                     }
                     host.texture_slot_recheck(
                         index,
@@ -4131,6 +4144,12 @@ impl State {
                         });
                         if blank {
                             HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                            crate::blankwatch::uploaded_blank(
+                                heap.handle(index).and_then(crate::descriptor::view).as_ref(),
+                                index,
+                                at,
+                                len,
+                            );
                         }
                         host.texture_slot_recheck(
                             index,
@@ -4297,6 +4316,12 @@ impl State {
                     });
                     if blank {
                         HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                        crate::blankwatch::uploaded_blank(
+                            heap.handle(index).and_then(crate::descriptor::view).as_ref(),
+                            index,
+                            at,
+                            len,
+                        );
                     }
                     host.texture_slot_recheck(
                         index,
