@@ -1404,8 +1404,22 @@ fn table_entries(cap: u32, live: &[(u64, u64)]) -> (Vec<[u64; 2]>, Vec<usize>) {
 
 /// [`table_entries`]' table, `placed` told each structure that fits: its
 /// place in `live` and its slot.
-fn table_entries_with(cap: u32, live: &[(u64, u64)], mut placed: impl FnMut(usize, usize)) -> Vec<[u64; 2]> {
-    let mut entries = vec![[0u64, 0u64]; cap as usize];
+fn table_entries_with(cap: u32, live: &[(u64, u64)], placed: impl FnMut(usize, usize)) -> Vec<[u64; 2]> {
+    let mut entries = Vec::new();
+    table_entries_into(&mut entries, cap, live, placed);
+    entries
+}
+
+/// [`table_entries_with`] into `entries`, made `cap` slots again (its
+/// memory kept: `VICTORY_HW_RT_TABLE_ONCE`).
+fn table_entries_into(
+    entries: &mut Vec<[u64; 2]>,
+    cap: u32,
+    live: &[(u64, u64)],
+    mut placed: impl FnMut(usize, usize),
+) {
+    entries.clear();
+    entries.resize(cap as usize, [0u64, 0u64]);
     let mask = (cap - 1) as usize;
     'live: for (i, &(key, host)) in live.iter().enumerate() {
         if key == 0 {
@@ -1421,7 +1435,6 @@ fn table_entries_with(cap: u32, live: &[(u64, u64)], mut placed: impl FnMut(usiz
             slot = (slot + 1) & mask;
         }
     }
-    entries
 }
 
 /// The most slots the remap looks at for one key (the shader too).
@@ -5039,7 +5052,61 @@ struct CachedBlasTable {
     /// BLASes that found no slot (never with the table's sizing), or had no
     /// buffer: a bug.
     left_out: usize,
+    /// `VICTORY_HW_RT_TABLE_ONCE`: `entries` as written into upload memory
+    /// for `version`, which every remap step of that version is given
+    /// (none: made again, or the switch off, or marks with a stamp a step).
+    written: Option<Arc<TablePiece>>,
 }
+
+/// `VICTORY_HW_RT_TABLE_ONCE=1` (off by default): a remap table is written
+/// into upload memory once a version of the ledger's BLASes and given to
+/// every TLAS step of that version, which reads it as it stands (the card
+/// only reads it). Without it every step writes its own copy: the table is
+/// `cap` slots of 16 bytes (32768 for 11k BLASes, 512 KiB), about four
+/// TLAS steps a frame against one change of version. Not with
+/// `VICTORY_HW_RT_NAMED`, whose table ends with each step's own stamp.
+/// The table's slots are also made again into the same memory, not a new
+/// allocation each version.
+fn table_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_HW_RT_TABLE_ONCE");
+        if on {
+            tracing::info!("VICTORY_HW_RT_TABLE_ONCE=1: a remap table is written once a version of the ledger");
+        }
+        on
+    })
+}
+
+/// Whether a remap step writes the table into new upload memory: always
+/// without [`table_once`] or with a stamp (`VICTORY_HW_RT_NAMED`), else
+/// only when the version's table was not written yet.
+fn table_written_again(once: bool, stamped: bool, written: bool) -> bool {
+    !once || stamped || !written
+}
+
+/// `VICTORY_HW_RT_COMPACT_BATCH=1` (off by default): the compactions of a
+/// card point ([`interlude`]) are recorded as one batch between two UAV
+/// barriers, not each between two of its own. Each copies a structure its
+/// list finished into a new one of its own: none reads what another
+/// writes.
+fn compact_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_HW_RT_COMPACT_BATCH");
+        if on {
+            tracing::info!("VICTORY_HW_RT_COMPACT_BATCH=1: a card point's compactions between two barriers");
+        }
+        on
+    })
+}
+
+/// Remap tables and compaction barriers, since the start: 0 tables made
+/// again, 1 µs making them, 2 the longest (µs), 3 tables written into upload
+/// memory, 4 their bytes, 5 µs writing them, 6 steps given a table written
+/// before (`VICTORY_HW_RT_TABLE_ONCE`), 7 compaction copies recorded at card
+/// points, 8 UAV barriers recorded around them.
+static TABLE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// The indirect arguments of a TLAS's instance remap ([`REMAP_HLSL`]): the
 /// table's address (root SRV `t1`), its mask (root constant 1), the groups.
@@ -5081,7 +5148,7 @@ impl Drop for TablePiece {
 #[derive(Default)]
 struct RemapRun {
     number: u64,
-    piece: Option<TablePiece>,
+    piece: Option<Arc<TablePiece>>,
     refs: Option<Arc<BlasRefs>>,
 }
 
@@ -5734,6 +5801,23 @@ pub(crate) fn report_line(frames: f64) {
         k(8),
         k(9) >> 20,
         k(10) >> 20,
+    );
+    let t = |i: usize| TABLE[i].load(Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT remap tables (VICTORY_HW_RT_TABLE_ONCE {}; since the start): made again {} in {} ms (longest {} \
+         us), written {} ({} MB) in {} ms, steps given one written before {}; compaction copies at card points {} \
+         under {} barriers (VICTORY_HW_RT_COMPACT_BATCH {})",
+        if table_once() { "on" } else { "off" },
+        t(0),
+        t(1) / 1000,
+        t(2),
+        t(3),
+        t(4) >> 20,
+        t(5) / 1000,
+        t(6),
+        t(7),
+        t(8),
+        if compact_batch() { "on" } else { "off" },
     );
     tracing::info!(
         "hardware RT updatable structures in the tap's map by their last update asked: under 1 s ago {} ({} MB), 1 \
@@ -7904,6 +7988,11 @@ impl HwRtManager {
         // which its remap marks the structures it finds with.)
         let stamp = self.marks.as_ref().map(|_| mark_book().next_stamp(now_ms()));
         if cached.version != ledger.version || cached.refs.is_none() {
+            let made_at = std::time::Instant::now();
+            // (Its piece holds the table of another version.)
+            if let Some(old) = cached.written.take() {
+                retire(old);
+            }
             let mut live = Vec::new();
             let mut hosts = Vec::new();
             // (A BLAS reaches the ledger only through a build or copy whose
@@ -7929,6 +8018,13 @@ impl HwRtManager {
             // The table at its load factor of at most a half.
             let cap = ((live.len() + 1024) * 2).next_power_of_two().max(4096) as u32;
             let (entries, named) = match stamp {
+                // (`VICTORY_HW_RT_TABLE_ONCE`: into the last table's memory.)
+                None if table_once() => {
+                    let mut entries = std::mem::take(&mut cached.entries);
+                    let mut named = Vec::with_capacity(live.len());
+                    table_entries_into(&mut entries, cap, &live, |i, _| named.push(i));
+                    (entries, named)
+                }
                 None => table_entries(cap, &live),
                 // An index a slot for the marks: its structure's own, kept
                 // from table to table with its entry of the ledger.
@@ -7968,31 +8064,55 @@ impl HwRtManager {
             if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held })) {
                 retire(old);
             }
+            let us = made_at.elapsed().as_micros() as u64;
+            TABLE[0].fetch_add(1, Ordering::Relaxed);
+            TABLE[1].fetch_add(us, Ordering::Relaxed);
+            TABLE[2].fetch_max(us, Ordering::Relaxed);
         }
         let cap = cached.cap;
-        // (With marks, the slots' indices and the stamp follow the slots.)
-        let bytes = u64::from(cap) * if stamp.is_some() { 20 } else { 16 } + if stamp.is_some() { 4 } else { 0 };
-        let Some(piece) = self.table_piece(bytes) else {
-            NOT_DONE.fetch_add(1, Ordering::Relaxed);
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
+        let piece = if table_written_again(table_once(), stamp.is_some(), cached.written.is_some()) {
+            let written_at = std::time::Instant::now();
+            // (With marks, the slots' indices and the stamp follow the slots.)
+            let bytes = u64::from(cap) * if stamp.is_some() { 20 } else { 16 } + if stamp.is_some() { 4 } else { 0 };
+            let Some(piece) = self.table_piece(bytes) else {
+                NOT_DONE.fetch_add(1, Ordering::Relaxed);
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                    tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
+                }
+                return None;
+            };
+            // SAFETY: the piece holds `cap` slots (and with marks their
+            // indices and the stamp), written here before any list names it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), piece.ptr.cast::<[u64; 2]>(), cap as usize);
+                if let Some(stamp) = stamp {
+                    // (The piece holds `cap * 20 + 4` bytes then; the indices
+                    // are made with the slots, as many.)
+                    assert_eq!(cached.indices.len(), cap as usize, "an index a slot");
+                    let after = piece.ptr.add(cap as usize * 16).cast::<u32>();
+                    std::ptr::copy_nonoverlapping(cached.indices.as_ptr(), after, cap as usize);
+                    after.add(cap as usize).write_unaligned(stamp);
+                }
             }
-            return None;
+            TABLE[3].fetch_add(1, Ordering::Relaxed);
+            TABLE[4].fetch_add(bytes, Ordering::Relaxed);
+            TABLE[5].fetch_add(written_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let piece = Arc::new(piece);
+            // (`VICTORY_HW_RT_TABLE_ONCE`: the steps of this version after
+            // this one are given it as written. Never with a stamp.)
+            if table_once() && stamp.is_none() {
+                cached.written = Some(piece.clone());
+            }
+            piece
+        } else {
+            TABLE[6].fetch_add(1, Ordering::Relaxed);
+            // (Checked by `table_written_again`.)
+            cached.written.clone()?
         };
-        // SAFETY: the piece holds `cap` slots; `args` is the remap's
-        // `REMAP_ARGS` bytes of upload memory, which the list keeps while
-        // its steps live.
+        // SAFETY: `args` is the remap's `REMAP_ARGS` bytes of upload
+        // memory, which the list keeps while its steps live.
         unsafe {
-            std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), piece.ptr.cast::<[u64; 2]>(), cap as usize);
-            if let Some(stamp) = stamp {
-                // (The piece holds `cap * 20 + 4` bytes then; the indices
-                // are made with the slots, as many.)
-                assert_eq!(cached.indices.len(), cap as usize, "an index a slot");
-                let after = piece.ptr.add(cap as usize * 16).cast::<u32>();
-                std::ptr::copy_nonoverlapping(cached.indices.as_ptr(), after, cap as usize);
-                after.add(cap as usize).write_unaligned(stamp);
-            }
             args.0.cast::<u64>().write_unaligned(piece.gpu_va);
             args.0.add(8).cast::<u32>().write_unaligned(cap - 1);
         }
@@ -9809,6 +9929,10 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
     let mut registry = mgr.registry.write().unwrap_or_else(|e| e.into_inner());
     let mut ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
     let (mut recorded, mut waiting) = (0, 0u64);
+    // (`VICTORY_HW_RT_COMPACT_BATCH`: the copies, destination and source,
+    // recorded after the look between two barriers.)
+    let batch = compact_batch();
+    let mut copies: Vec<(u64, u64)> = Vec::new();
     tickets.retain(|&va, t| {
         let reg = registry.get(&va).map(|e| (Arc::ptr_eq(&e.host, &t.clone), e.last_seq));
         let why = match verdict(reg, ledger.map.get(&va), &t.view()) {
@@ -9829,18 +9953,24 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
                     COMPACT[15].fetch_add(1, Ordering::Relaxed);
                     return false;
                 };
-                // SAFETY: an open list; the clone (retired past this
-                // submission) and the compacted structure (named by the
-                // ledger from here) live; the size fits.
-                unsafe {
-                    l.ResourceBarrier(&[uav_barrier()]);
-                    l.CopyRaytracingAccelerationStructure(
-                        to.gpu_va,
-                        from.gpu_va,
-                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
-                    );
-                    l.ResourceBarrier(&[uav_barrier()]);
+                if batch {
+                    copies.push((to.gpu_va, from.gpu_va));
+                } else {
+                    // SAFETY: an open list; the clone (retired past this
+                    // submission) and the compacted structure (named by the
+                    // ledger from here) live; the size fits.
+                    unsafe {
+                        l.ResourceBarrier(&[uav_barrier()]);
+                        l.CopyRaytracingAccelerationStructure(
+                            to.gpu_va,
+                            from.gpu_va,
+                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                        );
+                        l.ResourceBarrier(&[uav_barrier()]);
+                    }
+                    TABLE[8].fetch_add(2, Ordering::Relaxed);
                 }
+                TABLE[7].fetch_add(1, Ordering::Relaxed);
                 let Some(old) = ledger.map.get(&va).cloned() else { return false };
                 let placed = Placed { serial: c.serial, host: c.clone(), alias: Some(old.serial), ..old };
                 let event = Event::Compacted { va, from: t.clone.serial, placed };
@@ -9893,6 +10023,24 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
         }
         false
     });
+    if !copies.is_empty() {
+        // SAFETY: an open list; each clone or rehydrate (retired past this
+        // submission) and its compacted structure (named by the ledger from
+        // here) live, sizes fitting; no copy's destination is another's
+        // source (each a new structure of its own).
+        unsafe {
+            l.ResourceBarrier(&[uav_barrier()]);
+            for &(to, from) in &copies {
+                l.CopyRaytracingAccelerationStructure(
+                    to,
+                    from,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                );
+            }
+            l.ResourceBarrier(&[uav_barrier()]);
+        }
+        TABLE[8].fetch_add(2, Ordering::Relaxed);
+    }
     COMPACT[9].store(waiting, Ordering::Relaxed);
     cost(3, started);
     // Then the updatable structures the title stopped updating, built
@@ -10633,6 +10781,41 @@ mod tests {
         }
         assert_eq!(remap_lookup(&table, 0x1234_5678), None);
         assert_eq!(remap_lookup(&table, 0), None);
+    }
+
+    /// `VICTORY_HW_RT_TABLE_ONCE`: a table made again into the memory of a
+    /// larger one of another version is that version's table alone, slot
+    /// for slot as a new one: nothing of the old one is found in it.
+    #[test]
+    fn a_table_made_again_in_place_is_the_table_of_its_own_version() {
+        let old: Vec<(u64, u64)> = (1..=5000u64).map(|k| (k * 0x1_0000, 0xB000_0000 + k * 0x100)).collect();
+        let live: Vec<(u64, u64)> = (2500..=3500u64).map(|k| (k * 0x1_0000, 0xC000_0000 + k * 0x100)).collect();
+        let big = ((old.len() + 1024) * 2).next_power_of_two() as u32;
+        let cap = ((live.len() + 1024) * 2).next_power_of_two() as u32;
+        assert!(cap < big);
+        let mut entries = Vec::new();
+        table_entries_into(&mut entries, big, &old, |_, _| {});
+        let mut named = Vec::new();
+        table_entries_into(&mut entries, cap, &live, |i, _| named.push(i));
+        let (fresh, fresh_named) = table_entries(cap, &live);
+        assert_eq!(entries, fresh, "slot for slot as a new table");
+        assert_eq!(named, fresh_named);
+        for &(k, h) in &live {
+            assert_eq!(remap_lookup(&entries, k), Some(h));
+        }
+        assert_eq!(remap_lookup(&entries, 1 * 0x1_0000), None, "a BLAS only the old version had");
+    }
+
+    /// `VICTORY_HW_RT_TABLE_ONCE`: a step writes a table only when its
+    /// version's is not written yet; with a stamp (`VICTORY_HW_RT_NAMED`)
+    /// or without the switch, every step writes its own.
+    #[test]
+    fn a_table_is_written_once_a_version_only_with_the_switch_and_no_stamp() {
+        assert!(table_written_again(false, false, true));
+        assert!(table_written_again(false, true, false));
+        assert!(table_written_again(true, true, true), "a stamp is each step's own");
+        assert!(table_written_again(true, false, false), "the version's first step");
+        assert!(!table_written_again(true, false, true), "given the one written");
     }
 
     #[test]
