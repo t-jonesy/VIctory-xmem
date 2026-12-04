@@ -116,7 +116,7 @@ step_tools() {
       exit 1
     fi
   fi
-  if ! "$deps/venv/bin/meson" --version >/dev/null 2>&1; then
+  if ! "$deps/venv/bin/python3" -c "import mesonbuild, mako, yaml, packaging" 2>/dev/null; then
     python3 -m venv --clear "$deps/venv"
     "$deps/venv/bin/pip" install -q --disable-pip-version-check meson mako pyyaml packaging
   fi
@@ -127,7 +127,11 @@ step_sdk() {
   fetch "${XWIN[@]}" "$deps/xwin.tar.gz"
   tar -xzf "$deps/xwin.tar.gz" -C "$deps" --strip-components 1 --wildcards '*/xwin'
   echo "fetching the windows sdk"
-  "$deps/xwin" --accept-license --cache-dir "$deps/xwin-cache" splat --use-winsysroot-style --preserve-ms-arch-notation --output "$deps/msvc"
+  # xwin asks to accept Microsoft's SDK license; XWIN_ACCEPT_LICENSE=1
+  # accepts it for you (unattended setups).
+  local accept=()
+  if [ "${XWIN_ACCEPT_LICENSE:-0}" = 1 ]; then accept=(--accept-license); fi
+  "$deps/xwin" ${accept[@]+"${accept[@]}"} --cache-dir "$deps/xwin-cache" splat --use-winsysroot-style --preserve-ms-arch-notation --output "$deps/msvc"
   rm -rf "$deps/xwin-cache" "$deps/xwin.tar.gz" "$deps/xwin"
 }
 
