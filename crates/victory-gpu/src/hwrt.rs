@@ -834,6 +834,12 @@ const LEASE_MIN: u64 = 64 << 10;
 const LEASE_SPARE: u64 = 256 << 20;
 /// How long a spare piece nobody takes is kept (ms).
 const LEASE_IDLE_MS: u64 = 10_000;
+/// With `VICTORY_HW_RT_POOL`: how long a spare piece or block nobody takes
+/// is kept (ms); let go at the report, off the paths that build.
+const POOL_IDLE_MS: u64 = 120_000;
+/// With `VICTORY_HW_RT_POOL`: the most bytes made ahead for one pool at one
+/// report.
+const POOL_STEP: u64 = 128 << 20;
 
 /// Pieces of card memory for the builds' scratch, instances and sanitised
 /// copies, by size (powers of two from [`LEASE_MIN`]). A piece taken is the
@@ -855,14 +861,59 @@ struct LeasePool<T> {
     /// The least `free_bytes` was lately (info only).
     low: LowWater,
     /// Spare pieces let go since the start: 0 for having lain
-    /// [`LEASE_IDLE_MS`], 1 their bytes, 2 for [`LEASE_SPARE`], 3 their
-    /// bytes (info only).
+    /// [`LeasePool::idle_ms`], 1 their bytes, 2 for [`LeasePool::spare`], 3
+    /// their bytes (info only).
     gone: [u64; 4],
+    /// The most bytes of spare pieces kept ([`LEASE_SPARE`] but with
+    /// `VICTORY_HW_RT_POOL`).
+    spare: u64,
+    /// How long a spare piece nobody takes is kept (ms; [`LEASE_IDLE_MS`]
+    /// but with the switch, [`POOL_IDLE_MS`]).
+    idle_ms: u64,
+    /// `VICTORY_HW_RT_POOL`: a piece one size up serves a request when none
+    /// of its size is spare; a piece given back lets go only what is past
+    /// `spare` (those that lay too long go at the report, off the paths
+    /// that build); sizes made anew are made ahead ([`LeasePool::wanted`]).
+    pooled: bool,
+    /// Requests served by a spare piece, and by a piece made anew there and
+    /// then (in play: a creation of the driver's in the frame) with its
+    /// bytes, since the start (info only).
+    hits: u64,
+    misses: u64,
+    miss_bytes: u64,
+    /// Pieces made anew by size (`trailing_zeros` of it) since the last
+    /// [`LeasePool::wanted`].
+    short: [u16; 64],
+    /// Pieces made ahead ([`LeasePool::wanted`]) and their bytes, since the
+    /// start.
+    ahead: [u64; 2],
 }
 
 impl<T> LeasePool<T> {
     const fn new() -> Self {
-        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4] }
+        Self::with(LEASE_SPARE, LEASE_IDLE_MS, false)
+    }
+
+    /// With `VICTORY_HW_RT_POOL`: at most `spare` bytes of spare pieces.
+    const fn pooled(spare: u64) -> Self {
+        Self::with(spare, POOL_IDLE_MS, true)
+    }
+
+    const fn with(spare: u64, idle_ms: u64, pooled: bool) -> Self {
+        Self {
+            free: Vec::new(),
+            free_bytes: 0,
+            low: LowWater::new(),
+            gone: [0; 4],
+            spare,
+            idle_ms,
+            pooled,
+            hits: 0,
+            misses: 0,
+            miss_bytes: 0,
+            short: [0; 64],
+            ahead: [0; 2],
+        }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -881,22 +932,42 @@ impl<T> LeasePool<T> {
         Some(piece)
     }
 
+    /// [`LeasePool::take`], counted; pooled, a piece of twice the size if
+    /// none of `bucket` is spare. The piece's size with it. `None`: the
+    /// caller makes one of `bucket` (counted a miss).
+    fn take_fit(&mut self, bucket: u64, now: u64) -> Option<(u64, T)> {
+        let found = self.take(bucket, now).map(|piece| (bucket, piece)).or_else(|| {
+            let up = bucket.checked_mul(2).filter(|_| self.pooled)?;
+            self.take(up, now).map(|piece| (up, piece))
+        });
+        if found.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+            self.miss_bytes += bucket;
+            let short = &mut self.short[bucket.trailing_zeros() as usize & 63];
+            *short = short.saturating_add(1);
+        }
+        found
+    }
+
     /// `piece` (of size `bucket`) given back at `now`. Returns the spare
-    /// pieces to let go ([`LeasePool::trim`]).
+    /// pieces to let go ([`LeasePool::trim`]; pooled, only those past
+    /// [`LeasePool::spare`]).
     fn give(&mut self, bucket: u64, piece: T, now: u64) -> Vec<T> {
         self.free_bytes += bucket;
         self.free.push((bucket, piece, now));
-        self.trim(now)
+        if self.pooled { self.trim_spare(now, Vec::new()) } else { self.trim(now) }
     }
 
-    /// Takes out the spare pieces that have lain [`LEASE_IDLE_MS`] at `now`,
-    /// then, while there are more than [`LEASE_SPARE`] bytes of them, the
-    /// one given back the longest ago.
+    /// Takes out the spare pieces that have lain [`LeasePool::idle_ms`] at
+    /// `now`, then, while there are more than [`LeasePool::spare`] bytes of
+    /// them, the one given back the longest ago.
     fn trim(&mut self, now: u64) -> Vec<T> {
         let mut gone = Vec::new();
         let mut i = 0;
         while i < self.free.len() {
-            if now.saturating_sub(self.free[i].2) >= LEASE_IDLE_MS {
+            if now.saturating_sub(self.free[i].2) >= self.idle_ms {
                 let (b, piece, _) = self.free.swap_remove(i);
                 self.free_bytes -= b;
                 self.gone[0] += 1;
@@ -906,7 +977,13 @@ impl<T> LeasePool<T> {
                 i += 1;
             }
         }
-        while self.free_bytes > LEASE_SPARE {
+        self.trim_spare(now, gone)
+    }
+
+    /// While there are more than [`LeasePool::spare`] bytes of spare
+    /// pieces, the one given back the longest ago goes into `gone`.
+    fn trim_spare(&mut self, now: u64, mut gone: Vec<T>) -> Vec<T> {
+        while self.free_bytes > self.spare {
             let Some((i, _)) = self.free.iter().enumerate().min_by_key(|(_, (_, _, at))| *at) else { break };
             let (b, piece, _) = self.free.swap_remove(i);
             self.free_bytes -= b;
@@ -916,6 +993,37 @@ impl<T> LeasePool<T> {
         }
         self.low.see(now, self.free_bytes);
         gone
+    }
+
+    /// Pooled: the sizes to make ahead now, one for each made anew since the
+    /// last call, smallest first, while what is spare and made ahead stays
+    /// within [`LeasePool::spare`] and `step` bytes are made at most.
+    fn wanted(&mut self, step: u64) -> Vec<u64> {
+        let short = std::mem::replace(&mut self.short, [0; 64]);
+        if !self.pooled {
+            return Vec::new();
+        }
+        let mut room = self.spare.saturating_sub(self.free_bytes).min(step);
+        let mut out = Vec::new();
+        for (log, &n) in short.iter().enumerate() {
+            let bucket = 1u64 << log;
+            for _ in 0..n {
+                if bucket > room {
+                    return out;
+                }
+                room -= bucket;
+                out.push(bucket);
+            }
+        }
+        out
+    }
+
+    /// A piece of size `bucket` made ahead ([`LeasePool::wanted`]): spare
+    /// from `now`.
+    fn made_ahead(&mut self, bucket: u64, piece: T, now: u64) -> Vec<T> {
+        self.ahead[0] += 1;
+        self.ahead[1] += bucket;
+        self.give(bucket, piece, now)
     }
 
     /// For the report: how many spare pieces there are of each size, the
@@ -3514,6 +3622,67 @@ fn arena_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_ARENA").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_HW_RT_POOL=1`: hardware RT memory made in play is kept and used
+/// again, not let go and made anew, and what was made anew is made ahead off
+/// the paths that build (the report, each second). Off by default.
+/// - Build memory (scratch, instances, sanitised copies), inputs' pieces and
+///   upload memory (remap tables, decoded geometry): the spare pieces are
+///   kept up to [`pool_spare`] (build memory) or [`LEASE_SPARE`] bytes and
+///   let go only when nobody took them for [`POOL_IDLE_MS`]; a piece one size
+///   up serves a request; each size made anew is made ahead once more.
+/// - Blocks of structures (`VICTORY_HW_RT_ARENA`): an empty one goes to a
+///   spare list any kind of structure takes from, up to [`pool_blocks`],
+///   with one or more kept ready ahead (`crate::pool::spare_blocks_tick`).
+/// - Decoded geometry of more than a list's scratch chunk goes into a piece
+///   of upload memory the list holds, not an upload buffer of its own.
+///
+/// Every piece is still the holder's alone until the card is past it: a
+/// list's until its reset after its last execution, a structure's until its
+/// retirement. A block is spare only once every structure's piece in it
+/// came back that way, as a free piece of a block is used again at once.
+fn pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_HW_RT_POOL");
+        if on {
+            tracing::info!(
+                spare_mb = pool_spare() >> 20,
+                blocks = pool_blocks(),
+                "hardware RT memory kept for use again and made ahead: VICTORY_HW_RT_POOL=1"
+            );
+        }
+        on
+    })
+}
+
+/// A number from the environment variable `name`, within `range`, else
+/// `default`.
+fn env_number(name: &str, default: u64, range: std::ops::RangeInclusive<u64>) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| range.contains(n)).unwrap_or(default)
+}
+
+/// With `VICTORY_HW_RT_POOL`: the most spare build memory kept
+/// (`VICTORY_HW_RT_POOL_MB`, 64 to 4096; 512 by default). (Lists held 241
+/// MB of it half the time in a drive, 394 MB a tenth of it and up to 1,249
+/// MB; with 256 MB kept, 10,067 pieces, 58 GB, were let go past it and made
+/// again in 18 minutes.)
+fn pool_spare() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| env_number("VICTORY_HW_RT_POOL_MB", 512, 64..=4096)) << 20
+}
+
+/// With `VICTORY_HW_RT_POOL`: the most empty blocks of structures kept
+/// spare (`VICTORY_HW_RT_POOL_BLOCKS`, 1 to 32; 4 by default, 256 MB).
+fn pool_blocks() -> usize {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| env_number("VICTORY_HW_RT_POOL_BLOCKS", 4, 1..=32)) as usize
+}
+
+/// A lease pool as the switch has it ([`pool_on`]), keeping `spare` bytes.
+fn lease_pool<T>(spare: u64) -> LeasePool<T> {
+    if pool_on() { LeasePool::pooled(spare) } else { LeasePool::new() }
+}
+
 /// Pieces of build memory lists hold now ([`Lease`]): their count, their
 /// bytes and the bytes they were asked for, which their sizes (powers of
 /// two) are rounded up from (the report's; what is alive of it at one time
@@ -5045,6 +5214,26 @@ struct CachedBlasTable {
 /// table's address (root SRV `t1`), its mask (root constant 1), the groups.
 const REMAP_ARGS: u64 = 24;
 
+/// Decoded geometry of a BLAS batch of more than a list's scratch chunk
+/// ([`HwRtManager::flush_blas_waves`]): how many, and their bytes, since the
+/// start (each an upload buffer made in the frame without
+/// `VICTORY_HW_RT_POOL`).
+static STAGE_BIG: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Pieces of upload memory taken now ([`TablePiece`]): their count and
+/// bytes (info only).
+static TABLES_HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A piece of upload memory of `bucket` bytes made now, for
+/// [`HwRtManager::tables`]: buffer, GPU address, mapping.
+fn upload_piece(bucket: u64) -> Option<(ID3D12Resource, u64, usize)> {
+    let (buffer, ptr) = host()?.upload_buffer_rt(bucket)?;
+    crate::host::range_made(RangeKind::Table, &buffer);
+    // SAFETY: a live resource.
+    let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu_va, ptr as usize))
+}
+
 /// A piece of upload memory holding a remap table, given back to
 /// [`HwRtManager::tables`] when let go (past the submissions that read it:
 /// see [`RemapCell`]).
@@ -5064,6 +5253,8 @@ unsafe impl Sync for TablePiece {}
 impl Drop for TablePiece {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
+        TABLES_HELD[0].fetch_sub(1, Ordering::Relaxed);
+        TABLES_HELD[1].fetch_sub(self.bucket, Ordering::Relaxed);
         let piece = (buffer, self.gpu_va, self.ptr as usize);
         let gone = match manager() {
             Some(mgr) => mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, piece, now_ms()),
@@ -5529,6 +5720,165 @@ pub(crate) fn note_dispatch(q: &victory_shader::emit::RayQueries) {
 }
 
 /// The lines of the frame-rate report, over `frames` frames.
+/// Decoded meshlet indices given an upload buffer of their own
+/// ([`HwRtManager::cached_meshlet_ib`]), since the start.
+static DECODED_IB_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// With `VICTORY_HW_RT_POOL`, each second (the report's thread, off the paths
+/// that build): makes ahead the pieces of the sizes made anew since the last
+/// time, and blocks of structures while fewer than wanted are spare. Each
+/// made with no lock held and given to its pool as if given back.
+fn pool_tick(mgr: &HwRtManager) {
+    if !pool_on() {
+        return;
+    }
+    for inputs in [false, true] {
+        let wanted = mgr.pool_of(inputs).lock().unwrap_or_else(|e| e.into_inner()).wanted(POOL_STEP);
+        for bucket in wanted {
+            let Ok(made) = create_default_buffer(
+                &mgr.device,
+                bucket,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ) else {
+                break;
+            };
+            crate::host::range_made(if inputs { RangeKind::LeaseInputs } else { RangeKind::Lease }, &made);
+            let gone =
+                mgr.pool_of(inputs).lock().unwrap_or_else(|e| e.into_inner()).made_ahead(bucket, made, now_ms());
+            gone.into_iter().for_each(retire_resource);
+        }
+    }
+    let wanted = mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).wanted(POOL_STEP);
+    for bucket in wanted {
+        let Some(piece) = upload_piece(bucket) else { break };
+        let gone = mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).made_ahead(bucket, piece, now_ms());
+        gone.into_iter().for_each(|(buffer, ..)| retire_resource(buffer));
+    }
+    crate::pool::spare_blocks_tick(POOL_IDLE_MS, || structure_block(&mgr.device));
+}
+
+/// Seconds between [`pool_line`]s.
+const POOL_LINE_S: u64 = 10;
+
+/// What [`pool_line`] says of one lease pool: spare pieces and bytes,
+/// hits, misses and their bytes, pieces made ahead and their bytes, spare
+/// pieces let go.
+fn pool_counts<T>(pool: &LeasePool<T>) -> [u64; 8] {
+    [
+        pool.free.len() as u64,
+        pool.free_bytes,
+        pool.hits,
+        pool.misses,
+        pool.miss_bytes,
+        pool.ahead[0],
+        pool.ahead[1],
+        pool.gone[0] + pool.gone[2],
+    ]
+}
+
+/// Every [`POOL_LINE_S`] s (with `VICTORY_HW_RT=1`, the switch on or off,
+/// so that the two compare): the pools of hardware RT memory, their sizes,
+/// requests served by a spare piece (hits) and by one made there and then
+/// (misses: the creations in play), what was made ahead, and the bytes they
+/// hold.
+fn pool_line(mgr: &HwRtManager) {
+    static LAST: Mutex<(u64, Vec<u64>)> = Mutex::new((0, Vec::new()));
+    let now = now_ms();
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.0 != 0 && now.saturating_sub(last.0) < POOL_LINE_S * 1000 {
+            return;
+        }
+        if last.0 == 0 {
+            last.0 = now;
+            return;
+        }
+    }
+    let lease = pool_counts(&mgr.leases.lock().unwrap_or_else(|e| e.into_inner()));
+    let (inputs, inputs_spare) = {
+        let pool = mgr.kept_leases.lock().unwrap_or_else(|e| e.into_inner());
+        (pool_counts(&pool), pool.spare)
+    };
+    let (tables, tables_spare) = {
+        let pool = mgr.tables.lock().unwrap_or_else(|e| e.into_inner());
+        (pool_counts(&pool), pool.spare)
+    };
+    let lease_spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).spare;
+    let (spare_blocks, ready, most, b) = crate::pool::spare_blocks();
+    // Blocks made where a structure was asked for: all a kind of structure
+    // took, less those taken spare.
+    let blocks_taken: u64 = crate::pool::structures().iter().map(|set| set.made).sum();
+    let blocks_in_play = blocks_taken.saturating_sub(b[0]);
+    let stage = STAGE_BIG.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let ibs = DECODED_IB_MADE.load(Ordering::Relaxed);
+    // (The counters said with their change over the line's time.)
+    let cumulative: Vec<u64> = [lease[2], lease[3], lease[4], lease[5], inputs[2], inputs[3], inputs[5]]
+        .into_iter()
+        .chain([tables[2], tables[3], tables[5], b[0], blocks_in_play, b[2], b[3], b[4], stage[0], ibs])
+        .collect();
+    let (secs, before) = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let secs = now.saturating_sub(last.0) as f64 / 1000.0;
+        let before = std::mem::replace(&mut last.1, cumulative.clone());
+        last.0 = now;
+        (secs, before)
+    };
+    let c = |i: usize| format!("{} ({})", cumulative[i] - before.get(i).copied().unwrap_or(0), cumulative[i]);
+    let held_leases = LEASED[1].load(Ordering::Relaxed);
+    let held_inputs = KEPT_INPUTS[1].load(Ordering::Relaxed);
+    let held_tables = TABLES_HELD[1].load(Ordering::Relaxed);
+    let blocks_bytes = spare_blocks as u64 * crate::pool::BLOCK;
+    let held = lease[1] + held_leases + inputs[1] + held_inputs + tables[1] + held_tables + blocks_bytes;
+    tracing::info!(
+        "hardware RT pools (VICTORY_HW_RT_POOL {}), in the last {secs:.0} s (since the start): build memory: \
+         taken spare {}, made in play {} ({} MB in all), made ahead {}; spare {} pieces, {} MB of at most {} \
+         MB, lists hold {} MB; inputs' pieces: taken spare {}, made in play {}, made ahead {}; spare {} \
+         pieces, {} MB of at most {} MB, structures hold {} MB; upload memory (remap tables, decoded geometry \
+         past a list's chunk): taken spare {}, made in play {}, made ahead {}; spare {} pieces, {} MB of at \
+         most {} MB, taken now {} MB; blocks of structures: taken spare {}, made in play {}, made ahead {}, \
+         given back to the spare {}, let go {}; spare {} ({} MB), kept ready {} of at most {}; decoded \
+         geometry past a list's chunk {} ({} MB in all); decoded meshlet indices given an upload buffer of \
+         their own {}; bytes the pools hold {} MB",
+        if pool_on() { "on" } else { "off" },
+        c(0),
+        c(1),
+        lease[4] >> 20,
+        c(3),
+        lease[0],
+        lease[1] >> 20,
+        lease_spare >> 20,
+        held_leases >> 20,
+        c(4),
+        c(5),
+        c(6),
+        inputs[0],
+        inputs[1] >> 20,
+        inputs_spare >> 20,
+        held_inputs >> 20,
+        c(7),
+        c(8),
+        c(9),
+        tables[0],
+        tables[1] >> 20,
+        tables_spare >> 20,
+        held_tables >> 20,
+        c(10),
+        c(11),
+        c(12),
+        c(13),
+        c(14),
+        spare_blocks,
+        blocks_bytes >> 20,
+        ready,
+        most,
+        c(15),
+        stage[1] >> 20,
+        c(16),
+        held >> 20,
+    );
+}
+
 pub(crate) fn report_line(frames: f64) {
     if !requested() {
         return;
@@ -5544,6 +5894,8 @@ pub(crate) fn report_line(frames: f64) {
         tracing::error!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
     };
+    pool_tick(mgr);
+    pool_line(mgr);
     let (blas, tlas) = {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         map.values()
@@ -5617,10 +5969,11 @@ pub(crate) fn report_line(frames: f64) {
             if arena_on() { "on" } else { "off" },
         );
         // (Here too, for when no list gives a piece back any more.)
-        let (spare, sizes, low, gone, idle) = {
+        let (spare, sizes, low, gone, idle, (cap, idle_ms)) = {
             let mut leases = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
             let idle = leases.trim(now_ms());
-            (leases.free_bytes, leases.by_bucket(), leases.low.read(now_ms()), leases.gone, idle)
+            let bounds = (leases.spare, leases.idle_ms);
+            (leases.free_bytes, leases.by_bucket(), leases.low.read(now_ms()), leases.gone, idle, bounds)
         };
         let idle_tables = mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).trim(now_ms());
         for buffer in idle.into_iter().chain(idle_tables.into_iter().map(|(buffer, ..)| buffer)) {
@@ -5647,10 +6000,10 @@ pub(crate) fn report_line(frames: f64) {
             LOW_HALF_MS * 2 / 1000,
             gone[0],
             gone[1] >> 20,
-            LEASE_IDLE_MS / 1000,
+            idle_ms / 1000,
             gone[2],
             gone[3] >> 20,
-            LEASE_SPARE >> 20,
+            cap >> 20,
         );
     }
     tracing::info!(
@@ -5752,10 +6105,10 @@ pub(crate) fn report_line(frames: f64) {
         let left = *DEMOTE_LEFT.lock().unwrap_or_else(|e| e.into_inner());
         let l = |i: usize| format!("{} ({} MB)", left[i].0, left[i].1 >> 20);
         // (Here too, for when no list gives a piece back any more.)
-        let (spare, sizes, gone, idle) = {
+        let (spare, sizes, gone, idle, (cap, idle_ms)) = {
             let mut pool = mgr.kept_leases.lock().unwrap_or_else(|e| e.into_inner());
             let idle = pool.trim(now_ms());
-            (pool.free_bytes, pool.by_bucket(), pool.gone, idle)
+            (pool.free_bytes, pool.by_bucket(), pool.gone, idle, (pool.spare, pool.idle_ms))
         };
         idle.into_iter().for_each(retire_resource);
         tracing::info!(
@@ -5766,10 +6119,10 @@ pub(crate) fn report_line(frames: f64) {
             by_bucket_words(&sizes),
             gone[0],
             gone[1] >> 20,
-            LEASE_IDLE_MS / 1000,
+            idle_ms / 1000,
             gone[2],
             gone[3] >> 20,
-            LEASE_SPARE >> 20,
+            cap >> 20,
         );
         tracing::info!(
             "hardware RT updatable structures the title stopped updating (VICTORY_HW_RT_DEMOTE; since the start): \
@@ -6226,6 +6579,7 @@ fn create_default_buffer(
         )?;
     }
     let buffer = res.ok_or_else(windows::core::Error::empty)?;
+    crate::host::made_by(crate::host::MadeBy::Rt, width);
     // (For a page fault's address: `crate::host::range_made`.)
     let kind = if state != D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
         RangeKind::Card
@@ -6259,6 +6613,10 @@ fn host_mem(device: &ID3D12Device, size: u64, origin: Origin) -> windows::core::
         .filter(|_| arena_on())
         .and_then(|lived| {
             crate::pool::structure(size, lived, || {
+                // (`VICTORY_HW_RT_POOL`: one kept spare or made ahead.)
+                if let Some(block) = crate::pool::spare_block_take() {
+                    return Some(block);
+                }
                 let buffer = structures(crate::pool::BLOCK)
                     .inspect_err(|e| tracing::error!(error = %e, "hwrt: no memory for a block of host BLASes"))
                     .ok()?;
@@ -6280,6 +6638,23 @@ fn host_mem(device: &ID3D12Device, size: u64, origin: Origin) -> windows::core::
     STATS[19].fetch_add(mem.waste(), Ordering::Relaxed);
     ALIVE.add(origin, size);
     Ok(mem)
+}
+
+/// A block of host BLASes made ahead (`VICTORY_HW_RT_POOL`, off the paths
+/// that build): counted with the structures' buffers made.
+fn structure_block(device: &ID3D12Device) -> Option<crate::pool::Structures> {
+    let started = std::time::Instant::now();
+    let buffer = create_default_buffer(
+        device,
+        crate::pool::BLOCK,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+    );
+    cost(0, started);
+    let buffer = buffer.inspect_err(|e| tracing::warn!(error = %e, "hwrt: no memory for a block made ahead")).ok()?;
+    // SAFETY: a live resource.
+    let base = unsafe { buffer.GetGPUVirtualAddress() };
+    Some(crate::pool::Structures(buffer, base))
 }
 
 /// A host TLAS with its buffer of `size` bytes, and the next serial
@@ -6340,6 +6715,7 @@ fn create_cpu_buffer(
         )?;
     }
     let buffer = res.ok_or_else(windows::core::Error::empty)?;
+    crate::host::made_by(crate::host::MadeBy::Rt, width);
     crate::host::range_made(RangeKind::Cpu, &buffer);
     Ok(buffer)
 }
@@ -6368,6 +6744,9 @@ fn root_pipeline(
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
+        if pool_on() && arena_on() {
+            crate::pool::spare_blocks_on(pool_blocks());
+        }
         // (`VICTORY_HW_RT_NAMED=1`: the marks' buffers, and with them the
         // remap's second form. If they cannot be made, said, and the plain
         // remap runs: nothing is counted.)
@@ -6489,14 +6868,14 @@ impl HwRtManager {
             clamp_ib_pso,
             copy_vb_pso,
             empty_geometry,
-            leases: Mutex::new(LeasePool::new()),
-            kept_leases: Mutex::new(LeasePool::new()),
+            leases: Mutex::new(lease_pool(pool_spare())),
+            kept_leases: Mutex::new(lease_pool(LEASE_SPARE)),
             empty_tlas,
             one_off: Mutex::new(one_off),
             tlas_floor,
             remap_sig,
             zero_table,
-            tables: Mutex::new(LeasePool::new()),
+            tables: Mutex::new(lease_pool(LEASE_SPARE)),
             registry: RwLock::new(HashMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
@@ -6681,9 +7060,10 @@ impl HwRtManager {
     /// buffer and GPU address. `kept`: for a structure's [`Inputs`].
     fn lease_for(&self, bytes: u64, kept: bool) -> Option<(Lease, ID3D12Resource, u64)> {
         let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
-        let spare = self.pool_of(kept).lock().unwrap_or_else(|e| e.into_inner()).take(bucket, now_ms());
-        let buffer = match spare {
-            Some(buffer) => buffer,
+        let spare = self.pool_of(kept).lock().unwrap_or_else(|e| e.into_inner()).take_fit(bucket, now_ms());
+        // (Pooled, it may be a piece of twice the size: given back as such.)
+        let (bucket, buffer) = match spare {
+            Some(found) => found,
             None => {
                 let started = std::time::Instant::now();
                 let made = create_default_buffer(
@@ -6697,7 +7077,7 @@ impl HwRtManager {
                 SANITY[4].fetch_add(1, Ordering::Relaxed);
                 SANITY[5].fetch_add(bucket, Ordering::Relaxed);
                 crate::host::range_made(if kept { RangeKind::LeaseInputs } else { RangeKind::Lease }, &made);
-                made
+                (bucket, made)
             }
         };
         // SAFETY: a live resource.
@@ -8017,17 +8397,13 @@ impl HwRtManager {
     /// A piece of upload memory of at least `bytes` for a remap table.
     fn table_piece(&self, bytes: u64) -> Option<TablePiece> {
         let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
-        let spare = self.tables.lock().unwrap_or_else(|e| e.into_inner()).take(bucket, now_ms());
-        let (buffer, gpu_va, ptr) = match spare {
-            Some(piece) => piece,
-            None => {
-                let (buffer, ptr) = host()?.upload_buffer(bucket)?;
-                crate::host::range_made(RangeKind::Table, &buffer);
-                // SAFETY: a live resource.
-                let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-                (buffer, gpu_va, ptr as usize)
-            }
+        let spare = self.tables.lock().unwrap_or_else(|e| e.into_inner()).take_fit(bucket, now_ms());
+        let (bucket, (buffer, gpu_va, ptr)) = match spare {
+            Some(found) => found,
+            None => (bucket, upload_piece(bucket)?),
         };
+        TABLES_HELD[0].fetch_add(1, Ordering::Relaxed);
+        TABLES_HELD[1].fetch_add(bucket, Ordering::Relaxed);
         Some(TablePiece { buffer: Some(buffer), gpu_va, ptr: ptr as *mut u8, bucket })
     }
 
@@ -8066,6 +8442,7 @@ impl HwRtManager {
             buffer.Unmap(0, None);
             buffer.GetGPUVirtualAddress()
         };
+        DECODED_IB_MADE.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(DecodedIb { buffer, gpu_va, icount: decoded.icount, max_index: decoded.max_index });
         list.keep(&entry.buffer);
         let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone());
@@ -8273,7 +8650,25 @@ impl HwRtManager {
     ) {
         let stage_base = if !stage.is_empty() {
             let bytes = std::mem::take(stage);
-            let Some((buf, at, ptr)) = list.scratch_at(bytes.len() as u64) else {
+            // More than a list's scratch chunk: an upload buffer of its own
+            // for this list, made now and let go at its reset; with
+            // `VICTORY_HW_RT_POOL`, a piece of upload memory the list holds,
+            // given back at its reset.
+            let big = bytes.len() as u64 > crate::host::SCRATCH_CHUNK;
+            if big {
+                STAGE_BIG[0].fetch_add(1, Ordering::Relaxed);
+                STAGE_BIG[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
+            let pooled = (big && pool_on()).then(|| self.table_piece(bytes.len() as u64)).flatten().map(|piece| {
+                let (buffer, ptr) = (piece.buffer.clone(), piece.ptr);
+                list.hold(Box::new(piece));
+                (buffer, 0u64, ptr)
+            });
+            let found = match pooled {
+                Some((Some(buf), at, ptr)) => Some((buf, at, ptr)),
+                _ => list.scratch_at(bytes.len() as u64),
+            };
+            let Some((buf, at, ptr)) = found else {
                 tracing::error!(
                     n = prepared.len(),
                     "hwrt: no upload memory for decoded geometry (a bug; not built, counted)"
@@ -10546,6 +10941,69 @@ mod tests {
         assert!(pool.trim(20_000 + LEASE_IDLE_MS - 1).is_empty());
         assert_eq!(pool.trim(20_000 + LEASE_IDLE_MS), [3]);
         assert_eq!((pool.free_bytes, pool.free.len()), (0, 0));
+    }
+
+    /// `VICTORY_HW_RT_POOL`: a piece given back is kept however long it
+    /// lay (only the report lets go those that lay [`POOL_IDLE_MS`]), only
+    /// what is past the spare bound goes as pieces come back, and a request
+    /// takes a piece one size up when none of its size is spare.
+    #[test]
+    fn a_pooled_pool_keeps_what_comes_back_and_serves_one_size_up() {
+        let spare = 64u64 << 20;
+        let mut pool: LeasePool<u32> = LeasePool::pooled(spare);
+        let (small, big) = (LeasePool::<u32>::bucket(1 << 20), 32u64 << 20);
+        assert!(pool.give(small, 1, 0).is_empty());
+        // Long after: a list giving back another does not let the first go.
+        assert!(pool.give(big, 2, 10 * LEASE_IDLE_MS).is_empty());
+        assert_eq!(pool.free.len(), 2, "kept past the switch-off idle time");
+        // Past the bound: the oldest goes at once.
+        assert_eq!(pool.give(big, 3, 10 * LEASE_IDLE_MS + 1), [1]);
+        assert_eq!(pool.free_bytes, 2 * big);
+        // 16 MiB asked, none of it spare: a 32 MiB piece, said to be so.
+        assert_eq!(pool.take_fit(16 << 20, 10 * LEASE_IDLE_MS + 2), Some((big, 3)));
+        assert_eq!((pool.hits, pool.misses), (1, 0));
+        // 8 MiB: nothing of 8 or 16 spare: a miss.
+        assert_eq!(pool.take_fit(8 << 20, 10 * LEASE_IDLE_MS + 3), None);
+        assert_eq!((pool.hits, pool.misses, pool.miss_bytes), (1, 1, 8 << 20));
+        // The report's trim lets go what lay its idle time.
+        let at = 10 * LEASE_IDLE_MS;
+        assert!(pool.trim(at + POOL_IDLE_MS - 1).is_empty());
+        assert_eq!(pool.trim(at + POOL_IDLE_MS), [2]);
+        assert_eq!((pool.free_bytes, pool.free.len()), (0, 0));
+    }
+
+    /// Without the switch nothing changes: a piece of another size never
+    /// serves a request, and one that lay the idle time goes when another
+    /// comes back. Requests are counted all the same.
+    #[test]
+    fn an_unpooled_pool_takes_its_own_size_only() {
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        assert!(pool.give(32 << 20, 1, 0).is_empty());
+        assert_eq!(pool.take_fit(16 << 20, 1), None);
+        assert_eq!(pool.wanted(POOL_STEP), Vec::<u64>::new(), "nothing made ahead");
+        assert_eq!(pool.give(LEASE_MIN, 2, LEASE_IDLE_MS), [1]);
+        assert_eq!(pool.take_fit(LEASE_MIN, LEASE_IDLE_MS), Some((LEASE_MIN, 2)));
+        assert_eq!((pool.hits, pool.misses), (1, 1));
+    }
+
+    /// The sizes made anew since the last report are made ahead once each,
+    /// smallest first, within the spare bound and the step; then none until
+    /// one is made anew again.
+    #[test]
+    fn a_pooled_pool_makes_ahead_the_sizes_it_had_to_make() {
+        let mut pool: LeasePool<u32> = LeasePool::pooled(48 << 20);
+        for bucket in [4u64 << 20, 4 << 20, LEASE_MIN, 32 << 20, 32 << 20] {
+            assert_eq!(pool.take_fit(bucket, 0), None);
+        }
+        assert_eq!(pool.wanted(POOL_STEP), [LEASE_MIN, 4 << 20, 4 << 20, 32 << 20], "the second 32 MiB is past 48 MiB");
+        assert_eq!(pool.wanted(POOL_STEP), Vec::<u64>::new());
+        assert_eq!(pool.take_fit(1 << 20, 0), None);
+        assert_eq!(pool.wanted(512 << 10), Vec::<u64>::new(), "past the step");
+        assert_eq!(pool.take_fit(1 << 20, 0), None);
+        assert_eq!(pool.wanted(POOL_STEP), [1 << 20]);
+        assert!(pool.made_ahead(1 << 20, 7, 5).is_empty());
+        assert_eq!(pool.ahead, [1, 1 << 20]);
+        assert_eq!(pool.take_fit(1 << 20, 6), Some((1 << 20, 7)));
     }
 
     #[test]

@@ -496,6 +496,7 @@ fn twin_texture(
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
+    crate::host::made_by(crate::host::MadeBy::Resource, 0);
     let made = unsafe {
         host.device.CreateCommittedResource(
             &heap,
@@ -557,6 +558,7 @@ fn twin_texture(
         };
         let mut texture: Option<ID3D12Resource> = None;
         // SAFETY: as for the first twin.
+        crate::host::made_by(crate::host::MadeBy::Resource, 0);
         let made = unsafe {
             host.device.CreateCommittedResource(
                 &heap,
@@ -3235,6 +3237,8 @@ fn host_texture_in(
     if !grow {
         return None;
     }
+    // (Counted as made: a reserved texture's memory comes with its tiles.)
+    crate::host::made_by(crate::host::MadeBy::Resource, 0);
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
