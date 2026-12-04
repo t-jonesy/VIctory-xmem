@@ -88,6 +88,7 @@ use crate::host::{HostList, RangeKind, host, retire, retire_resource};
 use crate::object::This;
 
 mod freed;
+use freed::AddressMap;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
@@ -1905,9 +1906,8 @@ pub fn title_prebuild(inputs: *const XboxBuildInputs, info: *const u64) {
 /// The addresses of `live` inside the `size` bytes a build at `dest` was
 /// given, but for `dest` itself (its own structure, kept or made anew by
 /// the build).
-fn inside_build(live: impl Iterator<Item = u64>, dest: u64, size: u64) -> Vec<u64> {
-    let end = dest.saturating_add(size);
-    live.filter(|&va| dest < va && va < end).collect()
+fn inside_build<V>(live: &AddressMap<u64, V>, dest: u64, size: u64) -> Vec<u64> {
+    live.keys_in((dest.saturating_add(1), dest.saturating_add(size)))
 }
 
 // ---------------------------------------------------------------------------
@@ -4371,7 +4371,7 @@ fn copy_need(src: &HostAs) -> u64 {
 /// there before (`Some(kind)` or `Some(None)`).
 #[allow(clippy::too_many_arguments)]
 fn tap_take(
-    registry: &RwLock<HashMap<u64, TapEntry>>,
+    registry: &RwLock<AddressMap<u64, TapEntry>>,
     va: u64,
     kind: AsKind,
     need: u64,
@@ -4561,7 +4561,7 @@ enum Event<T> {
 /// lists were translated in. `T` is the host structure (a plain number in
 /// the tests).
 struct Ledger<T> {
-    map: HashMap<u64, Placed<T>>,
+    map: AddressMap<u64, Placed<T>>,
     /// Raised whenever the host BLAS of a console BLAS changes or goes.
     version: u64,
     /// Frees of title memory not applied yet, in their order: their place
@@ -4586,8 +4586,13 @@ struct Ledger<T> {
 
 impl<T: Clone> Ledger<T> {
     fn new() -> Self {
+        Self::with_index(freed_index_on())
+    }
+
+    /// With its map indexed by address or not ([`freed_index_on`]).
+    fn with_index(indexed: bool) -> Self {
         Self {
-            map: HashMap::new(),
+            map: AddressMap::new(indexed),
             version: 1,
             frees: Vec::new(),
             out_of_order: 0,
@@ -4633,7 +4638,7 @@ impl<T: Clone> Ledger<T> {
         if joined && due.len() > 1 {
             let spans = freed::Spans::joined(due.iter().flat_map(|(_, s)| s.each().iter().copied()).collect());
             let mut blas = false;
-            freed::invalidate(&mut self.map, &spans, |&va| va, |_, p, _| blas |= p.blas);
+            self.map.invalidate(&spans, |_, p, _| blas |= p.blas);
             if blas {
                 self.version += 1;
             }
@@ -4641,7 +4646,7 @@ impl<T: Clone> Ledger<T> {
         }
         for (_, spans) in due {
             let mut blas = false;
-            freed::invalidate(&mut self.map, &spans, |&va| va, |_, p, _| blas |= p.blas);
+            self.map.invalidate(&spans, |_, p, _| blas |= p.blas);
             if blas {
                 self.version += 1;
             }
@@ -4944,11 +4949,16 @@ struct Landed {
 /// The bytes of the writes whose headers landed, by address: no two share a
 /// byte (but a copy and its source), so one below at most reaches an
 /// address.
-#[derive(Default)]
 struct Reuse {
     spans: std::collections::BTreeMap<u64, Span>,
     /// The addresses of those dropped, and when (ms).
-    dropped: HashMap<u64, u64>,
+    dropped: AddressMap<u64, u64>,
+}
+
+impl Default for Reuse {
+    fn default() -> Self {
+        Self { spans: std::collections::BTreeMap::new(), dropped: AddressMap::new(freed_index_on()) }
+    }
 }
 
 impl Reuse {
@@ -4986,12 +4996,20 @@ impl Reuse {
     }
 
     /// Title memory `[lo, hi)` was freed: nothing is noted there.
+    #[cfg(test)]
     fn forget(&mut self, lo: u64, hi: u64) {
-        let gone: Vec<u64> = self.spans.range(lo..hi).map(|(&a, _)| a).collect();
-        for a in gone {
-            self.spans.remove(&a);
+        self.forget_spans(&freed::Spans::One((lo, hi)));
+    }
+
+    /// [`Reuse::forget`] of each of `spans`.
+    fn forget_spans(&mut self, spans: &freed::Spans) {
+        for &(lo, hi) in spans.each() {
+            let gone: Vec<u64> = self.spans.range(lo..hi).map(|(&a, _)| a).collect();
+            for a in gone {
+                self.spans.remove(&a);
+            }
         }
-        self.dropped.retain(|&a, _| !(lo <= a && a < hi));
+        self.dropped.invalidate(spans, |_, _, _| {});
     }
 }
 
@@ -5644,19 +5662,19 @@ struct HwRtManager {
     tables: Mutex<LeasePool<(ID3D12Resource, u64, usize)>>,
     /// The tap's map: console address to host structure, as the title's
     /// calls come ([`TapEntry`]).
-    registry: RwLock<HashMap<u64, TapEntry>>,
+    registry: RwLock<AddressMap<u64, TapEntry>>,
     /// The card's map ([`Ledger`]), changed by the lists' steps only.
     ledger: Mutex<Ledger<Arc<HostAs>>>,
     blas_table: Mutex<CachedBlasTable>,
     /// Decoded title meshlet indices (`(ib, icount, flip)`): a skinned BLAS
     /// is built again every frame from the same ones. (Before, the vertex
     /// count was part of the key: the decoding no longer depends on it.)
-    decoded_ibs: RwLock<HashMap<(u64, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<AddressMap<(u64, u32, bool), Arc<DecodedIb>>>,
     /// The largest index of a title index buffer seen (a hint only for
     /// widening the vertex view: the indices a build reads are copied on
     /// the card against the count given, and what that changes is counted
     /// as a loss).
-    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
+    validated_ibs: RwLock<AddressMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
     /// The armed compaction of each console address ([`Ticket`]: a
     /// `COMPACT` copy's or a rehydrate's), decided at the next card point
@@ -5710,11 +5728,25 @@ fn freed_line() {
     let secs = if last == 0 { 1.0 } else { now.saturating_sub(last).max(1) as f64 / 1000.0 };
     let f: Vec<u64> = FREED.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
     let per = |i: usize| f[i] as f64 / secs;
+    // (`VICTORY_HW_RT_FREED_INDEX`: the layout each map is in now; one lock
+    // at a time.)
+    let index = match manager().filter(|_| freed_index_on()) {
+        None => "off".to_string(),
+        Some(mgr) => format!(
+            "on: registry {}, ledger {}, decoded IBs {}, validated IBs {}, reuse dropped {}",
+            mgr.registry.read().unwrap_or_else(|e| e.into_inner()).layout(),
+            mgr.ledger.lock().unwrap_or_else(|e| e.into_inner()).map.layout(),
+            mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).layout(),
+            mgr.validated_ibs.read().unwrap_or_else(|e| e.into_inner()).layout(),
+            mgr.reuse.lock().unwrap_or_else(|e| e.into_inner()).dropped.layout(),
+        ),
+    };
     tracing::info!(
         "hardware RT frees, per second over {secs:.0} s: title memory freed or unmapped {:.0} calls, {:.0} µs \
          (longest {} µs); scans of the structures for freed ranges {:.0}, {:.0} µs, of it the meshlet index \
          caches {:.0} µs; ledger catch-ups applying frees (submitting thread) {:.0}, {:.0} frees, {:.0} µs \
-         (longest {} µs); gathered (VICTORY_HW_RT_FREED_GATHERED {}, scope {:?}): {:.0} ranges into {:.0} batches",
+         (longest {} µs); gathered (VICTORY_HW_RT_FREED_GATHERED {}, scope {:?}): {:.0} ranges into {:.0} batches; \
+         index (VICTORY_HW_RT_FREED_INDEX {index})",
         per(0),
         per(1),
         f[2],
@@ -7155,11 +7187,11 @@ impl HwRtManager {
             remap_sig,
             zero_table,
             tables: Mutex::new(table_pool()),
-            registry: RwLock::new(HashMap::new()),
+            registry: RwLock::new(AddressMap::new(freed_index_on())),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(HashMap::new()),
-            validated_ibs: RwLock::new(HashMap::new()),
+            decoded_ibs: RwLock::new(AddressMap::new(freed_index_on())),
+            validated_ibs: RwLock::new(AddressMap::new(freed_index_on())),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
             heads: Mutex::new(Vec::new()),
@@ -7611,7 +7643,7 @@ impl HwRtManager {
             };
             count(2, 1);
             let mut map = self.registry.write().unwrap_or_else(|e| e.into_inner());
-            let inside = inside_build(map.keys().copied(), b.dest_va, size);
+            let inside = inside_build(&map, b.dest_va, size);
             if inside.is_empty() {
                 continue;
             }
@@ -7965,7 +7997,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut AddressMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -8032,7 +8064,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut AddressMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
     ) -> Option<u64> {
@@ -8169,7 +8201,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &HashMap<u64, Arc<Ticket>>,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut AddressMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -8241,7 +8273,7 @@ impl HwRtManager {
     fn move_one(
         &self,
         l: &ID3D12GraphicsCommandList4,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut AddressMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
         now: u64,
@@ -10521,6 +10553,20 @@ fn gathered_on() -> bool {
     *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_FREED_GATHERED"))
 }
 
+/// `VICTORY_HW_RT_FREED_INDEX=1` (upstream #429's name; on by default
+/// there, off here): the maps a free of title memory looks through (the
+/// tap's registry, the ledger's map, the two meshlet index caches and
+/// `VICTORY_HW_RT_REUSE`'s dropped addresses) partition themselves by
+/// address once they have seen enough keys to tell they are clustered
+/// ([`AddressMap`]), so a free visits the partitions its ranges reach, not
+/// every entry. The same entries go for any range. Independent of
+/// `VICTORY_HW_RT_FREED_GATHERED`: on its own, each free is a batch of one.
+/// Read when the maps are made (the manager's, once).
+fn freed_index_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_FREED_INDEX"))
+}
+
 static FREES: freed::Gate = freed::Gate::new();
 thread_local! {
     /// This thread is in a page-mapping group ([`freed_gathered`]).
@@ -10662,7 +10708,7 @@ fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::S
         // (Its place among the tapped calls, taken under the lock that
         // orders it with their host structures.)
         let seq = next_seq();
-        let removed = freed::invalidate(&mut map, &spans, |&va| va, |va, e, span| {
+        let removed = map.invalidate(&spans, |va, e, span| {
             if e.host.kind == AsKind::Tlas {
                 tlases.push((va, span));
             }
@@ -10679,10 +10725,7 @@ fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::S
         // reaches the batch's place in the tap order.
         mgr.ledger.lock().unwrap_or_else(|e| e.into_inner()).free_spans(seq, spans.clone());
         if reuse_on() {
-            let mut reuse = mgr.reuse.lock().unwrap_or_else(|e| e.into_inner());
-            for &(lo, hi) in spans.each() {
-                reuse.forget(lo, hi);
-            }
+            mgr.reuse.lock().unwrap_or_else(|e| e.into_inner()).forget_spans(&spans);
         }
         removed
     };
@@ -10697,13 +10740,8 @@ fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::S
         }
     }
     let caches = std::time::Instant::now();
-    freed::invalidate(&mut mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()), &spans, |&(ib, ..)| ib, |_, _, _| {});
-    freed::invalidate(
-        &mut mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()),
-        &spans,
-        |&(ib, ..)| ib,
-        |_, _, _| {},
-    );
+    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&spans, |_, _, _| {});
+    mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&spans, |_, _, _| {});
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
@@ -11073,7 +11111,7 @@ mod tests {
         assert_eq!(keys(&joined), [0x5000]);
         assert_eq!(joined.frees.len(), 1, "the free at place 9 waits");
         joined.catch_up_with(10, true);
-        assert!(joined.map.is_empty());
+        assert_eq!(joined.map.len(), 0);
     }
 
     /// `VICTORY_HW_RT_FREED_GATHERED_SCOPE`: upstream #429's scope (the
@@ -11091,6 +11129,109 @@ mod tests {
             let scope = GatherScope::parse(value);
             assert_eq!((scope.gathers(false), scope.gathers(true)), (aliases, direct), "{value:?}");
         }
+    }
+
+    /// `VICTORY_HW_RT_FREED_INDEX`: a ledger whose map is indexed by address
+    /// ends every catch-up as one scanned does (the same structures, the
+    /// same version), over random writes and frees of one range or a batch,
+    /// with addresses clustered as the title's are and some far away (later,
+    /// in even rounds: the map is partitioned), or dispersed from the start
+    /// (odd rounds: it stays flat); half the rounds with the frees due at a
+    /// call joined (`VICTORY_HW_RT_FREED_GATHERED`).
+    #[test]
+    fn an_indexed_ledger_catches_up_as_a_scanned_one() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut layouts = BTreeMap::new();
+        for round in 0..16u64 {
+            let mut scanned: Ledger<u64> = Ledger::with_index(false);
+            let mut indexed: Ledger<u64> = Ledger::with_index(true);
+            let home = (1 + round) << 33;
+            let (mut seq, mut serial) = (1, 1);
+            for step in 0..8000 {
+                let n = next();
+                seq += 1;
+                let at = home + next() % (1 << 29);
+                if step % 1500 == 1499 {
+                    // Now and then a wide one: half the home window.
+                    scanned.free(seq, at, at + (1 << 28));
+                    indexed.free(seq, at, at + (1 << 28));
+                } else if n % 64 == 0 {
+                    let len = [0x1_0000, 0x1_0000, 0x4_0000, 0x10_0000, 1 << 24][(n >> 8) as usize % 5];
+                    scanned.free(seq, at, at + len);
+                    indexed.free(seq, at, at + len);
+                } else if n % 64 == 1 {
+                    let ranges: Vec<(u64, u64)> = (0..1 + next() % 8)
+                        .map(|_| {
+                            let lo = home + next() % (1 << 29);
+                            (lo, lo + 0x1_0000 * (next() % 64))
+                        })
+                        .collect();
+                    scanned.free_spans(seq, freed::Spans::joined(ranges.clone()));
+                    indexed.free_spans(seq, freed::Spans::joined(ranges));
+                } else {
+                    let far = if round % 2 == 0 { step >= 4000 && n % 13 == 0 } else { n % 2 == 0 };
+                    let va = if far {
+                        home + ((2 + next() % 600) << 28) + (next() % (1 << 24) & !0xff)
+                    } else {
+                        at & !0xff
+                    };
+                    serial += 1;
+                    let blas = n % 7 != 0;
+                    let e = Event::Set { va, placed: Placed::new(serial, 1000 + serial, blas, 0, layout()) };
+                    scanned.apply(seq, std::slice::from_ref(&e));
+                    indexed.apply(seq, &[e]);
+                }
+                if n % 5 == 0 {
+                    // (Frees are taken at the place after theirs; in rounds
+                    // 2-3 of every 4 the ones due are joined into one visit,
+                    // `VICTORY_HW_RT_FREED_GATHERED`, on both.)
+                    let joined = round % 4 >= 2;
+                    scanned.catch_up_with(seq + 1, joined);
+                    indexed.catch_up_with(seq + 1, joined);
+                    assert_eq!(indexed.version, scanned.version);
+                    assert_eq!(indexed.map.len(), scanned.map.len());
+                    for (va, p) in scanned.map.iter() {
+                        let q = indexed.map.get(va).expect("the same addresses");
+                        assert_eq!((q.serial, q.host, q.blas), (p.serial, p.host, p.blas));
+                    }
+                }
+            }
+            *layouts.entry(indexed.map.layout()).or_insert(0) += 1;
+        }
+        assert_eq!(layouts.get("parts+flat"), Some(&8), "{layouts:?}");
+        assert_eq!(layouts.get("flat"), Some(&8), "{layouts:?}");
+    }
+
+    /// `VICTORY_HW_RT_FREED_INDEX`: REUSE's dropped addresses go for a free
+    /// as they did with the map scanned.
+    #[test]
+    fn reuse_forgets_the_same_dropped_addresses_indexed() {
+        let mut scanned = Reuse { spans: BTreeMap::new(), dropped: AddressMap::new(false) };
+        let mut indexed = Reuse { spans: BTreeMap::new(), dropped: AddressMap::new(true) };
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for step in 0..20_000u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let va = (3 << 33) + (rng % (1 << 31) & !0xffff);
+            if rng % 8 == 0 {
+                let spans = freed::Spans::joined(vec![(va, va + 0x1_0000 * (rng >> 40 & 0xff)), (va ^ 0x10_0000, va ^ 0x10_0000)]);
+                scanned.forget_spans(&spans);
+                indexed.forget_spans(&spans);
+                assert_eq!(indexed.dropped.len(), scanned.dropped.len());
+            } else {
+                scanned.dropped.insert(va, step);
+                indexed.dropped.insert(va, step);
+            }
+        }
+        assert!(scanned.dropped.iter().all(|(va, at)| indexed.dropped.get(va) == Some(at)));
+        assert!(indexed.dropped.layout().starts_with("parts"), "{}", indexed.dropped.layout());
     }
 
     /// Writes at one address in another order than their identities were
@@ -11447,13 +11588,19 @@ mod tests {
     /// it, not its own address, nor what starts at its end or before it.
     #[test]
     fn a_build_takes_what_is_kept_inside_its_bytes_but_its_own_address() {
-        let live = [0x0f00u64, 0x1000, 0x1100, 0x1fff, 0x2000, 0x3000];
-        let mut inside = inside_build(live.iter().copied(), 0x1000, 0x1000);
-        inside.sort_unstable();
-        assert_eq!(inside, [0x1100, 0x1fff]);
-        assert!(inside_build(live.iter().copied(), 0x1000, 0x100).is_empty());
-        // A size past the end of the address space takes what is above.
-        assert_eq!(inside_build(live.iter().copied(), 0x2000, u64::MAX), [0x3000]);
+        for indexed in [false, true] {
+            let mut live = AddressMap::new(indexed);
+            for va in [0x0f00, 0x1000, 0x1100, 0x1fff, 0x2000, 0x3000, u64::MAX] {
+                live.insert(va, ());
+            }
+            let mut inside = inside_build(&live, 0x1000, 0x1000);
+            inside.sort_unstable();
+            assert_eq!(inside, [0x1100, 0x1fff]);
+            assert!(inside_build(&live, 0x1000, 0x100).is_empty());
+            // A size past the end of the address space takes what is above.
+            assert_eq!(inside_build(&live, 0x2000, u64::MAX), [0x3000]);
+            assert!(inside_build(&live, u64::MAX, u64::MAX).is_empty());
+        }
     }
 
     /// The size the title asked is found again for a build of the same
@@ -11778,7 +11925,7 @@ mod tests {
 
     /// The tap's BLAS identity at `va` for a write of `need` bytes.
     fn take_blas(
-        registry: &RwLock<HashMap<u64, TapEntry>>,
+        registry: &RwLock<AddressMap<u64, TapEntry>>,
         va: u64,
         need: u64,
         avoid: Option<&Arc<HostAs>>,
@@ -11794,7 +11941,7 @@ mod tests {
     fn a_copy_out_of_a_slot_is_sized_from_what_was_built_there() {
         const SLOT: u64 = 0x10_0000;
         const FINAL: u64 = 0x20_0000;
-        let registry = RwLock::new(HashMap::new());
+        let registry = RwLock::new(AddressMap::new(false));
         let large = take_blas(&registry, SLOT, 1 << 20, None);
         let small = take_blas(&registry, SLOT, 64 << 10, None);
         assert!(!Arc::ptr_eq(&large, &small), "an identity holds writes of one content size");
@@ -11820,7 +11967,7 @@ mod tests {
     /// planned before it is made, at the most they may need.
     #[test]
     fn a_blas_buffer_is_made_at_the_real_size_unless_a_reader_comes_first() {
-        let registry = RwLock::new(HashMap::new());
+        let registry = RwLock::new(AddressMap::new(false));
         let blas = take_blas(&registry, 0x1000, 1 << 20, None);
         assert_eq!(blas.sizing(Want::Write(600 << 10)), (600 << 10, Sizing::Real));
         assert_eq!(blas.sizing(Want::Read), (1 << 20, Sizing::Bound));
@@ -11926,8 +12073,8 @@ mod tests {
         ledger.apply(3, &[built(VA, 5, 500, FLAG_ALLOW_COMPACT)]);
         assert_eq!(verdict(Some((true, 3)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
 
-        let registry = RwLock::new(HashMap::new());
-        let last = |r: &RwLock<HashMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
+        let registry = RwLock::new(AddressMap::new(false));
+        let last = |r: &RwLock<AddressMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(7), &make).expect("taken");
         assert_eq!(last(&registry), 7);
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(9), &make).expect("the same one");
@@ -12999,9 +13146,14 @@ mod tests {
         book.wrote(OLD, Some(0x400));
         // Both ways: the new one's range holds no kept address, the kept
         // one's bytes hold the new address.
-        assert!(inside_build([OLD].into_iter(), OLD + 0x200, 0x400).is_empty());
         assert_eq!(book.starts_inside(OLD + 0x200), Inside::Known(OLD));
-        assert_eq!(inside_build([OLD + 0x200].into_iter(), OLD, 0x400), [OLD + 0x200]);
+        for indexed in [false, true] {
+            let mut live = AddressMap::new(indexed);
+            live.insert(OLD, ());
+            assert!(inside_build(&live, OLD + 0x200, 0x400).is_empty());
+            live.insert(OLD + 0x200, ());
+            assert_eq!(inside_build(&live, OLD, 0x400), [OLD + 0x200]);
+        }
         // Its last byte, the byte past it, its own address, one below it.
         assert_eq!(book.starts_inside(OLD + 0x3FF), Inside::Known(OLD));
         assert_eq!(book.starts_inside(OLD + 0x400), Inside::Clear);
