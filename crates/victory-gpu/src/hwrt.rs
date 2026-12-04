@@ -87,6 +87,8 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, RangeKind, host, retire, retire_resource};
 use crate::object::This;
 
+mod freed;
+
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
 /// host DXR 1.1 structures too, and the translator lifts the console's
@@ -3214,6 +3216,7 @@ fn named_judge(judged: Vec<Judged>, visible: Vec<u64>, now: u64) {
         return;
     }
     let spawned = std::thread::Builder::new().name("hwrt-named".into()).spawn(move || {
+        let _rt = rt_activity();
         named_heads(now);
         named_judge_now(&judged, &visible, now);
         BUSY.store(false, Ordering::Release);
@@ -4562,8 +4565,9 @@ struct Ledger<T> {
     /// Raised whenever the host BLAS of a console BLAS changes or goes.
     version: u64,
     /// Frees of title memory not applied yet, in their order: their place
-    /// among the tap's calls ([`next_seq`]) and the range.
-    frees: Vec<(u64, u64, u64)>,
+    /// among the tap's calls ([`next_seq`]) and the ranges (a batch of them
+    /// with `VICTORY_HW_RT_FREED_GATHERED`).
+    frees: Vec<(u64, freed::Spans)>,
     /// Writes that came after one of a newer host structure at the same
     /// address (the title's order of making them is not the card's).
     out_of_order: u64,
@@ -4598,8 +4602,13 @@ impl<T: Clone> Ledger<T> {
     /// calls: what is there goes before the first event of a later call
     /// ([`Ledger::catch_up`]); lists of earlier calls still find it.
     fn free(&mut self, seq: u64, lo: u64, hi: u64) {
+        self.free_spans(seq, freed::Spans::One((lo, hi)));
+    }
+
+    /// [`Ledger::free`] of a batch of ranges, at one place.
+    fn free_spans(&mut self, seq: u64, spans: freed::Spans) {
         let at = self.frees.partition_point(|f| f.0 < seq);
-        self.frees.insert(at, (seq, lo, hi));
+        self.frees.insert(at, (seq, spans));
     }
 
     /// The frees made before call `seq`, applied; the events after are
@@ -4612,14 +4621,10 @@ impl<T: Clone> Ledger<T> {
         }
         let started = std::time::Instant::now();
         let _counted = CountedFrees(started, n as u64);
-        let due: Vec<(u64, u64, u64)> = self.frees.drain(..n).collect();
-        for (_, lo, hi) in due {
+        let due: Vec<(u64, freed::Spans)> = self.frees.drain(..n).collect();
+        for (_, spans) in due {
             let mut blas = false;
-            self.map.retain(|&va, p| {
-                let keep = !(lo <= va && va < hi);
-                blas |= !keep && p.blas;
-                keep
-            });
+            freed::invalidate(&mut self.map, &spans, |&va| va, |_, p, _| blas |= p.blas);
             if blas {
                 self.version += 1;
             }
@@ -4980,6 +4985,7 @@ impl Reuse {
 /// are written again without them) and from the tap's map; their memory
 /// goes when nothing in flight holds them, as with freed title memory.
 pub(crate) fn reuse_step() {
+    let _rt = rt_activity();
     if !reuse_on() {
         return;
     }
@@ -5674,9 +5680,10 @@ static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 /// registry and the books for freed ranges ([`invalidate_freed`]), 4 their
 /// µs, 5 of those the µs in the meshlet index caches; 6 [`Ledger::catch_up`]
 /// calls that applied frees (on the submitting thread), 7 the frees
-/// applied, 8 their µs, 9 the longest. Taken (swapped to 0) by
-/// [`freed_line`]; the longest are of the line's time.
-static FREED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// applied, 8 their µs, 9 the longest; 10 ranges gathered into a batch
+/// (`VICTORY_HW_RT_FREED_GATHERED`), 11 batches applied. Taken (swapped to
+/// 0) by [`freed_line`]; the longest are of the line's time.
+static FREED: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// The line of [`FREED`], per second since the last.
 fn freed_line() {
@@ -5690,7 +5697,7 @@ fn freed_line() {
         "hardware RT frees, per second over {secs:.0} s: title memory freed or unmapped {:.0} calls, {:.0} µs \
          (longest {} µs); scans of the structures for freed ranges {:.0}, {:.0} µs, of it the meshlet index \
          caches {:.0} µs; ledger catch-ups applying frees (submitting thread) {:.0}, {:.0} frees, {:.0} µs \
-         (longest {} µs)",
+         (longest {} µs); gathered (VICTORY_HW_RT_FREED_GATHERED {}): {:.0} ranges into {:.0} batches",
         per(0),
         per(1),
         f[2],
@@ -5701,6 +5708,9 @@ fn freed_line() {
         per(7),
         per(8),
         f[9],
+        if gathered_on() { "on" } else { "off" },
+        per(10),
+        per(11),
     );
 }
 
@@ -5826,6 +5836,7 @@ static TRACE_BINDS: Mutex<Option<HashMap<(String, u32), (u64, u64)>>> = Mutex::n
 /// `gpu_va` for console TLAS `console_va` at root slot `slot`; logged when
 /// that differs from the last time (first 4000 changes, then every 1000th).
 pub(crate) fn trace_bind(program: &str, slot: u32, console_va: u64, gpu_va: u64) {
+    let _rt = rt_activity();
     if !trace_on() {
         return;
     }
@@ -6095,6 +6106,7 @@ fn pool_line(mgr: &HwRtManager) {
 }
 
 pub(crate) fn report_line(frames: f64) {
+    let _rt = rt_activity();
     if !requested() {
         return;
     }
@@ -7826,6 +7838,7 @@ impl HwRtManager {
     /// here, allowing compaction and no update: at the ledger's generation
     /// of it now ([`arm_generation`]).
     fn apply_events(&self, seq: u64, events: &[Event<Arc<HostAs>>], tickets: &[(u64, Arc<Ticket>)]) {
+        let _rt = rt_activity();
         let armed: Vec<Option<u64>> = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.apply_with(seq, events, say_wrong_source);
@@ -7884,6 +7897,7 @@ impl HwRtManager {
     /// A list's step, after its ledger events: each header ticket is told
     /// the write it is of, if its structure stands at its address here.
     fn heads_step(&self, tickets: &[Arc<HeadTicket>]) {
+        let _rt = rt_activity();
         if tickets.is_empty() {
             return;
         }
@@ -8265,6 +8279,7 @@ impl HwRtManager {
         src: &Arc<HostAs>,
         ticket: Option<&Arc<Ticket>>,
     ) {
+        let _rt = rt_activity();
         let (ok, armed) = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.catch_up(seq);
@@ -8293,6 +8308,7 @@ impl HwRtManager {
     /// was recorded: what the copy holds, as the card's order stands here
     /// ([`Sent`]). A look takes it once its submission is through.
     fn marks_sent(&self) {
+        let _rt = rt_activity();
         let (submission, _) = crate::host::submissions();
         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let mut book = mark_book();
@@ -8307,6 +8323,7 @@ impl HwRtManager {
     /// read here unless a step says so after ([`MarkBook::sent`] another:
     /// then nothing is made of what was read).
     fn marks_look(&self, marks: &Marks) {
+        let _rt = rt_activity();
         let (sent, given) = {
             let book = mark_book();
             let Some(sent) = book.sent.filter(|s| book.looked.is_none_or(|(l, _)| l != *s)) else { return };
@@ -8505,6 +8522,7 @@ impl HwRtManager {
         remap: Option<(ArgsAt, &RemapCell)>,
         instances: Option<u32>,
     ) {
+        let _rt = rt_activity();
         let started = std::time::Instant::now();
         let named = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -8686,6 +8704,7 @@ impl HwRtManager {
 
     /// A lifted dispatch's step: it was given `va`'s host TLAS `serial`.
     fn bound_step(&self, va: u64, serial: u64) {
+        let _rt = rt_activity();
         self.ledger.lock().unwrap_or_else(|e| e.into_inner()).bound(va, serial);
     }
 
@@ -9287,6 +9306,7 @@ impl HwRtManager {
                 .collect();
             let heads = self.head_tickets(list, &writes);
             list.defer_host(move || {
+                let _rt = rt_activity();
                 if let Some(mgr) = manager() {
                     mgr.apply_events(seq, &events, &tickets);
                     mgr.heads_step(&heads);
@@ -9830,6 +9850,7 @@ impl HwRtManager {
         // (`VICTORY_HW_RT_NAMED`: how many instances it has, for the step.)
         let instances = self.marks.as_ref().map(|_| if remapped { n } else { 0 });
         list.defer_host(move || {
+            let _rt = rt_activity();
             if let Some(mgr) = manager() {
                 mgr.tlas_step(seq, va, &dest_as, remap.as_ref().map(|(args, cell)| (*args, &**cell)), instances);
             }
@@ -9883,6 +9904,7 @@ impl HwRtManager {
                     )]);
                 }
                 list.defer_host(|| {
+                    let _rt = rt_activity();
                     if let Some(mgr) = manager() {
                         mgr.marks_sent();
                     }
@@ -10041,6 +10063,7 @@ impl HwRtManager {
         };
         let (dest, src) = (dest.clone(), src.clone());
         list.defer_host(move || {
+            let _rt = rt_activity();
             if let Some(mgr) = manager() {
                 mgr.copied_step(seq, &event, &dest, &src, ticket.as_ref());
                 mgr.heads_step(&heads);
@@ -10087,6 +10110,7 @@ fn manager() -> Option<&'static HwRtManager> {
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`, after the
 /// title's builder recorded it.
 pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuildDesc2) {
+    let _rt = rt_activity();
     if !requested() || list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
@@ -10129,6 +10153,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
 /// on the title's thread ([`HwRtManager::plan`]), then recorded at this place
 /// of its list.
 fn record_builds(list: This, builds: Vec<OwnedBuild>, slots: &[u64]) {
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return };
     if named_on() {
         mgr.named_tap(&builds, slots);
@@ -10141,6 +10166,7 @@ fn record_builds(list: This, builds: Vec<OwnedBuild>, slots: &[u64]) {
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructure`, likewise.
 pub fn build_single(list: This, desc: *const XboxBuildDesc) {
+    let _rt = rt_activity();
     if !requested() || list.is_null() || desc.is_null() {
         return;
     }
@@ -10186,6 +10212,7 @@ unsafe fn owned_build(d: &XboxBuildDesc, is_rehydrate: bool) -> OwnedBuild {
 /// from the same descriptions' geometry. `src_vas`: `Batched2X`'s packed
 /// sources, one a description (null: `BatchedX`, or none given).
 pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc, src_vas: *const u64) {
+    let _rt = rt_activity();
     if !requested() || list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
@@ -10227,6 +10254,7 @@ pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc
 /// no list) succeeded: no host BLAS for it yet (counted; a bug if it is ever
 /// used, as instances naming it find none).
 pub fn rehydrate_on_cpu(desc: *const XboxBuildDesc) {
+    let _rt = rt_activity();
     if !requested() || desc.is_null() {
         return;
     }
@@ -10242,6 +10270,7 @@ pub fn rehydrate_on_cpu(desc: *const XboxBuildDesc) {
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure`, after the title's
 /// builder recorded it.
 pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
+    let _rt = rt_activity();
     if !requested() || list.is_null() || dest_va == 0 || src_va == 0 || dest_va == src_va {
         return;
     }
@@ -10296,6 +10325,7 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
 /// with thin lists: `crate::list::external`). Whether it bound a pipeline of
 /// its own.
 pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return false };
     let mut bound = false;
     let _span = crate::timeline::span("hwrt: an op");
@@ -10348,6 +10378,7 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// binding (program, slot, descriptor), for the line logged the first time
 /// an address is asked for unbuilt or with none.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl FnOnce() -> String) -> u64 {
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return 0 };
     if console_tlas_va != 0 {
         let found = mgr
@@ -10391,6 +10422,7 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl 
                 list.hold(Box::new((host, refs)));
             }
             list.defer_host(move || {
+                let _rt = rt_activity();
                 if let Some(mgr) = manager() {
                     mgr.bound_step(console_tlas_va, serial);
                 }
@@ -10445,6 +10477,7 @@ fn note_tlas_missed(mgr: &HwRtManager, console_tlas_va: u64, describe: impl FnOn
 /// keep: the empty one if there is none yet (made again when one is fixed,
 /// `crate::descriptor::refresh_tlas_views`).
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
+    let _rt = rt_activity();
     let mgr = manager()?;
     if console_tlas_va != 0 {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
@@ -10458,29 +10491,91 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone()))
 }
 
+/// `VICTORY_HW_RT_FREED_GATHERED=1` (upstream #429's name; on by default
+/// there, off here): the frees and unmaps of one page-mapping group
+/// ([`freed_gathered`]) are gathered and applied as one batch, each map
+/// visited once for the lot, when the group ends or before any RT work
+/// observes them ([`rt_activity`]).
+fn gathered_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_FREED_GATHERED"))
+}
+
+static FREES: freed::Gate = freed::Gate::new();
+thread_local! {
+    /// This thread is in a page-mapping group ([`freed_gathered`]).
+    static GATHERING_FREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn flush_frees(spans: freed::Spans, original: &[freed::Span]) {
+    // A pending range can only have been added after the manager was made.
+    if let Some(mgr) = manager() {
+        FREED[11].fetch_add(1, Ordering::Relaxed);
+        invalidate_freed(mgr, spans, original);
+    }
+}
+
+/// Publishes the frees gathered before any RT registry, cache, ledger or
+/// book (`VICTORY_HW_RT_NAMED`, `VICTORY_HW_RT_REUSE`) can observe them, and
+/// gathers no more until what it returns is dropped. Holds no lock while
+/// the RT work runs. Every entry point of this module that looks at those
+/// takes it first, and every step a list runs on the submitting thread
+/// (`defer_host`), [`reuse_step`] among them.
+fn rt_activity() -> Option<freed::Activity<'static>> {
+    gathered_on().then(|| FREES.enter(flush_frees))
+}
+
+/// `f`, one serialized physical page-mapping group (`victory-hle`'s
+/// xmem `bind::apply`, under `crate::title_memory_remapping`): with
+/// `VICTORY_HW_RT_FREED_GATHERED`, the title memory it unmaps
+/// ([`title_memory_freed`]) is gathered and applied when it ends, unless RT
+/// work on any thread cuts the batch first.
+pub fn freed_gathered<T>(f: impl FnOnce() -> T) -> T {
+    if !gathered_on() {
+        return f();
+    }
+    struct Finish(bool);
+    impl Drop for Finish {
+        fn drop(&mut self) {
+            GATHERING_FREES.set(self.0);
+            FREES.flush(flush_frees);
+        }
+    }
+    let _finish = Finish(GATHERING_FREES.replace(true));
+    f()
+}
+
 /// The title freed or unmapped `[at, at + len)`: the host structures keyed
 /// there go (the title's own went with the memory): from the tap's map at
 /// once, from the ledger between the tapped calls this came between
-/// ([`Ledger::free`]), so lists of earlier calls still find them.
+/// ([`Ledger::free`]), so lists of earlier calls still find them. In a
+/// page-mapping group with `VICTORY_HW_RT_FREED_GATHERED`, gathered instead
+/// ([`freed_gathered`]).
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
     }
     let Some(mgr) = manager() else { return };
     let started = std::time::Instant::now();
-    invalidate_freed(mgr, (at as u64, (at as u64).saturating_add(len as u64)));
+    let range = (at as u64, (at as u64).saturating_add(len as u64));
+    if gathered_on() && GATHERING_FREES.get() && FREES.gather(range) {
+        FREED[10].fetch_add(1, Ordering::Relaxed);
+    } else {
+        let _rt = rt_activity();
+        invalidate_freed(mgr, freed::Spans::One(range), &[]);
+    }
     let us = started.elapsed().as_micros() as u64;
     FREED[0].fetch_add(1, Ordering::Relaxed);
     FREED[1].fetch_add(us, Ordering::Relaxed);
     FREED[2].fetch_max(us, Ordering::Relaxed);
 }
 
-/// [`title_memory_freed`]'s work for `[lo, hi)`: the registry, the books of
-/// `VICTORY_HW_RT_NAMED` and `VICTORY_HW_RT_REUSE`, the ledger and the
-/// meshlet index caches (counted in [`FREED`]).
-fn invalidate_freed(mgr: &HwRtManager, (lo, hi): (u64, u64)) {
+/// [`title_memory_freed`]'s work for `spans` (one range, or a batch of them
+/// gathered from `original`, the notices as they came): the registry, the
+/// books of `VICTORY_HW_RT_NAMED` and `VICTORY_HW_RT_REUSE`, the ledger and
+/// the meshlet index caches (counted in [`FREED`]).
+fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::Span]) {
     let started = std::time::Instant::now();
-    let inside = |va: u64| lo <= va && va < hi;
     // (Diagnostics: the TLAS addresses among those dropped.)
     let mut tlases = Vec::new();
     let removed = {
@@ -10488,27 +10583,33 @@ fn invalidate_freed(mgr: &HwRtManager, (lo, hi): (u64, u64)) {
         // (Its place among the tapped calls, taken under the lock that
         // orders it with their host structures.)
         let seq = next_seq();
-        let before = map.len();
-        map.retain(|&va, e| {
-            let keep = !inside(va);
-            if !keep && e.host.kind == AsKind::Tlas {
-                tlases.push(va);
+        let removed = freed::invalidate(&mut map, &spans, |&va| va, |va, e, span| {
+            if e.host.kind == AsKind::Tlas {
+                tlases.push((va, span));
             }
-            keep
         });
         // (`VICTORY_HW_RT_NAMED`: its book of the title's bytes follows the
         // map, here where the map is held.)
         if named_on() {
-            named_book().forget(lo, hi);
+            let mut book = named_book();
+            for &(lo, hi) in spans.each() {
+                book.forget(lo, hi);
+            }
         }
-        mgr.ledger.lock().unwrap_or_else(|e| e.into_inner()).free(seq, lo, hi);
+        // Earlier submissions still own their entries until the ledger
+        // reaches the batch's place in the tap order.
+        mgr.ledger.lock().unwrap_or_else(|e| e.into_inner()).free_spans(seq, spans.clone());
         if reuse_on() {
-            mgr.reuse.lock().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
+            let mut reuse = mgr.reuse.lock().unwrap_or_else(|e| e.into_inner());
+            for &(lo, hi) in spans.each() {
+                reuse.forget(lo, hi);
+            }
         }
-        before - map.len()
+        removed
     };
-    for va in tlases {
+    for (va, span) in tlases {
         if TLAS_FREED.first(va) {
+            let (lo, hi) = freed::first_notice(va, original).unwrap_or(span);
             tracing::info!(
                 console = format_args!("{va:#x}"),
                 freed = format_args!("{lo:#x}..{hi:#x}"),
@@ -10517,8 +10618,13 @@ fn invalidate_freed(mgr: &HwRtManager, (lo, hi): (u64, u64)) {
         }
     }
     let caches = std::time::Instant::now();
-    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
-    mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
+    freed::invalidate(&mut mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()), &spans, |&(ib, ..)| ib, |_, _, _| {});
+    freed::invalidate(
+        &mut mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()),
+        &spans,
+        |&(ib, ..)| ib,
+        |_, _, _| {},
+    );
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
@@ -10530,6 +10636,7 @@ fn invalidate_freed(mgr: &HwRtManager, (lo, hi): (u64, u64)) {
 /// Whether a compaction waits for its card point ([`interlude`]): the list
 /// of its copy or rehydrate is done.
 pub(crate) fn interlude_due() -> bool {
+    let _rt = rt_activity();
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
             || pack_due(now_ms())
@@ -10570,6 +10677,7 @@ fn pack_due(now: u64) -> bool {
 /// map; the clone or rehydrate retired past this submission. How many were
 /// recorded.
 pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return 0 };
     let Ok(l) = list.cast::<ID3D12GraphicsCommandList4>() else { return 0 };
     let started = std::time::Instant::now();
@@ -10837,6 +10945,23 @@ mod tests {
         assert_eq!(ledger.blases().count(), 0);
         assert!(ledger.version > before);
         assert!(ledger.frees.is_empty());
+    }
+
+    /// A batch of frees (`VICTORY_HW_RT_FREED_GATHERED`, upstream #429)
+    /// applies at its own place: a BLAS built again between two batches
+    /// stays through the later one, which does not cover it.
+    #[test]
+    fn a_rebuild_between_free_batches_survives_the_later_batch() {
+        let mut ledger: Ledger<u64> = Ledger::new();
+        ledger.apply(1, &[built(0x1000, 1, 101, 0), built(0x2000, 2, 102, 0)]);
+        ledger.free_spans(2, freed::Spans::joined(vec![(0x1000, 0x1200), (0x1200, 0x1400)]));
+        ledger.catch_up(2);
+        assert_eq!(ledger.blases().count(), 2);
+        ledger.apply(3, &[built(0x1000, 3, 103, 0)]);
+        ledger.free_spans(4, freed::Spans::joined(vec![(0x2000, 0x2100), (0x3000, 0x3100)]));
+        ledger.catch_up(5);
+        assert_eq!(ledger.map.len(), 1);
+        assert_eq!(ledger.map[&0x1000].host, 103);
     }
 
     /// Writes at one address in another order than their identities were

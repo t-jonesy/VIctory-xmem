@@ -1019,7 +1019,8 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         }
         None => (0..n).map(|i| Op::new(base + i * PAGE, None)).collect(),
     };
-    if bind::apply(&mut physical, ops) {
+    // (As `plan_aliases`'s groups: upstream #429's batch.)
+    if victory_gpu::hwrt::freed_gathered(|| bind::apply(&mut physical, ops)) {
         address
     } else {
         std::ptr::null_mut()
@@ -1149,7 +1150,9 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
                 at += 1;
             }
             let _changing = victory_gpu::title_memory_remapping();
-            ok &= bind::apply(&mut physical, ops);
+            // (Its unmaps' hardware RT invalidations as one batch, with
+            // VICTORY_HW_RT_FREED_GATHERED: upstream #429.)
+            ok &= victory_gpu::hwrt::freed_gathered(|| bind::apply(&mut physical, ops));
         }
         ok
     })
