@@ -62,6 +62,7 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_PAGES` | unset | 0, 1 | `0`: no title-memory paging; memory stays where it starts (RAM or card) |
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
+| `VICTORY_PAGE_MOVE_PAGES` | unset | 1 to 16384 | Paging pass budget in 64 KiB pages (below 1 MiB too); overrides `VICTORY_PAGE_MOVE_MB` |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
@@ -74,6 +75,8 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_RAM_GUARD_STALL` | `40` | 0, 20, 30, 40, 50 | With the guard on: RAM-pressure `full` percentage over 10 s that stops the run; 0 turns this off |
 | `KEEP_FREE` | `8192` | 2048, 4096, 8192, 12288 | MiB of RAM left to the system. 2048 by default on hosts with 18 GiB or less |
 | `VICTORY_TILE_HEAP_MB` | unset | 3977, 4500, 5000, 5500 | Series X streaming heap in MiB (the title's own is 6236). 3977 is Series S's size: much less pinned RAM, for PCs with 16 GB. Series X may stream more and count on the larger heap, so it can show late or blurry textures or other issues. See [16 GB of RAM](../README.md#16-gb-of-ram) |
+| `VICTORY_SWEEP_SETTLE_MS` | unset | 1500 | While submissions are in the air, how often the let-go sweep (copies, staging buffers, texture copies nothing names) runs; it first waits for the card to finish everything sent (a 27-38 ms gap in presenting). 0: never behind submissions (memory it lets go of stays) |
+| `VICTORY_SWEEP_NODRAIN` | unset | 1 | Experimental. That sweep runs without waiting for the card: what it lets go of is held by no list or slot and is dropped only after the submissions in the air (`host::sweep_drains`) |
 
 `VICTORY_CARD_PULL`:
 
