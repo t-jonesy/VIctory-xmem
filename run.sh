@@ -11,6 +11,12 @@ case "$mode" in
   shaders|warm|play) ;;
   *) echo "usage: run.sh shaders|warm|play [VAR=value...]"; exit 1;;
 esac
+# A shell that came in over ssh can hand down SCHED_IDLE and nice 16 (ananicy's
+# ssh rule): the game's threads then wake late behind everything else (measured
+# on a 7950X3D: -5.4% fps, worse 1% lows). Back to the normal class and nice 0.
+if chrt -p $$ 2>/dev/null | grep -q SCHED_IDLE; then
+  chrt -o -p 0 $$ 2>/dev/null && renice -n 0 -p $$ >/dev/null 2>&1 || true
+fi
 if [ ! -d "${GAME:-}" ] && [ ! -f "$root/run.conf" ] && [ -t 0 ]; then
   # First run: ask where the game dump is and keep the answer in run.conf.
   echo "No run.conf yet. Where is your game folder (the one with game_scarlett_master.exe)?"
@@ -114,7 +120,6 @@ if [ "${VERBOSE:-0}" != 1 ]; then
   export WINEDEBUG=-all VKD3D_DEBUG=none VKD3D_SHADER_DEBUG=none DXVK_LOG_LEVEL=none
 fi
 unset MLFG_UPGRADE FSR_FG_WATERMARK || true
-export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
 # Re-apply user overrides from run.conf (so VICTORY_* settings in run.conf stick),
 # then apply explicit CLI VAR=value arguments on top.
 if [ -f "$root/run.conf" ]; then
