@@ -642,6 +642,21 @@ impl<'a> Lower<'a> {
         let card: [V; 4] =
             std::array::from_fn(|k| self.host_word(RootType::Other(USER_MEMORY_CARD), 0, k as u32));
         let c = self.cur;
+        // The descriptor is the console's SGPRs, the same in every lane of
+        // the console wave (and of the host's, which is that wave or half
+        // of it): the first lane's, so that the host compiler computes it in
+        // scalar registers. (Pixel programs' helper lanes are left out of
+        // wave operations; none runs the node test.)
+        let words = if self.s.pixel {
+            words
+        } else {
+            self.s.flags |= flags::WAVE_OPS;
+            let i32t = self.s.t.i32;
+            words.map(|w| {
+                self.s
+                    .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[w])
+            })
+        };
         let i64t = self.s.m.int(64);
         let k64 = |l: &mut Self, n: i64| l.s.m.int_const(i64t, n);
         let (zero, byte) = (self.s.m.i32(0), self.s.m.i32(0xff));
