@@ -231,17 +231,21 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     [&key[..], container].concat()
 }
 
-pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
-    let Some(cache) = CACHE.get() else {
-        return false;
-    };
+/// The key of `container`'s entry.
+fn entry_key(build: &[u8; 32], container: &[u8]) -> victory_pipeline::CacheKey {
     let key = Translate {
         translate: |_: &[u8]| Err(String::new()),
         source: SOURCE,
         ran: AtomicBool::new(false),
     };
-    let input = shader_input(build, container);
-    let path = cache.path_for(&victory_pipeline::CacheKey::new(&key, &input));
+    victory_pipeline::CacheKey::new(&key, &shader_input(build, container))
+}
+
+pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
+    let Some(cache) = CACHE.get() else {
+        return false;
+    };
+    let path = cache.path_for(&entry_key(build, container));
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
@@ -260,6 +264,84 @@ pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
         && file
             .metadata()
             .is_ok_and(|m| m.len() >= (END + 8) as u64 + code)
+}
+
+/// Names the set of translations found [`on_disk`] when it was last looked
+/// for whole: the keys of its entries, in order, and the translator's build.
+const PRESENT: &str = "present-entries";
+
+/// That every one of a set of translations was [`on_disk`] once, kept in the
+/// cache. While the set, the translator and its settings stay the same, the
+/// entries need not be looked for one by one again (`known::repair_shaders`
+/// before each run: under Wine each look is requests to its server, which
+/// serves them one at a time, 1.6 s for the title's 25,761 shaders on 8
+/// threads). Replacing an entry ([`cached_by`]) forgets it. An entry lost
+/// otherwise is translated when a pipeline wants it, as without the record.
+pub(crate) struct Present {
+    file: PathBuf,
+    stamp: String,
+}
+
+impl Present {
+    /// For `containers`; `None` without a cache.
+    pub(crate) fn of(build: &[u8; 32], containers: &[&[u8]]) -> Option<Self> {
+        Self::of_in(CACHE.get()?, build, containers)
+    }
+
+    fn of_in(cache: &Cache, build: &[u8; 32], containers: &[&[u8]]) -> Option<Self> {
+        let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let per = containers.len().div_ceil(jobs).max(1);
+        let keys: Vec<Vec<[u8; 32]>> = std::thread::scope(|s| {
+            let parts: Vec<_> = containers
+                .chunks(per)
+                .map(|part| {
+                    s.spawn(move || {
+                        part.iter()
+                            .map(|c| *entry_key(build, c).as_bytes())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            parts
+                .into_iter()
+                .map(|p| p.join())
+                .collect::<Result<_, _>>()
+        })
+        .ok()?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(SOURCE.as_bytes());
+        hash.update(&(containers.len() as u64).to_le_bytes());
+        for key in keys.iter().flatten() {
+            hash.update(key);
+        }
+        Some(Present {
+            file: cache.root().join(PRESENT),
+            stamp: hash.finalize().to_hex().to_string(),
+        })
+    }
+
+    /// Whether the set was found whole, and nothing replaced since.
+    pub(crate) fn recorded(&self) -> bool {
+        std::fs::read(&self.file).is_ok_and(|b| b == self.stamp.as_bytes())
+    }
+
+    /// The set was just found whole.
+    pub(crate) fn record(&self) {
+        let tmp = self
+            .file
+            .with_extension(format!("{}.tmp", std::process::id()));
+        let written =
+            std::fs::write(&tmp, &self.stamp).and_then(|()| std::fs::rename(&tmp, &self.file));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(error = %e, "translations found, not recorded");
+        }
+    }
+}
+
+/// An entry is replaced: the set [`Present`] names may no longer be whole.
+fn forget_present(cache: &Cache) {
+    let _ = std::fs::remove_file(cache.root().join(PRESENT));
 }
 
 /// The translation of `container`, from the cache if it holds one. An entry
@@ -301,6 +383,7 @@ fn cached_by(
                     // is what the new one is compared with.
                     tracing::debug!(path = %path.display(), "shader cache entry of an earlier translator; translating again");
                     old = Some(shader);
+                    forget_present(cache);
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
@@ -321,6 +404,7 @@ fn cached_by(
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
+        forget_present(cache);
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
@@ -558,6 +642,52 @@ mod tests {
             }],
             half_views: vec![(0, 8), (4, 0)],
         }
+    }
+
+    #[test]
+    fn a_set_found_whole_is_forgotten_when_an_entry_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let containers = [b"one container".as_slice(), b"another".as_slice()];
+        let translate = |_: &[u8]| Ok(shader());
+        let present = Present::of_in(&cache, &build, &containers).unwrap();
+        assert!(!present.recorded());
+        present.record();
+        assert!(present.recorded());
+        assert_eq!(
+            Present::of_in(&cache, &build, &containers).unwrap().stamp,
+            present.stamp
+        );
+        // Another set, or the same under another build, is not the one found.
+        assert!(
+            !Present::of_in(&cache, &build, &containers[..1])
+                .unwrap()
+                .recorded()
+        );
+        assert!(
+            !Present::of_in(&cache, &[8; 32], &containers)
+                .unwrap()
+                .recorded()
+        );
+
+        // A new entry leaves it whole.
+        assert_eq!(
+            cached(&cache, &build, containers[0], translate),
+            Ok(shader())
+        );
+        assert!(present.recorded());
+        // One of an earlier translator, translated again in its place, does not.
+        assert_eq!(
+            cached_by(&cache, &build, "an earlier build", containers[1], translate),
+            Ok(shader())
+        );
+        assert!(present.recorded());
+        assert_eq!(
+            cached(&cache, &build, containers[1], translate),
+            Ok(shader())
+        );
+        assert!(!present.recorded());
     }
 
     #[test]

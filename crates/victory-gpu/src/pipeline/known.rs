@@ -532,6 +532,12 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
         ranges.push(bytes);
         pos += n;
     }
+    // Every one was there at the end of an earlier repair, and the catalogue
+    // and the translator are the same: not looked for one by one again.
+    let present = crate::shader_cache::Present::of(&build, &ranges);
+    if present.as_ref().is_some_and(|p| p.recorded()) {
+        return Ok(());
+    }
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
@@ -569,8 +575,12 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
         if s != 0 {
             println!("{s} untranslatable shaders skipped during repair");
         }
-        Ok(())
-    })
+        Ok::<_, std::io::Error>(())
+    })?;
+    if let Some(present) = present {
+        present.record();
+    }
+    Ok(())
 }
 
 /// Worker count shared by standalone and pre-game pipeline preparation.

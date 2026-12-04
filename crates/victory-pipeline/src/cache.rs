@@ -24,6 +24,10 @@ impl CacheKey {
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
 }
 
 /// Content-addressed store under the user's cache directory.
@@ -39,6 +43,11 @@ impl Cache {
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         Ok(Cache { root })
+    }
+
+    /// The folder the entries are kept in.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
