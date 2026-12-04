@@ -19,6 +19,8 @@
 mod ambient;
 #[cfg(windows)]
 mod bench;
+#[cfg(windows)]
+mod blankwatch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -1174,7 +1174,21 @@ pub(crate) struct HostTexture {
     pub(crate) gpu_written: crate::texture::GpuWritten,
     piece: Option<crate::pool::Piece>,
     leaving_alone: std::sync::atomic::AtomicBool,
+    /// What the look at its memory after its last whole upload for a slot
+    /// picked by index found (`crate::draw`, `VICTORY_UPLOAD_WAIT_PENDING=1`):
+    /// [`CONTENT_UNKNOWN`], [`CONTENT_BLANK`] or [`CONTENT_FILLED`].
+    pub(crate) content: std::sync::atomic::AtomicU8,
 }
+
+/// [`HostTexture::content`]: not looked at.
+#[cfg(windows)]
+pub(crate) const CONTENT_UNKNOWN: u8 = 0;
+/// [`HostTexture::content`]: uploaded from memory that read all zero.
+#[cfg(windows)]
+pub(crate) const CONTENT_BLANK: u8 = 1;
+/// [`HostTexture::content`]: uploaded from memory that did not.
+#[cfg(windows)]
+pub(crate) const CONTENT_FILLED: u8 = 2;
 
 /// What a host copy was filled with last.
 #[cfg(windows)]
@@ -2858,6 +2872,7 @@ impl HostTexture {
             gpu_written: crate::texture::GpuWritten::of(&desc),
             piece,
             leaving_alone: Default::default(),
+            content: std::sync::atomic::AtomicU8::new(CONTENT_UNKNOWN),
         }
     }
 }

@@ -1025,6 +1025,15 @@ pub(crate) fn host_written(resource: This) {
 static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// Whether `address` lies in the memory of a texture the host copied into
+/// ([`HOST_WRITTEN_AT`]).
+pub(crate) fn host_written_at(address: u64) -> bool {
+    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    map.range(..=address)
+        .next_back()
+        .is_some_and(|(at, d)| address < *at + d.0)
+}
+
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
 /// copied into ([`host_written`]). Its own host copy is filled from title
@@ -2013,8 +2022,11 @@ impl Staging {
         self.dirty_levels
             .store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
-        #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        // (Three windows, as the prints look: a texture with any texel set
+        // leaves at its first non-zero word.)
+        if windows_zero(tiled) {
+            crate::blankwatch::detiled_blank(self.memory, &self.layout.desc, self.first, tiled.len());
+            #[cfg(feature = "diagnostics")]
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
@@ -2145,6 +2157,18 @@ fn print_of(bytes: &[u8], full: Option<Digest>) -> (u64, bool) {
         (print, blank)
     };
     ((print as u64 ^ (print >> 64) as u64) | 1, blank)
+}
+
+/// Whether the bytes [`print_of`] looks at are all zero.
+fn windows_zero(bytes: &[u8]) -> bool {
+    const WINDOW: usize = 16 << 10;
+    let len = bytes.len();
+    if len <= 3 * WINDOW {
+        return all_zero(bytes);
+    }
+    [0, (len / 2) & !0xfff, len - WINDOW]
+        .into_iter()
+        .all(|from| all_zero(&bytes[from..from + WINDOW]))
 }
 
 /// Whether every byte is zero (eight at a time).
