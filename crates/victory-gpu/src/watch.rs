@@ -2517,17 +2517,19 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                     .map(|p| p / BLOCK)
                     .collect(),
             };
+            #[cfg(feature = "diagnostics")]
+            let mut opened = 0u64;
             for other in others {
+                #[cfg(feature = "diagnostics")]
+                if g.clean.contains(other) {
+                    opened += 1;
+                }
                 g.clean.remove(other);
                 PUBLISHED.clear(other);
-                continue;
             }
+            #[cfg(feature = "diagnostics")]
+            ALIASES[1].fetch_add(opened, std::sync::atomic::Ordering::Relaxed);
         }
-        #[cfg(feature = "diagnostics")]
-        ALIASES[1].fetch_add(
-            (blocks.len() - here) as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
     }
     unguard(g, &blocks);
     here
