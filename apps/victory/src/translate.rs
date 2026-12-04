@@ -71,6 +71,17 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// With `VICTORY_HW_RT=1`: compute programs with ray-tracing traversal
+    /// loops, and of those, lifted whole / partly / not at all; loops found
+    /// and lifted.
+    rt_programs: usize,
+    rt_whole: usize,
+    rt_partly: usize,
+    rt_none: usize,
+    rt_loops: usize,
+    rt_lifted: usize,
+    /// Reason the first unlifted loop of a program was not → programs.
+    rt_why: BTreeMap<String, (usize, String)>,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -132,6 +143,15 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.rt_programs += other.rt_programs;
+        self.rt_whole += other.rt_whole;
+        self.rt_partly += other.rt_partly;
+        self.rt_none += other.rt_none;
+        self.rt_loops += other.rt_loops;
+        self.rt_lifted += other.rt_lifted;
+        for (reason, (n, example)) in other.rt_why {
+            self.rt_why.entry(reason).or_insert((0, example)).0 += n;
+        }
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -410,6 +430,18 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    if victory_shader::emit::hw_rt() {
+        println!(
+            "ray tracing  {} compute programs with traversal loops: {} lifted whole, {} partly, \
+             {} not; loops {} lifted of {}",
+            t.rt_programs, t.rt_whole, t.rt_partly, t.rt_none, t.rt_lifted, t.rt_loops
+        );
+        let mut why: Vec<_> = t.rt_why.iter().collect();
+        why.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        for (reason, (n, example)) in why {
+            println!("  {n:>7}  not lifted: {reason}  (e.g. {example})");
+        }
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -710,8 +742,28 @@ fn translate_programs(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit_with_retries(container, &p, &program, &s, &i, &r) {
+                    // A panic in emission is that program's failure, named,
+                    // not the end of the walk.
+                    let emitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        emit::emit_with_retries(container, &p, &program, &s, &i, &r)
+                    }));
+                    let emitted = match emitted {
+                        Ok(e) => e,
+                        Err(panic) => {
+                            let what = panic
+                                .downcast_ref::<String>()
+                                .map(String::as_str)
+                                .or_else(|| panic.downcast_ref::<&str>().copied())
+                                .unwrap_or("?");
+                            let what = what.lines().next().unwrap_or("?").to_owned();
+                            let _ = emit::take_ray_queries();
+                            t.fail(format!("emit panicked: {what}"), label);
+                            continue;
+                        }
+                    };
+                    match emitted {
                         Ok(shader) => {
+                            tally_ray_queries(&label(), t);
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
                             check(shader, t, checks, label);
@@ -733,6 +785,40 @@ fn translate_programs(
             }
         }
     }
+}
+
+/// With `VICTORY_HW_RT=1`: what became of the traversal loops of the program
+/// just emitted (one line per program that has any, and the totals).
+fn tally_ray_queries(label: &str, t: &mut Tally) {
+    let rq = emit::take_ray_queries();
+    let found = rq.found() as usize;
+    if found == 0 {
+        return;
+    }
+    let lifted = rq.lifted() as usize;
+    t.rt_programs += 1;
+    t.rt_loops += found;
+    t.rt_lifted += lifted;
+    match lifted {
+        0 => t.rt_none += 1,
+        n if n == found => t.rt_whole += 1,
+        _ => t.rt_partly += 1,
+    }
+    let why = rq.why.clone().unwrap_or_default();
+    if lifted < found {
+        t.rt_why
+            .entry(why.clone())
+            .or_insert_with(|| (0, label.to_owned()))
+            .0 += 1;
+    }
+    t.lines.push(format!(
+        "{label}  ray queries lifted {lifted} of {found} (bvh64 {}/{}, bvh32 pairs {}/{}){}",
+        rq.lifted[0],
+        rq.found[0],
+        rq.lifted[1],
+        rq.found[1],
+        if lifted < found { format!(", first not: {why}") } else { String::new() }
+    ));
 }
 
 /// `VICTORY_SHADER_CENSUS=<file>`: one line per emitted program, appended:

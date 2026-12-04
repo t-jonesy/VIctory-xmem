@@ -362,6 +362,17 @@ pub(crate) fn covers(at: u64, len: u64) -> bool {
     (first..=last).all(|page| COVER[page / 64].load(Ordering::Acquire) & 1 << (page % 64) != 0)
 }
 
+/// The card's address of title address `at` as the mirrors stand (0: its
+/// chunk has none), whatever is shown there; nothing is wanted or warmed
+/// for the asking (`crate::host`'s lines of a device gone).
+pub(crate) fn card_address(at: u64) -> u64 {
+    let Some(chunk) = (at as usize).checked_sub(SPACE.0).map(|from| from / STRIDE) else { return 0 };
+    match MIRROR_GPU.get(chunk).map_or(0, |gpu| gpu.load(Ordering::Acquire)) {
+        0 => 0,
+        gpu => gpu + (at - (SPACE.0 + chunk * STRIDE) as u64),
+    }
+}
+
 pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
     if !covers(at, len) {
         return None;
@@ -1024,7 +1035,12 @@ impl Um {
             size: len as u64,
         };
         let mut out = std::ptr::null_mut();
-        unsafe { (self.map2)(self.device, &info, &mut out) == 0 && out as usize == at }
+        let shown = unsafe { (self.map2)(self.device, &info, &mut out) == 0 && out as usize == at };
+        // (For a page fault's address: `crate::host::range_um`.)
+        if shown {
+            crate::host::range_um(at, len, protection & HIDDEN == 0);
+        }
+        shown
     }
 
     fn tests_nodes(&self) -> bool {
@@ -1081,7 +1097,11 @@ impl Um {
             flags: 0,
             memory: self.anchor,
         };
-        unsafe { (self.unmap2)(self.device, &info) == 0 }
+        let hidden = unsafe { (self.unmap2)(self.device, &info) == 0 };
+        if hidden {
+            crate::host::range_um(at, len, false);
+        }
+        hidden
     }
 }
 

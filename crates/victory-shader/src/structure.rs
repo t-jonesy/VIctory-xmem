@@ -52,6 +52,16 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// Something known about an atom, for [`Bools::sat_with`]: true of every lane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Fact {
+    /// The atom holds exactly where this condition does.
+    Equals(Bool),
+    /// Where the atom holds, at least one of these does (where it doesn't,
+    /// nothing is known). Empty: the atom never holds.
+    WithinAny(Vec<Bool>),
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -419,6 +429,109 @@ impl Bools {
         true
     }
 
+    /// Exact O(|BDD|) satisfiability: whether `(root == want)` holds for some
+    /// lane when every `(atom, val)` in `fixed` is held to `val`. Unlike
+    /// [`Self::meet_seen`] (a tree search that gives up at `MAX_MEET` on deep
+    /// diagrams with many diamonds, answering "maybe"), each node is visited
+    /// once. (dakisback2/VIctory-Nvidia-Linux 5485daf7)
+    pub fn sat_under_atoms(&self, root: Bool, want: bool, fixed: &HashMap<Atom, bool>) -> bool {
+        if root == Bool::FALSE {
+            return !want;
+        }
+        if root == Bool::TRUE {
+            return want;
+        }
+        let mut fixed_vars: Map<u32, bool> = Map::default();
+        let mut max_v = 0u32;
+        for (&atom, &val) in fixed {
+            if let Some(&v) = self.ids.get(&atom) {
+                fixed_vars.insert(v, val);
+                max_v = max_v.max(v);
+            }
+        }
+        if fixed_vars.is_empty() {
+            // Reduced diagram: every non-constant node reaches both constants.
+            return true;
+        }
+        fn go(
+            bools: &Bools,
+            b: Bool,
+            want: bool,
+            fixed_vars: &Map<u32, bool>,
+            max_v: u32,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return !want;
+            }
+            if b == Bool::TRUE {
+                return want;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > max_v {
+                // No fixed variable below (variables grow toward the leaves).
+                return true;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = if let Some(&val) = fixed_vars.get(&v) {
+                go(bools, if val { hi } else { lo }, want, fixed_vars, max_v, memo)
+            } else {
+                go(bools, lo, want, fixed_vars, max_v, memo)
+                    || go(bools, hi, want, fixed_vars, max_v, memo)
+            };
+            memo.insert(b, r);
+            r
+        }
+        let mut memo = Map::default();
+        go(self, root, want, &fixed_vars, max_v, &mut memo)
+    }
+
+    /// Exact O(|BDD|): whether every lane satisfying `b` has `atom ==
+    /// expected` (vacuously for `b == FALSE`). (5485daf7)
+    pub fn implies_atom(&self, b: Bool, atom: Atom, expected: bool) -> bool {
+        if b == Bool::FALSE {
+            return true;
+        }
+        if b == Bool::TRUE {
+            return false;
+        }
+        let Some(&target_v) = self.ids.get(&atom) else {
+            return false;
+        };
+        fn sat_forbidden(
+            bools: &Bools,
+            b: Bool,
+            target_v: u32,
+            forbid_val: bool,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return false;
+            }
+            if b == Bool::TRUE {
+                return true;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > target_v {
+                return true;
+            }
+            if v == target_v {
+                return (if forbid_val { hi } else { lo }) != Bool::FALSE;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = sat_forbidden(bools, lo, target_v, forbid_val, memo)
+                || sat_forbidden(bools, hi, target_v, forbid_val, memo);
+            memo.insert(b, r);
+            r
+        }
+        let mut memo = Map::default();
+        !sat_forbidden(self, b, target_v, !expected, &mut memo)
+    }
+
     /// [`Self::meet_seen`] with `budget` case splits.
     fn meet_within(&self, all: &[(Bool, bool)], mut budget: usize, seen: &mut Meets) -> bool {
         let mut work = all
@@ -580,6 +693,93 @@ impl Bools {
             self.implies_capped_in(a0, b0, cap, memo) && self.implies_capped_in(a1, b1, cap, memo);
         memo.insert((a, b), r);
         r
+    }
+
+    /// Whether some lane can satisfy every `(b, holds)` of `terms` (`b` where
+    /// `holds`, its negation where not) given `facts`, which must be true of
+    /// every lane. `Some(false)`: no lane can (a proof, as far as the facts
+    /// are true); `Some(true)`: the facts don't rule it out; `None` when
+    /// `budget` case splits did not settle it. Never a guess either way.
+    pub(crate) fn sat_with(
+        &self,
+        terms: &[(Bool, bool)],
+        facts: &HashMap<Atom, Fact>,
+        budget: usize,
+    ) -> Option<bool> {
+        let mut by_var: Map<u32, &Fact> = Map::default();
+        for (atom, fact) in facts {
+            // An atom no condition was ever built on can't occur in `terms`.
+            if let Some(&v) = self.ids.get(atom) {
+                by_var.insert(v, fact);
+            }
+        }
+        let mut left = budget;
+        self.sat_with_in(terms.to_vec(), &by_var, &mut Map::default(), &mut left)
+    }
+
+    /// [`Self::sat_with`]'s search: case splits on the smallest top variable
+    /// of the open terms; splitting an atom with a fact adds what the fact
+    /// says for that value (an equality's condition with the same value; one
+    /// branch per disjunct of an implication when it holds). `assign` holds
+    /// the splits taken; terms are followed down through assigned variables
+    /// lazily, so no node is built (`&self`).
+    fn sat_with_in(
+        &self,
+        terms: Vec<(Bool, bool)>,
+        facts: &Map<u32, &Fact>,
+        assign: &mut Map<u32, bool>,
+        left: &mut usize,
+    ) -> Option<bool> {
+        let mut open = Vec::with_capacity(terms.len());
+        for (mut b, holds) in terms {
+            loop {
+                let (v, lo, hi) = self.nodes[b.0 as usize];
+                match (v != TERMINAL).then(|| assign.get(&v)).flatten() {
+                    Some(&x) => b = if x { hi } else { lo },
+                    None => break,
+                }
+            }
+            if b == Bool::TRUE || b == Bool::FALSE {
+                if (b == Bool::TRUE) != holds {
+                    return Some(false);
+                }
+                continue;
+            }
+            open.push((b, holds));
+        }
+        let Some(v) = open.iter().map(|&(b, _)| self.nodes[b.0 as usize].0).min() else {
+            return Some(true);
+        };
+        if *left == 0 {
+            return None;
+        }
+        *left -= 1;
+        let mut undecided = false;
+        for x in [false, true] {
+            // What the fact on `v` adds when `v` is `x`: alternatives, each a
+            // term to add (`None`: nothing to add).
+            let alternatives: Vec<Option<(Bool, bool)>> = match facts.get(&v) {
+                Some(Fact::Equals(m)) => vec![Some((*m, x))],
+                Some(Fact::WithinAny(es)) if x => es.iter().map(|&e| Some((e, true))).collect(),
+                _ => vec![None],
+            };
+            assign.insert(v, x);
+            for add in alternatives {
+                let mut next = open.clone();
+                next.extend(add);
+                let r = self.sat_with_in(next, facts, assign, left);
+                match r {
+                    Some(true) => {
+                        assign.remove(&v);
+                        return Some(true);
+                    }
+                    Some(false) => {}
+                    None => undecided = true,
+                }
+            }
+            assign.remove(&v);
+        }
+        if undecided { None } else { Some(false) }
     }
 
     /// Whether `a & b == FALSE`, bounded to `cap` visits.
@@ -4633,5 +4833,133 @@ mod tests {
         let cmp_lo = p.blocks[0].insts[0].write(Reg::S(2)).unwrap();
         let out_lo = p.blocks[0].insts[1].write(Reg::S(4)).unwrap();
         assert_ne!(s.masks.get(&out_lo), s.masks.get(&cmp_lo));
+    }
+
+    /// A 22-layer parity diamond: 2^22 tree paths (past `MAX_MEET`, where
+    /// `meet` answers "maybe") but ~60 diagram nodes, which the exact checks
+    /// decide. (5485daf7)
+    #[test]
+    fn sat_under_atoms_and_implies_atom_handle_deep_diamonds() {
+        let mut b = Bools::new();
+        let mut parity = Bool::TRUE;
+        for i in 0..22u32 {
+            let x = b.atom(Atom::Lane(Value(i + 1)), i as usize);
+            let y = b.atom(Atom::Lane(Value(i + 100)), i as usize);
+            let eq = b.xor(x, y);
+            parity = b.and(parity, eq);
+        }
+        let phi_atom = Atom::Phi(Value(999));
+        let phi = b.atom(phi_atom, 50);
+        let not_phi = b.not(phi);
+        let deep = b.and(parity, not_phi);
+        // (5485daf7's tree's `meet` gave up here; this tree's checks late
+        // variables first and decides it: both must agree.)
+        assert!(!b.meet(&[(deep, true), (phi, true)]));
+        let fix_true = HashMap::from([(phi_atom, true)]);
+        let fix_false = HashMap::from([(phi_atom, false)]);
+        assert!(!b.sat_under_atoms(deep, true, &fix_true));
+        assert!(b.sat_under_atoms(deep, true, &fix_false));
+        assert!(b.implies_atom(deep, phi_atom, false));
+        assert!(!b.implies_atom(deep, phi_atom, true));
+        let other = Atom::Lane(Value(777));
+        assert!(!b.implies_atom(deep, other, true));
+        assert!(b.implies_atom(Bool::FALSE, phi_atom, true));
+        assert!(!b.implies_atom(Bool::TRUE, phi_atom, true));
+    }
+
+    /// The traversal-loop shape `sat_with` exists for: a loop under an inner
+    /// `if` (entry EXEC = J1 ∧ c) inside the then-side of an outer `if` whose
+    /// else-side reads (guard = s ∧ ¬J2), with the mask joins J1 and J2 both
+    /// equal to the then-mask M = s ∧ t. Free, the joins let the two meet;
+    /// standing for M they can't.
+    #[test]
+    fn sat_with_substituted_joins_separates_then_and_else_lanes() {
+        let mut b = Bools::new();
+        let s = b.atom(Atom::Lane(Value(1)), 0);
+        let t = b.atom(Atom::Lane(Value(2)), 0);
+        let c = b.atom(Atom::Lane(Value(3)), 0);
+        let d = b.atom(Atom::Lane(Value(4)), 0);
+        let (j1_atom, j2_atom) = (Atom::Phi(Value(10)), Atom::Phi(Value(11)));
+        let j1 = b.atom(j1_atom, 1);
+        let j2 = b.atom(j2_atom, 2);
+        let m = b.and(s, t);
+        let entry = b.and(j1, c);
+        let not_j2 = b.not(j2);
+        let read = b.and(s, not_j2);
+        let terms = [(read, true), (entry, true)];
+
+        let none = HashMap::new();
+        assert_eq!(b.sat_with(&terms, &none, 1 << 16), Some(true), "free joins can meet");
+        let collapsed = HashMap::from([(j1_atom, Fact::Equals(m)), (j2_atom, Fact::Equals(m))]);
+        assert_eq!(b.sat_with(&terms, &collapsed, 1 << 16), Some(false), "then vs else lanes");
+
+        // If the else-side join only covered part of the then-mask (M ∧ d),
+        // then-lanes with !d would also run the else-side: must overlap.
+        let partial = b.and(m, d);
+        let wrong = HashMap::from([(j1_atom, Fact::Equals(m)), (j2_atom, Fact::Equals(partial))]);
+        assert_eq!(b.sat_with(&terms, &wrong, 1 << 16), Some(true));
+
+        // Only "the join lies within M" for the else-side join proves nothing
+        // about its complement: the else-side may still hold then-lanes.
+        let within = HashMap::from([(j1_atom, Fact::Equals(m)), (j2_atom, Fact::WithinAny(vec![m]))]);
+        assert_eq!(b.sat_with(&terms, &within, 1 << 16), Some(true));
+
+        // A fact's atom only below the top of a term still counts.
+        let not_s = b.not(s);
+        let s_and_j1 = b.and(s, j1);
+        let to_not_s = HashMap::from([(j1_atom, Fact::Equals(not_s))]);
+        assert_eq!(b.sat_with(&[(s_and_j1, true)], &to_not_s, 1 << 16), Some(false));
+        assert_eq!(b.sat_with(&[(s_and_j1, true)], &none, 1 << 16), Some(true));
+    }
+
+    /// `WithinAny`: a lane in the atom is in one of the listed conditions, so
+    /// a term that needs the atom and excludes all of them can't hold; with
+    /// one condition left open it can. Empty: the atom never holds.
+    #[test]
+    fn sat_with_within_any_rules_out_lanes_outside_every_edge() {
+        let mut b = Bools::new();
+        let e1 = b.atom(Atom::Lane(Value(1)), 0);
+        let e2 = b.atom(Atom::Lane(Value(2)), 0);
+        let j_atom = Atom::Phi(Value(10));
+        let j = b.atom(j_atom, 1);
+        let ne1 = b.not(e1);
+        let ne2 = b.not(e2);
+        let t = b.and(j, ne1);
+        let outside_both = b.and(t, ne2);
+        let facts = HashMap::from([(j_atom, Fact::WithinAny(vec![e1, e2]))]);
+        assert_eq!(b.sat_with(&[(outside_both, true)], &facts, 1 << 16), Some(false));
+        assert_eq!(b.sat_with(&[(t, true)], &facts, 1 << 16), Some(true));
+        assert_eq!(b.sat_with(&[(outside_both, true)], &HashMap::new(), 1 << 16), Some(true));
+        let never = HashMap::from([(j_atom, Fact::WithinAny(Vec::new()))]);
+        assert_eq!(b.sat_with(&[(j, true)], &never, 1 << 16), Some(false));
+        // Not holding is unconstrained.
+        let nj = b.not(j);
+        assert_eq!(b.sat_with(&[(nj, true)], &never, 1 << 16), Some(true));
+    }
+
+    /// `sat_with` answers `None`, never a guess, when its case splits run out;
+    /// facts may chain (an equality naming another fact's atom).
+    #[test]
+    fn sat_with_refuses_rather_than_guesses() {
+        let mut b = Bools::new();
+        let s = b.atom(Atom::Lane(Value(1)), 0);
+        let j1_atom = Atom::Phi(Value(10));
+        let j2_atom = Atom::Phi(Value(11));
+        let j1 = b.atom(j1_atom, 1);
+        let j2 = b.atom(j2_atom, 2);
+        let both = b.and(s, j1);
+        assert_eq!(b.sat_with(&[(both, true)], &HashMap::new(), 0), None);
+        assert_eq!(b.sat_with(&[(both, true)], &HashMap::new(), 2), Some(true));
+        // j1 = j2 ∧ s and j2 = !s: j1 never holds.
+        let not_s = b.not(s);
+        let j2_and_s = b.and(j2, s);
+        let chain = HashMap::from([
+            (j1_atom, Fact::Equals(j2_and_s)),
+            (j2_atom, Fact::Equals(not_s)),
+        ]);
+        assert_eq!(b.sat_with(&[(j1, true)], &chain, 1 << 16), Some(false));
+        // Constant terms need no split at all.
+        assert_eq!(b.sat_with(&[(Bool::TRUE, true)], &HashMap::new(), 0), Some(true));
+        assert_eq!(b.sat_with(&[(Bool::TRUE, false)], &HashMap::new(), 0), Some(false));
     }
 }
