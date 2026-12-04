@@ -399,6 +399,9 @@ const UNIX_ROOTS: [&str; 2] = [r"\\?\unix\", r"Z:\"];
 /// has no `:` for Wine to take as a stream name).
 struct Reader {
     root: Option<&'static str>,
+    /// `proc\<pid>` of this process. Not `proc\self`: Wine opens files in
+    /// the wineserver, so `self` there is the wineserver (no amdgpu client).
+    me: Option<String>,
     fds: Vec<std::path::PathBuf>,
     card: Option<std::path::PathBuf>,
     total: u64,
@@ -418,6 +421,7 @@ impl Reader {
         }
         Self {
             root,
+            me: None,
             fds: Vec::new(),
             card: None,
             total: 0,
@@ -433,11 +437,35 @@ impl Reader {
             .unwrap_or(0)
     }
 
+    /// `proc\<pid>` of the process that has a thread named as the
+    /// governor's (Wine gives the Linux thread the name, cut to 15 bytes).
+    fn find_me(root: &str) -> Option<String> {
+        const NAME: &str = "victory-vram-go";
+        std::fs::read_dir(format!(r"{root}proc"))
+            .ok()?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .find(|pid| {
+                std::fs::read_dir(format!(r"{root}proc\{pid}\task")).is_ok_and(|tasks| {
+                    tasks.filter_map(Result::ok).any(|t| {
+                        std::fs::read_to_string(t.path().join("comm"))
+                            .is_ok_and(|c| c.trim_end() == NAME)
+                    })
+                })
+            })
+            .map(|pid| format!(r"proc\{pid}"))
+    }
+
     fn read(&mut self, now: u64) -> Option<Kernel> {
         let root = self.root?;
         if self.fds.is_empty() || now.saturating_sub(self.scanned) >= 30_000 {
             self.scanned = now;
-            self.fds = std::fs::read_dir(format!(r"{root}proc\self\fdinfo"))
+            if self.me.is_none() {
+                self.me = Self::find_me(root);
+                tracing::info!(me = ?self.me, "VRAM governor: this process in /proc (by the governor thread's name)");
+            }
+            let me = self.me.as_deref().unwrap_or(r"proc\self");
+            self.fds = std::fs::read_dir(format!(r"{root}{me}\fdinfo"))
                 .ok()?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| parse_fdinfo(&t).is_some()))
