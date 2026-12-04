@@ -113,11 +113,28 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// (32 bits, then 8). Dword 2: that byte's title address in 64-byte nodes.
 /// Dword 3: how many nodes the card holds from that one on (0: none yet).
 pub const USER_MEMORY_CARD: u32 = 0x10A;
+/// `RootType::Other` code of eight user-data dwords the host computes for
+/// reads at the card's own address ([`super::walk::CARD_WINDOW`]), as
+/// four 64-bit numbers, low dword first. Dwords 0-1: how many bytes the card
+/// holds from the first title byte it holds (at least 64: before the card
+/// holds any, the page of zeros of dwords 6-7 stands in for title memory
+/// from address 0 on). Dwords 2-3: the card's address of that first byte
+/// (canonical, sign-extended). Dwords 4-5: its title address. Dwords 6-7:
+/// the card's address of at least 64 bytes of zeros the host keeps, which a
+/// read outside the window reads. (The held count first: the host reads
+/// the four as one snapshot, `um::window_words`.)
+pub const USER_MEMORY_WINDOW: u32 = 0x10B;
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
 /// extent, origin, direction and inverse direction (ten floats); four
 /// dwords back. The host's shader compiler makes the instruction of it.
 pub const OP_BVH64_INTERSECT_RAY: u32 = 0x5642_4836;
+/// The DXIL operation of ours for a read of memory at the card's own
+/// address ([`super::card_reads`]): the address (two dwords, low first) and
+/// how many dwords (1-4, a constant); four dwords back, those past the count
+/// undefined. dxil-spirv writes it as a `RADV.bvh64` extended instruction
+/// (2-5 for 1-4 dwords), RADV's front end as a global load.
+pub const OP_CARD_LOAD: u32 = 0x5642_4837;
 
 pub const USER_RECORDS: u32 = 0x107;
 pub const RECORDS_SPACE: u32 = 0x40_0000;

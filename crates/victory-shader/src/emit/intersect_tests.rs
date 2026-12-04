@@ -169,6 +169,15 @@ fn build(
 pub(super) fn build_compute_shader(
     native: &NativeProgram,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
+    build_compute_shader_validated(native, true)
+}
+
+/// [`build_compute_shader`]; `validate`: by the validator when it is there
+/// (not for our own operations, [`super::OP_BVH64_INTERSECT_RAY`]).
+fn build_compute_shader_validated(
+    native: &NativeProgram,
+    validate: bool,
+) -> Result<(HostShader, resource::Resources), ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -196,7 +205,10 @@ pub(super) fn build_compute_shader(
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: lowered.half_views,
     };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+    if validate
+        && let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
@@ -510,7 +522,50 @@ impl Drop for Memory {
 /// the reference. `pointers` is what node pointers count from, in bytes
 /// before the first node.
 fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
-    let (shader, res) = build(wide, descriptor).expect("the program lowers");
+    let _ = run_on(wide, descriptor, pointers, sort, None);
+}
+
+/// The node test by the card's own instruction ([`super::host_bvh`]),
+/// over the buffer at the card's address, as title memory from title
+/// address `base` on ([`super::USER_MEMORY_CARD`]), with the walkers' code
+/// switches `walk` ([`super::walk_codegen`]); on the hardware adapter only
+/// (WARP has no such instruction). What each batch's threads got (empty
+/// where skipped: no hardware device, or a driver that does not make the
+/// instruction of our operation, unless `VICTORY_TEST_CARD_READS=1`). The
+/// card differs from the reference at some boxes' very edges (an entry at
+/// exactly the extent is a hit): only the threads masked out are checked
+/// here, the rest is for comparing one form of the code with another.
+fn run_card(
+    wide: bool,
+    descriptor: Descriptor,
+    pointers: u64,
+    sort: bool,
+    base: u64,
+    walk: u32,
+) -> Vec<Vec<u32>> {
+    run_on(wide, descriptor, pointers, sort, Some((base, walk)))
+}
+
+fn run_on(
+    wide: bool,
+    descriptor: Descriptor,
+    pointers: u64,
+    sort: bool,
+    card: Option<(u64, u32)>,
+) -> Vec<Vec<u32>> {
+    let mut outputs = Vec::new();
+    let (shader, res) = match card {
+        None => build(wide, descriptor),
+        Some((_, walk)) => {
+            lower::HOST_BVH_HERE.set(Some(true));
+            super::WALK_CODEGEN_HERE.set(Some(walk));
+            let built = build_compute_shader_validated(&native(&program(wide, descriptor)), false);
+            lower::HOST_BVH_HERE.set(None);
+            super::WALK_CODEGEN_HERE.set(None);
+            built
+        }
+    }
+    .expect("the program lowers");
     assert_eq!(res.bvh.len(), 1);
     let (scene, batches) = scene();
     // The reference must see a bit of everything, or the comparison
@@ -552,22 +607,66 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
+    let asked = std::env::var("VICTORY_TEST_CARD_READS").is_ok_and(|v| v == "1");
     for (label, warp) in [("hardware", false), ("warp", true)] {
+        if warp && card.is_some() {
+            continue;
+        }
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {label} device; skipped");
             continue;
         };
-        let (root, pso) = host
-            .compute_pipeline(&shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let (root, pso) = match (host.compute_pipeline(&shader), card) {
+            (Ok(made), _) => made,
+            (Err(e), Some(_)) if !asked => {
+                eprintln!("the driver has no RADV.bvh64 operations ({e}); skipped");
+                return outputs;
+            }
+            (Err(e), _) => panic!("{label}: compute_pipeline failed: {e}"),
+        };
         for (b, batch) in batches.iter().enumerate() {
             let data = buffer(&scene, batch, pointers);
+            let roots = match card {
+                None => vec![(0, Root::Constants(vec![0; 5]))],
+                Some((base, _)) => {
+                    use super::USER_MEMORY_CARD;
+                    // Title memory goes on past the last node, as in a
+                    // game (the rebased descriptor's size leaves out the
+                    // window's last node, `SCALAR_DESCRIPTOR`).
+                    let mut memory = data.clone();
+                    memory.resize(data.len().next_multiple_of(16) + 32, 0);
+                    let mut ud = vec![0u32; (shader.user_data_dwords() as usize).max(5)];
+                    let mut words = [usize::MAX; 2];
+                    for u in &shader.user_data {
+                        if u.root == RootType::Other(USER_MEMORY_CARD) {
+                            match u.dword {
+                                0 | 1 => words[u.dword as usize] = u.index as usize,
+                                2 => ud[u.index as usize] = (base >> 6) as u32,
+                                _ => ud[u.index as usize] = (memory.len() * 4 / 64) as u32,
+                            }
+                        }
+                    }
+                    assert!(
+                        words.iter().all(|&w| w != usize::MAX),
+                        "the card's words are asked for"
+                    );
+                    vec![(
+                        0,
+                        Root::CardConstants {
+                            data: ud,
+                            memory,
+                            words,
+                            window: None,
+                        },
+                    )]
+                }
+            };
             let out = host
                 .dispatch(
                     &root,
                     &pso,
                     &Dispatch {
-                        roots: vec![(0, Root::Constants(vec![0; 5]))],
+                        roots,
                         views: &[
                             View::Buffer {
                                 data: &data,
@@ -580,6 +679,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            let mut edges = 0;
             for t in 0..THREADS as usize {
                 let case = batch.get(t).copied().flatten();
                 let want = match batch.get(t) {
@@ -589,6 +689,10 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                     None => BEFORE,
                 };
                 let got = &out[0][4 * t..4 * t + 4];
+                if card.is_some() && case.is_some() {
+                    edges += usize::from(got != want);
+                    continue;
+                }
                 assert_eq!(
                     got,
                     want,
@@ -599,10 +703,38 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                     want.map(f32::from_bits),
                 );
             }
+            if card.is_some() {
+                if edges > 0 {
+                    eprintln!("{label}, batch {b}: {edges} threads unlike the reference");
+                }
+                outputs.push(out[0][..4 * THREADS as usize].to_vec());
+            }
         }
         ran += 1;
     }
     assert!(ran > 0, "no SM 6.6 device available");
+    outputs
+}
+
+/// The card's node test with each of `walks` gives what it gives without
+/// them ([`run_card`]), dword for dword.
+fn card_alike(wide: bool, descriptor: Descriptor, pointers: u64, base: u64, walks: &[u32]) {
+    let plain = run_card(wide, descriptor, pointers, true, base, 0);
+    if plain.is_empty() {
+        return;
+    }
+    for &walk in walks {
+        let got = run_card(wide, descriptor, pointers, true, base, walk);
+        for (b, (got, want)) in got.iter().zip(&plain).enumerate() {
+            for t in 0..THREADS as usize {
+                assert_eq!(
+                    got[4 * t..4 * t + 4],
+                    want[4 * t..4 * t + 4],
+                    "walk {walk:#x}, batch {b} thread {t}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -647,6 +779,38 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
         (structure >> 40) as u32 | bvh::BOX_SORT,
     );
     run(false, descriptor, 0, true);
+}
+
+#[test]
+fn the_64_bit_node_test_on_the_cards_instruction_is_the_same_with_the_walk_switches() {
+    // As the title runs it on a card that runs the instruction itself:
+    // the nodes at the card's own address of title memory.
+    use super::walk::{JOIN_PAIRS, NO_GATE, SCALAR_DESCRIPTOR};
+    let walks = [
+        NO_GATE,
+        JOIN_PAIRS,
+        SCALAR_DESCRIPTOR,
+        SCALAR_DESCRIPTOR | NO_GATE | JOIN_PAIRS,
+    ];
+    card_alike(true, WHOLE, BASE + u64::from(NODES), BASE, &walks);
+}
+
+#[test]
+fn the_32_bit_node_test_on_the_cards_instruction_is_the_same_with_the_walk_switches() {
+    // The structure's address in the descriptor, a 32-bit pointer.
+    let structure = BASE + u64::from(NODES);
+    let descriptor = Descriptor::Numbers(
+        (structure >> 8) as u32,
+        (structure >> 40) as u32 | bvh::BOX_SORT,
+    );
+    use super::walk::{NO_GATE, SCALAR_DESCRIPTOR};
+    card_alike(
+        false,
+        descriptor,
+        0,
+        BASE,
+        &[NO_GATE, SCALAR_DESCRIPTOR, SCALAR_DESCRIPTOR | NO_GATE],
+    );
 }
 
 #[test]

@@ -1638,6 +1638,9 @@ impl State {
         if kind == victory_shader::emit::USER_MEMORY_CARD {
             return crate::um::card_words()[dword as usize & 3];
         }
+        if kind == victory_shader::emit::USER_MEMORY_WINDOW {
+            return crate::um::window_words()[dword as usize & 7];
+        }
         if kind == victory_shader::emit::USER_RECORDS {
             return match self.heaps[0] {
                 0 => 0,
@@ -2125,11 +2128,10 @@ impl State {
                 .host
                 .root_srvs
                 .contains(&victory_shader::emit::SLOT_MEMORY);
-            let uses_card = t
-                .host
-                .user_data
-                .iter()
-                .any(|u| u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD));
+            let uses_card = t.host.user_data.iter().any(|u| {
+                u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD)
+                    || u.root == RootType::Other(victory_shader::emit::USER_MEMORY_WINDOW)
+            });
             let memory = if uses_memory || uses_card {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
@@ -2178,25 +2180,28 @@ impl State {
                         &mut more
                     }
                 };
+                // The window's eight dwords from one snapshot.
+                let mut window: Option<[u32; 8]> = None;
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
-                        use victory_shader::emit::USER_ROOT_ADDRESS;
-                        values[u.index as usize] =
-                            if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
-                                self.root_word(
-                                    list,
-                                    compute,
-                                    kind == USER_ROOT_ADDRESS,
-                                    u.slot,
-                                    t.used.iter().any(|v| {
-                                        v.slot == u.slot
-                                            && v.root == RootType::Descriptor
-                                            && v.kind == ResourceType::Uav
-                                    }),
-                                )
-                            } else {
-                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
-                            };
+                        use victory_shader::emit::{USER_MEMORY_WINDOW, USER_ROOT_ADDRESS};
+                        values[u.index as usize] = if kind == USER_MEMORY_WINDOW {
+                            window.get_or_insert_with(crate::um::window_words)[u.dword as usize & 7]
+                        } else if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+                            self.root_word(
+                                list,
+                                compute,
+                                kind == USER_ROOT_ADDRESS,
+                                u.slot,
+                                t.used.iter().any(|v| {
+                                    v.slot == u.slot
+                                        && v.root == RootType::Descriptor
+                                        && v.kind == ResourceType::Uav
+                                }),
+                            )
+                        } else {
+                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                        };
                         continue;
                     }
                     let fresh = made
@@ -4360,10 +4365,18 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) {
             Kind::Builder
         } else if p.stages.iter().any(|s| {
-            s.translated()
-                .host
-                .root_srvs
-                .contains(&victory_shader::emit::SLOT_MEMORY)
+            let t = s.translated();
+            // A walker is a program that runs the node test: with card reads
+            // it may bind no directory, and a program that is not one may bind
+            // it (the shadow masks). `VICTORY_RT_STAMPS_WALKS=memory`: as
+            // before, any program that binds the directory.
+            if walks_by_memory() {
+                t.host
+                    .root_srvs
+                    .contains(&victory_shader::emit::SLOT_MEMORY)
+            } else {
+                t.walks
+            }
         }) {
             Kind::Walks
         } else {
@@ -6503,4 +6516,13 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// Diagnostics: `VICTORY_RT_STAMPS_WALKS=memory` counts as walks the
+/// dispatches that bind the directory of title memory (`SLOT_MEMORY`), as
+/// before; unset, those that run the node test (`Translated::walks`).
+#[cfg(feature = "diagnostics")]
+fn walks_by_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS_WALKS").is_some_and(|v| v == "memory"))
 }

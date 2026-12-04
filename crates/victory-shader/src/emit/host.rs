@@ -770,6 +770,22 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
+    /// A root UAV over a zeroed buffer of this many dwords, not read back
+    /// ([`Host::dispatch`] only).
+    Uav(u32),
+    /// Root constants `data`, where the dwords at `words` (unless
+    /// `usize::MAX`) get the card's address, in 256-byte units (32 bits, then 8), of a buffer of `memory`
+    /// ([`Host::dispatch`] only): title memory at the card's own addresses
+    /// ([`super::USER_MEMORY_CARD`]).
+    /// With `window` (its dwords' places, and the title address of
+    /// `memory`'s first dword): [`super::USER_MEMORY_WINDOW`] too, over a
+    /// page of zeros of its own.
+    CardConstants {
+        data: Vec<u32>,
+        memory: Vec<u32>,
+        words: [usize; 2],
+        window: Option<([usize; 8], u64)>,
+    },
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -1007,7 +1023,9 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::Uav(_) | Root::CardConstants { .. } => {
+                        return Err("root views in a draw".into());
+                    }
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1583,6 +1601,49 @@ impl Host {
                         } else {
                             list.SetComputeRootConstantBufferView(*param, va);
                         }
+                        keep.push(b);
+                    }
+                    Root::Uav(n) => {
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(
+                                u64::from(*n) * 4,
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ),
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )?;
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        keep.push(b);
+                    }
+                    Root::CardConstants {
+                        data,
+                        memory,
+                        words,
+                        window,
+                    } => {
+                        let b = upload(memory)?;
+                        let va = b.GetGPUVirtualAddress();
+                        let mut data = data.clone();
+                        // (`usize::MAX`: a program that does not ask.)
+                        if words[0] != usize::MAX {
+                            data[words[0]] = (va >> 8) as u32;
+                            data[words[1]] = (va >> 40) as u32 & 0xff;
+                        }
+                        if let Some((at, first)) = window {
+                            let zeros = upload(&[0; 16384])?;
+                            let held = 4 * memory.len() as u64;
+                            let numbers = [held, va, *first, zeros.GetGPUVirtualAddress()];
+                            for (k, &place) in at.iter().enumerate() {
+                                data[place] = (numbers[k / 2] >> (32 * (k % 2))) as u32;
+                            }
+                            keep.push(zeros);
+                        }
+                        list.SetComputeRoot32BitConstants(
+                            *param,
+                            data.len() as u32,
+                            data.as_ptr().cast(),
+                            0,
+                        );
                         keep.push(b);
                     }
                 }

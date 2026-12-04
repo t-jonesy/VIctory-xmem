@@ -16,6 +16,15 @@ use victory_shader::emit::host::{Host, stub_ps, stub_vs};
 fn main() {
     victory_shader::emit::set_host_max_wave(64);
     victory_shader::emit::set_host_rdna(true);
+    // As the game sets it on a card that runs the ray-tracing node test
+    // itself (`K_BVH=0`: the inline test of other hosts).
+    victory_shader::emit::set_host_bvh(std::env::var("K_BVH").map_or(true, |v| v != "0"));
+    // `K_CARD=1`: reads of title memory by address at the card's own
+    // addresses (`VICTORY_BVH_CARD_READS`; needs the driver that has them).
+    victory_shader::emit::set_card_reads(std::env::var("K_CARD").is_ok_and(|v| v == "1"));
+    // As the game's host does with them: a page of zeros for reads outside
+    // the window (`VICTORY_CARD_WINDOW=1` still decides).
+    victory_shader::emit::set_card_window(std::env::var("K_CARD").is_ok_and(|v| v == "1"));
     if std::env::var("K_RECORDS").map_or(true, |v| v != "0") {
         let views = 1u32 << 21;
         victory_shader::emit::set_view_heap_limit(views - 1);

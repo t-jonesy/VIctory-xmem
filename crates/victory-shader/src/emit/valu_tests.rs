@@ -2879,3 +2879,483 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+/// `v_readfirstlane_b32` under a guard (`s_and_saveexec` with no branch) in
+/// 32 threads, the console's first lane at or above `s0`: the same lane
+/// read, some in EXEC or none (then the wave's first lane, as the console
+/// leaves it), whichever lane a host lane reads where none is in EXEC
+/// ([`super::uniform_first_lane`]). Every thread stores what it read; the
+/// translations differ, so the switch is seen to reach the read.
+#[test]
+fn a_guarded_first_lane_read_reads_the_same_lane_with_a_lane_every_lane_agrees_on() {
+    let body = [
+        0x4A0A_00FF, // v_add_nc_u32 v5, 100, v0
+        100,
+        0x7D86_0000,              // v_cmp_le_u32 vcc, s0, v0 (threads at or above s0)
+        0xBE8C_3C6A,              // s_and_saveexec_b32 s12, vcc_lo
+        vop1(0x002, 13, vgpr(5)), // v_readfirstlane_b32 s13, v5
+        0xBEFE_030C,              // s_mov_b32 exec_lo, s12
+        vop1(0x001, 0, sgpr(13)), // v_mov_b32 v0, s13
+    ];
+    let build = |on: bool| {
+        super::UNIFORM_FIRST_LANE_HERE.set(Some(on));
+        let shader = build_cs(&body, 32, 0);
+        super::UNIFORM_FIRST_LANE_HERE.set(None);
+        shader
+    };
+    let (off, on) = (build(false), build(true));
+    assert_ne!(off.dxil, on.dxil, "the switch reaches the read");
+    let inputs = [[0, 0, 0, 0], [5, 0, 0, 0], [31, 0, 0, 0], [40, 0, 0, 0]];
+    let want = [100, 105, 131, 100];
+    for (name, shader) in [("off", &off), ("on", &on)] {
+        run_cases(shader, &inputs, |backend, i, inp, got| {
+            assert_eq!(
+                got, want[i],
+                "{backend}, switch {name}, first lane at or above {}",
+                inp[0]
+            );
+        });
+    }
+}
+
+/// Title memory by address (`global_load_dwordx4` per lane, `s_load_dwordx4`
+/// by address) at the card's own addresses ([`super::card_reads`]): title
+/// address 0x1_0000 on is a buffer of two 64 KiB pages; the card holds both,
+/// or the first only (odd lanes reading the second page with `s2` = 1 then
+/// read zeros). No directory, no fault list. Needs the RADV and vkd3d-proton
+/// built with the `RADV.bvh64` loads; skipped on a host without them unless
+/// `VICTORY_TEST_CARD_READS=1` asks for them.
+#[test]
+fn title_memory_reads_at_the_cards_own_addresses() {
+    title_memory_reads_at_the_cards_own_addresses_with(0);
+}
+
+/// The same with the window from the host's words and a page of zeros
+/// ([`super::walk::CARD_WINDOW`]).
+#[test]
+fn title_memory_reads_at_the_cards_own_addresses_in_a_window() {
+    title_memory_reads_at_the_cards_own_addresses_with(super::walk::CARD_WINDOW);
+}
+
+fn title_memory_reads_at_the_cards_own_addresses_with(walk: u32) {
+    use super::{USER_MEMORY_CARD, USER_MEMORY_WINDOW};
+    let body = [
+        0x3402_0084,             // v_lshlrev_b32 v1, 4, v0 (16 bytes a lane)
+        0x3604_0002,             // v_and_b32 v2, s2, v0
+        0x3404_0490,             // v_lshlrev_b32 v2, 16, v2 (the next page)
+        0x4A06_0200,             // v_add_nc_u32 v3, s0, v1
+        0x4A06_0503,             // v_add_nc_u32 v3, v3, v2
+        vop1(0x001, 4, sgpr(1)), // v_mov_b32 v4, s1
+        0xDC38_8000,             // global_load_dwordx4 v[5:8], v[3:4], off
+        0x057D_0003,
+        s_load_dwordx4(12, 0)[0], // s_load_dwordx4 s[12:15], s[0:1], 0
+        s_load_dwordx4(12, 0)[1],
+        vop1(0x001, 9, sgpr(12)), // v_mov_b32 v9..v12, s12..s15
+        vop1(0x001, 10, sgpr(13)),
+        vop1(0x001, 11, sgpr(14)),
+        vop1(0x001, 12, sgpr(15)),
+        0x341A_0085, // v_lshlrev_b32 v13, 5, v0 (32 bytes a lane)
+        0xE078_1020, // buffer_store_dwordx4 v[5:8], v13, s[8:11], 0 offen offset:32
+        0x8002_050D,
+        0xE078_1030, // buffer_store_dwordx4 v[9:12], v13, s[8:11], 0 offen offset:48
+        0x8002_090D,
+    ];
+    let build = |on: bool| {
+        super::lower::CARD_READS_HERE.set(Some(on));
+        super::WALK_CODEGEN_HERE.set(Some(walk));
+        let shader = build_cs(&body, 32, 0);
+        super::lower::CARD_READS_HERE.set(None);
+        super::WALK_CODEGEN_HERE.set(None);
+        shader
+    };
+    let (off, on) = (build(false), build(true));
+    assert_ne!(off.dxil, on.dxil, "the switch reaches the reads");
+    assert!(off.root_srvs.contains(&super::SLOT_MEMORY));
+    assert!(!on.root_srvs.contains(&super::SLOT_MEMORY), "no directory");
+    assert!(!on.root_uavs.contains(&super::SLOT_FAULTS), "no fault list");
+    let (words, window) = card_places(&on);
+    let base = 0x1_0000u32;
+    let memory: Vec<u32> = (0..2 * 16384).map(|i| 0x3000_0000 + i).collect();
+    let asked = std::env::var("VICTORY_TEST_CARD_READS").is_ok_and(|v| v == "1");
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        assert!(!asked, "no SM 6.6 hardware device");
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let (root, pso) = match host.compute_pipeline(&on) {
+        Ok(made) => made,
+        Err(e) => {
+            assert!(!asked, "pipeline: {e}");
+            eprintln!("the driver has no RADV.bvh64 loads ({e}); skipped");
+            return;
+        }
+    };
+    for (pages, split) in [(2u32, 0u32), (2, 1), (1, 0), (1, 1)] {
+        let mut ud = vec![0u32; on.user_data_dwords().max(1) as usize];
+        for u in &on.user_data {
+            ud[u.index as usize] = match (u.root, u.slot) {
+                (RootType::Constants, 0) => [base, 0, split, 0][u.dword as usize],
+                (RootType::Table, 1) => 0,
+                (RootType::Other(USER_MEMORY_CARD), _) => match u.dword {
+                    2 => base >> 6,
+                    3 => pages << 10,
+                    _ => 0,
+                },
+                (RootType::Other(USER_MEMORY_WINDOW), _) => 0,
+                other => panic!("unexpected user data {other:?}"),
+            };
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(
+                        0,
+                        Root::CardConstants {
+                            data: ud,
+                            memory: memory[..pages as usize * 16384].to_vec(),
+                            words,
+                            window: window.map(|at| (at, u64::from(base))),
+                        },
+                    )],
+                    views: &[View::RawUav(33 * 8)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch: {e}"));
+        for lane in 0..32usize {
+            let at = lane * 8 + 8;
+            let second = split == 1 && lane % 2 == 1;
+            let from = lane * 4 + if second { 16384 } else { 0 };
+            let want: &[u32] = if second && pages == 1 {
+                &[0; 4]
+            } else {
+                &memory[from..from + 4]
+            };
+            assert_eq!(
+                out[0][at..at + 4],
+                *want,
+                "{pages} pages held, split {split}, lane {lane}: global_load_dwordx4"
+            );
+            assert_eq!(
+                out[0][at + 4..at + 8],
+                memory[..4],
+                "{pages} pages held, split {split}, lane {lane}: s_load_dwordx4"
+            );
+        }
+    }
+}
+
+/// A program that also stores to title memory by address reads it through
+/// the directory, not at the card's own addresses
+/// ([`super::walk::COHERENT`], on by default); with the switch off its
+/// reads are card reads again.
+#[test]
+fn a_program_that_writes_title_memory_by_address_reads_it_coherently() {
+    use super::USER_MEMORY_CARD;
+    let body = [
+        0x3402_0084,             // v_lshlrev_b32 v1, 4, v0 (16 bytes a lane)
+        0x4A06_0200,             // v_add_nc_u32 v3, s0, v1
+        vop1(0x001, 4, sgpr(1)), // v_mov_b32 v4, s1
+        0xDC38_8000,             // global_load_dwordx4 v[5:8], v[3:4], off
+        0x057D_0003,
+        0xDC70_8000, // global_store_dword v[3:4], v5, off
+        0x007D_0503,
+    ];
+    let build = |walk: Option<u32>| {
+        super::lower::CARD_READS_HERE.set(Some(true));
+        super::WALK_CODEGEN_HERE.set(walk);
+        let shader = build_cs(&body, 32, 0);
+        super::lower::CARD_READS_HERE.set(None);
+        super::WALK_CODEGEN_HERE.set(None);
+        shader
+    };
+    let asks_card = |shader: &HostShader| {
+        shader
+            .user_data
+            .iter()
+            .any(|u| u.root == RootType::Other(USER_MEMORY_CARD))
+    };
+    if std::env::var_os("VICTORY_CARD_READS_COHERENT").is_none() {
+        assert!(!asks_card(&build(None)), "on by default");
+    }
+    let coherent = build(Some(super::walk::COHERENT));
+    assert!(!asks_card(&coherent), "no card reads");
+    assert!(coherent.root_srvs.contains(&super::SLOT_MEMORY));
+    assert!(asks_card(&build(Some(0))), "card reads with the switch off");
+    // Without the store the reads are card reads, switch or not.
+    let reads_only = &body[..5];
+    super::lower::CARD_READS_HERE.set(Some(true));
+    super::WALK_CODEGEN_HERE.set(Some(super::walk::COHERENT));
+    let shader = build_cs(reads_only, 32, 0);
+    super::lower::CARD_READS_HERE.set(None);
+    super::WALK_CODEGEN_HERE.set(None);
+    assert!(asks_card(&shader));
+}
+
+/// Where `shader` asks for the card's words ([`super::USER_MEMORY_CARD`]
+/// dwords 0 and 1; `usize::MAX` where it does not) and for the window's
+/// ([`super::USER_MEMORY_WINDOW`]), for [`Root::CardConstants`].
+pub(super) fn card_places(shader: &HostShader) -> ([usize; 2], Option<[usize; 8]>) {
+    use super::{USER_MEMORY_CARD, USER_MEMORY_WINDOW};
+    let place = |root: u32, k: u32| {
+        shader
+            .user_data
+            .iter()
+            .find(|u| u.root == RootType::Other(root) && u.dword == k)
+            .map(|u| u.index as usize)
+    };
+    let words = [0, 1].map(|k| place(USER_MEMORY_CARD, k).unwrap_or(usize::MAX));
+    let window: [Option<usize>; 8] = std::array::from_fn(|k| place(USER_MEMORY_WINDOW, k as u32));
+    let window = window
+        .iter()
+        .all(Option::is_some)
+        .then(|| window.map(Option::unwrap));
+    assert!(
+        words[0] != usize::MAX || window.is_some(),
+        "the card's words or the window's are asked for"
+    );
+    (words, window)
+}
+
+/// `s_load_dwordx16 s[16:31], s[0:1], 0` read at the card's own addresses
+/// ([`super::card_reads`]), with each of `walks` ([`super::walk_codegen`]):
+/// the window held from title address 0x1_0000 on (one or two 64 KiB pages),
+/// the read in it, straddling its end, or below it. Each lane stores the 16
+/// dwords at 64 bytes a lane from byte 64. Skipped as
+/// [`title_memory_reads_at_the_cards_own_addresses`] is.
+fn card_reads_of_sixteen_dwords(walks: &[u32]) {
+    use super::{USER_MEMORY_CARD, USER_MEMORY_WINDOW};
+    let mut body = vec![
+        0x3D << 26 | 0x04 << 18 | 16 << 6, // s_load_dwordx16 s[16:31], s[0:1], 0
+        125 << 25,
+        0x342A_0086, // v_lshlrev_b32 v21, 6, v0 (64 bytes a lane)
+    ];
+    for k in 0..16u8 {
+        body.push(vop1(0x001, 5 + k, sgpr(16 + k))); // v_mov_b32 v5+k, s16+k
+    }
+    for j in 0..4u32 {
+        // buffer_store_dwordx4 v[5+4j:8+4j], v21, s[8:11], 0 offen offset:64+16j
+        body.extend([0xE078_1000 | (64 + 16 * j), 0x8002_0015 | (5 + 4 * j) << 8]);
+    }
+    let base = 0x1_0000u32;
+    let memory: Vec<u32> = (0..2 * 16384).map(|i| 0x3000_0000 + i).collect();
+    let asked = std::env::var("VICTORY_TEST_CARD_READS").is_ok_and(|v| v == "1");
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        assert!(!asked, "no SM 6.6 hardware device");
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    for &walk in walks {
+        super::lower::CARD_READS_HERE.set(Some(true));
+        super::WALK_CODEGEN_HERE.set(Some(walk));
+        let shader = build_cs(&body, 32, 0);
+        super::lower::CARD_READS_HERE.set(None);
+        super::WALK_CODEGEN_HERE.set(None);
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(made) => made,
+            Err(e) => {
+                assert!(!asked, "pipeline: {e}");
+                eprintln!("the driver has no RADV.bvh64 loads ({e}); skipped");
+                return;
+            }
+        };
+        let (words, window) = card_places(&shader);
+        // (address, pages held, how many of the 16 dwords are read)
+        let cases = [
+            (base + 64, 2u32, 16usize),
+            (
+                base + 65536 - 32,
+                1,
+                if walk & super::walk::SMEM_ONE_CHECK != 0 {
+                    0
+                } else {
+                    8
+                },
+            ),
+            (base + 65536 - 32, 2, 16),
+            (base - 64, 2, 0),
+        ];
+        for (at, pages, read) in cases {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => [at, 0, 0, 0][u.dword as usize],
+                    (RootType::Table, 1) => 0,
+                    (RootType::Other(USER_MEMORY_CARD), _) => match u.dword {
+                        2 => base >> 6,
+                        3 => pages << 10,
+                        _ => 0,
+                    },
+                    (RootType::Other(USER_MEMORY_WINDOW), _) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(
+                            0,
+                            Root::CardConstants {
+                                data: ud,
+                                memory: memory[..pages as usize * 16384].to_vec(),
+                                words,
+                                window: window.map(|at| (at, u64::from(base))),
+                            },
+                        )],
+                        views: &[View::RawUav(33 * 16)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("dispatch: {e}"));
+            let from = (at.wrapping_sub(base) / 4) as usize;
+            let want: Vec<u32> = (0..16)
+                .map(|k| if k < read { memory[from + k] } else { 0 })
+                .collect();
+            for lane in 0..32usize {
+                let first = 16 + lane * 16;
+                assert_eq!(
+                    out[0][first..first + 16],
+                    want[..],
+                    "walk {walk:#x}, address {at:#x}, {pages} pages held, lane {lane}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sixteen_dwords_read_at_the_cards_own_addresses() {
+    use super::walk::{CARD_WINDOW, SMEM_ONE_CHECK};
+    card_reads_of_sixteen_dwords(&[0, SMEM_ONE_CHECK, CARD_WINDOW, CARD_WINDOW | SMEM_ONE_CHECK]);
+}
+
+/// Title memory by address (`global_load_dwordx4` per lane, `s_load_dwordx4`
+/// by address) through the host's directory and its copies, with the lanes
+/// reading one copy (`s2` = 0: every lane in page 1) or two (`s2` = 1: odd
+/// lanes in page 2, a copy of its own whose start is 64 bytes in): the same
+/// dwords with [`super::uniform_memory`] as without, on the hardware and
+/// WARP.
+#[test]
+fn title_memory_reads_the_same_dwords_in_turns_by_view() {
+    use super::host::Stride;
+    let body = [
+        0x3402_0084,             // v_lshlrev_b32 v1, 4, v0 (16 bytes a lane)
+        0x3604_0002,             // v_and_b32 v2, s2, v0
+        0x3404_0490,             // v_lshlrev_b32 v2, 16, v2 (the next page)
+        0x4A06_0200,             // v_add_nc_u32 v3, s0, v1
+        0x4A06_0503,             // v_add_nc_u32 v3, v3, v2
+        vop1(0x001, 4, sgpr(1)), // v_mov_b32 v4, s1
+        0xDC38_8000,             // global_load_dwordx4 v[5:8], v[3:4], off
+        0x057D_0003,
+        s_load_dwordx4(12, 0)[0], // s_load_dwordx4 s[12:15], s[0:1], 0
+        s_load_dwordx4(12, 0)[1],
+        vop1(0x001, 9, sgpr(12)), // v_mov_b32 v9..v12, s12..s15
+        vop1(0x001, 10, sgpr(13)),
+        vop1(0x001, 11, sgpr(14)),
+        vop1(0x001, 12, sgpr(15)),
+        0x341A_0085, // v_lshlrev_b32 v13, 5, v0 (32 bytes a lane)
+        0xE078_1020, // buffer_store_dwordx4 v[5:8], v13, s[8:11], 0 offen offset:32
+        0x8002_050D,
+        0xE078_1030, // buffer_store_dwordx4 v[9:12], v13, s[8:11], 0 offen offset:48
+        0x8002_090D,
+    ];
+    let build = |on: bool| {
+        super::UNIFORM_MEMORY_HERE.set(Some(on));
+        let shader = build_cs(&body, 32, 0);
+        super::UNIFORM_MEMORY_HERE.set(None);
+        shader
+    };
+    let (off, on) = (build(false), build(true));
+    assert_ne!(off.dxil, on.dxil, "the switch reaches the reads");
+    assert!(on.root_srvs.contains(&super::SLOT_MEMORY));
+    // Copy 1 at heap slot 1 holds page 1 from its start, copy 2 at slot 2
+    // page 2 from byte 64.
+    let first: Vec<u32> = (0..1024).map(|i| 0x1000_0000 + i).collect();
+    let second: Vec<u32> = (0..1024).map(|i| 0x2000_0000 + i).collect();
+    let directory = vec![0, 0, 1, 0, 2, 64, 0, 0];
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for (name, shader) in [("off", &off), ("on", &on)] {
+            let Ok((root, pso)) = host.compute_pipeline(shader) else {
+                assert!(!host.runs_wave32(), "{label}: pipeline");
+                continue;
+            };
+            for split in [0u32, 1] {
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    ud[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) => [0x1_0000, 0, split, 0][u.dword as usize],
+                        (RootType::Table, 1) => 0,
+                        (RootType::Other(super::USER_MEMORY_BASE), _) => 0,
+                        other => panic!("unexpected user data {other:?}"),
+                    };
+                }
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![
+                                (0, Root::Constants(ud)),
+                                (1, Root::Uav(64)),
+                                (
+                                    2,
+                                    Root::View {
+                                        srv: true,
+                                        data: directory.clone(),
+                                    },
+                                ),
+                            ],
+                            views: &[
+                                View::RawUav(33 * 8),
+                                View::Buffer {
+                                    data: &first,
+                                    stride: Stride::Raw,
+                                },
+                                View::Buffer {
+                                    data: &second,
+                                    stride: Stride::Raw,
+                                },
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch: {e}"));
+                for lane in 0..32usize {
+                    let at = lane * 8 + 8;
+                    let (copy, from) = if split == 1 && lane % 2 == 1 {
+                        (&second, 16 + lane * 4)
+                    } else {
+                        (&first, lane * 4)
+                    };
+                    assert_eq!(
+                        out[0][at..at + 4],
+                        copy[from..from + 4],
+                        "{label}, switch {name}, split {split}, lane {lane}: global_load_dwordx4"
+                    );
+                    assert_eq!(
+                        out[0][at + 4..at + 8],
+                        first[..4],
+                        "{label}, switch {name}, split {split}, lane {lane}: s_load_dwordx4"
+                    );
+                }
+            }
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no SM 6.6 device ran");
+}

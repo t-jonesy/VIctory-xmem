@@ -128,6 +128,17 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::records_carry_ranges() {
             bytes.extend_from_slice(b"record ranges carried\0");
         }
+        // First-lane reads the host compiler sees as scalar
+        // (`VICTORY_UNIFORM_FIRST_LANE`): only when on, so that the
+        // translations made without it stay valid.
+        if victory_shader::emit::uniform_first_lane() {
+            bytes.extend_from_slice(b"uniform first lane\0");
+        }
+        // Reads of title memory by address in turns by view
+        // (`VICTORY_UNIFORM_MEMORY`): only when on, likewise.
+        if victory_shader::emit::uniform_memory() {
+            bytes.extend_from_slice(b"uniform memory\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         if victory_shader::emit::uniform_guest_loads() {
@@ -142,6 +153,18 @@ fn build() -> [u8; 32] {
     hash.update(fixed);
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
+    }
+    // The walkers' code switches (`VICTORY_BVH_NO_GATE` and the others of
+    // `walk_codegen`): only those that act, so that the caches made without
+    // them stay valid. (`VICTORY_CARD_READS_COHERENT`, on by default, acts
+    // only with card reads, which the host decides when it opens the card.)
+    let mut walk = victory_shader::emit::walk_codegen();
+    if !victory_shader::emit::card_reads() {
+        walk &= !victory_shader::emit::walk::COHERENT;
+    }
+    if walk != 0 {
+        hash.update(b"walk codegen");
+        hash.update(&walk.to_le_bytes());
     }
     let records = victory_shader::emit::records();
     if records != 0 {

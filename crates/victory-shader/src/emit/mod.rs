@@ -130,12 +130,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, quad_guard_on, set_host_bvh,
-    set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, card_reads, card_reads_asked, card_reads_coherent, card_window,
+    card_window_asked, host_bvh, host_settings, quad_guard_on, set_card_reads, set_card_window,
+    set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
-    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
-    node_probe, node_probe_matches, node_probe_writer,
+    CARD_LOAD_CASES, CARD_LOAD_RESULT, NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES,
+    NODE_PROBE_RESULT, bvh64_base_words, card_load_probe, card_load_probe_matches, node_probe,
+    node_probe_matches, node_probe_writer,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -145,7 +147,7 @@ pub use shader::{
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_MEMORY_CARD, USER_RECORDS,
+    OP_CARD_LOAD, USER_MEMORY_CARD, USER_MEMORY_WINDOW, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
@@ -237,6 +239,152 @@ pub fn cluster_guest_loads() -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`uniform_first_lane`], for its thread only.
+    pub(crate) static UNIFORM_FIRST_LANE_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a console first-lane read under a guard (`v_readfirstlane_b32`
+/// where only some host lanes stand for console lanes in EXEC) reads a lane
+/// every host lane agrees on when no lane is in EXEC, so that the host
+/// compiler sees the value as the same in every lane, as it is
+/// (`VICTORY_UNIFORM_FIRST_LANE=1`). Off, such a lane reads its own lane:
+/// the read is thrown away either way (the wave's first lane is the
+/// answer), but a lane number of each lane's own makes the read, and all
+/// that is computed from it, a value of each lane's own to the host
+/// compiler. The ray-tracing walkers (`CS_RTShadowTrace*`,
+/// `CS_RaytraceShadows_*`) read every node, instance and stack entry by an
+/// address that came so: each such read became a per-lane directory lookup
+/// and a loop over the lanes' views (one per dword of an `s_load_dwordx4`).
+/// Off by default; changes the translations: the shader cache keys on it
+/// only when on, so that translations made without it stay valid.
+pub fn uniform_first_lane() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UNIFORM_FIRST_LANE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_FIRST_LANE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`uniform_memory`], for its thread only.
+    pub(crate) static UNIFORM_MEMORY_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a read of title memory by address (`global_load_*`,
+/// `s_load_*` by address) takes the lanes in turns by the view of the host
+/// copy they read, in a loop of the translation's own, each turn one read
+/// of all its dwords through a view the same in every lane of the turn
+/// (`VICTORY_UNIFORM_MEMORY=1`). Off, the view may differ by lane and the
+/// host compiler loops over the lanes' views around every dword it reads
+/// (four loops for four dwords) even when every lane reads one view. Off by
+/// default; changes the translations: the shader cache keys on it only when
+/// on, so that translations made without it stay valid.
+pub fn uniform_memory() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UNIFORM_MEMORY_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_MEMORY").is_some_and(|v| v == "1"))
+}
+
+/// The switches of the walkers' code on a card that runs the node test
+/// itself (HW RT off: `local/scratch/rtoff-team/codegen.md`), a set of
+/// [`walk`]'s bits. Each has its own variable, `=1` on and `=0` off; all
+/// are off by default but [`walk::COHERENT`]. They change translations:
+/// the shader cache keys on the set when it is not empty.
+pub fn walk_codegen() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = WALK_CODEGEN_HERE.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        walk::SWITCHES
+            .iter()
+            .filter(|&&(name, _, default)| match crate::envs::var_os(name) {
+                Some(v) => v == "1",
+                None => default,
+            })
+            .fold(0, |bits, &(_, bit, _)| bits | bit)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`walk_codegen`], for its thread only.
+    pub(crate) static WALK_CODEGEN_HERE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The bits of [`walk_codegen`].
+pub mod walk {
+    /// R5, `VICTORY_BVH_NO_GATE=1`: the card's node test runs in every lane,
+    /// without a branch around it: a lane that does not run (its guard) gets
+    /// a pointer of kind 7, which the instruction answers without reading
+    /// memory, and only the write of the result keeps the old value there.
+    pub const NO_GATE: u32 = 1 << 0;
+    /// R4, `VICTORY_CARD_SMEM_ONE_CHECK=1`: an `s_load_dwordx8`/`x16` read at
+    /// the card's own address checks the window once for all its dwords and
+    /// reads its pieces from one address, so that the host compiler can make
+    /// one wide scalar load of them again. (A read that straddles the end of
+    /// the window then reads all zeros rather than its first pieces.)
+    pub const SMEM_ONE_CHECK: u32 = 1 << 1;
+    /// R3, `VICTORY_JOIN64_PAIRS=1`: a 64-bit value made of two dwords is the
+    /// pair itself (`MakeDouble`, then the double's bits), not
+    /// `zext(lo) | zext(hi) << 32`, which RADV does not fold (a 64-bit
+    /// shift and two ORs, `v_lshlrev_b64 .., 32`, at every join).
+    pub const JOIN_PAIRS: u32 = 1 << 2;
+    /// R2, `VICTORY_CARD_WINDOW=1`: a read at the card's own address takes
+    /// the window from 64-bit words the host computes
+    /// ([`super::USER_MEMORY_WINDOW`]): one subtraction, one compare, and an
+    /// address of a page of zeros the host keeps where the read is outside
+    /// the window or the lane does not run, so no select after the load
+    /// (and no 64-bit rescaling of node units). Only where the host made that
+    /// page ([`super::set_card_window`]).
+    pub const CARD_WINDOW: u32 = 1 << 3;
+    /// R1, `VICTORY_BVH_SCALAR_DESCRIPTOR=1`, **not yet checked on the card
+    /// in a game**: the card's node test takes a descriptor made from the
+    /// title's, the same in every lane (its base moved to where the card
+    /// holds title memory, its size cut to the window, the title's box
+    /// sorting at run time), and the title's own pointer: the card checks
+    /// the window's end, the code only its start. A triangle outside the
+    /// window then returns no child (the console's answer) rather than a
+    /// miss. Rests on the card's bounds check of the descriptor's size and
+    /// on its 48-bit wrap of base plus offset (`intersect_tests.rs` runs it
+    /// on the card).
+    pub const SCALAR_DESCRIPTOR: u32 = 1 << 4;
+    /// H1, `VICTORY_CARD_READS_COHERENT` (**on** unless `=0`): no reads at the
+    /// card's own address ([`super::card_reads`]) in a program that also
+    /// stores or does atomics to title memory by address: those reads are
+    /// `CAN_REORDER` and `NON_WRITEABLE` to the host compiler, and scalar
+    /// ones go through a cache the vector stores do not reach, so a read
+    /// after the program's own store could miss it. Such a program reads
+    /// through the host's directory as before card reads (the host counts
+    /// them at translation).
+    pub const COHERENT: u32 = 1 << 5;
+    /// Each switch's variable, bit and default.
+    pub(super) const SWITCHES: &[(&str, u32, bool)] = &[
+        ("VICTORY_BVH_NO_GATE", NO_GATE, false),
+        ("VICTORY_CARD_SMEM_ONE_CHECK", SMEM_ONE_CHECK, false),
+        ("VICTORY_JOIN64_PAIRS", JOIN_PAIRS, false),
+        ("VICTORY_CARD_WINDOW", CARD_WINDOW, false),
+        ("VICTORY_BVH_SCALAR_DESCRIPTOR", SCALAR_DESCRIPTOR, false),
+        ("VICTORY_CARD_READS_COHERENT", COHERENT, true),
+    ];
+}
+
+/// Whether switch `bit` of [`walk_codegen`] is on.
+pub(crate) fn walk_on(bit: u32) -> bool {
+    walk_codegen() & bit != 0
 }
 
 /// The clean-up passes that run over a translated program before it is

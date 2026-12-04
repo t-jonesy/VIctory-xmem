@@ -259,6 +259,11 @@ static MIRROR_GPU: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 static MIRROR_BUFFER: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
 static MIRROR_HEAP: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
 static CARD_WORDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// The card's address of the host's page of zeros ([`set_zero_page`]).
+static ZERO_PAGE: AtomicU64 = AtomicU64::new(0);
+/// What [`window_words`] gives once the card holds title memory: held bytes,
+/// the card's address of the first, its title address (0: none yet).
+static WINDOW: std::sync::Mutex<[u64; 3]> = std::sync::Mutex::new([0; 3]);
 static SHOWN: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static CARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 // The alias ABI installs 4 KiB pages, including partial console (64 KiB)
@@ -1102,6 +1107,29 @@ pub(crate) fn card_words() -> [u32; 4] {
     std::array::from_fn(|k| CARD_WORDS[k].load(Ordering::Acquire))
 }
 
+/// The card's address of a page of zeros the host keeps for the life of the
+/// process (`victory_shader::emit::USER_MEMORY_WINDOW`).
+pub(crate) fn set_zero_page(gpu: u64) {
+    ZERO_PAGE.store(gpu, Ordering::Release);
+}
+
+/// The eight dwords of `victory_shader::emit::USER_MEMORY_WINDOW`, as one
+/// snapshot: held bytes, the card's address of the first held byte, its
+/// title address, the card's address of the page of zeros. Before the card
+/// holds title memory, the page of zeros stands in for title memory from
+/// address 0 on (64 bytes: every read reads zeros). A shader binding takes
+/// all eight from one call: a mix of the two would read past the page.
+pub(crate) fn window_words() -> [u32; 8] {
+    let zeros = ZERO_PAGE.load(Ordering::Acquire);
+    let [held, card, first] = *WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let numbers = if held < 64 {
+        [64, zeros, 0, zeros]
+    } else {
+        [held, card, first, zeros]
+    };
+    std::array::from_fn(|k| (numbers[k / 2] >> (32 * (k % 2))) as u32)
+}
+
 fn card_reaches(state: &State) {
     let Some(&(_, _, first)) = state.mirrors.get(&0) else {
         return;
@@ -1131,6 +1159,8 @@ fn card_reaches(state: &State) {
     CARD_WORDS[1].store(hi, Ordering::Release);
     CARD_WORDS[2].store(first_node, Ordering::Release);
     CARD_WORDS[3].store(((end - SPACE.0) >> 6) as u32, Ordering::Release);
+    *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) =
+        [(end - SPACE.0) as u64, first, SPACE.0 as u64];
 }
 
 /// Title memory is the card's memory or the title does not run.

@@ -738,6 +738,10 @@ struct Lower<'a> {
     write_pages: bool,
     ray_probe: bool,
     loop_probe: bool,
+    /// Whether the program stores or does atomics to title memory by
+    /// address (`global_store_*`, `global_atomic_*`): no card reads in it
+    /// ([`super::walk::COHERENT`]).
+    writes_by_address: bool,
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
@@ -2058,15 +2062,39 @@ thread_local! {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start,
 /// what it writes for the console's own hardware, and whether the card runs
-/// the ray-tracing node test.
+/// the ray-tracing node test (bit 0) and reads title memory by address at
+/// its own addresses (bit 1, [`card_reads`]).
 pub fn host_settings() -> [u32; 5] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_bvh()),
+        u32::from(host_bvh()) | u32::from(card_reads()) << 1 | u32::from(card_window()) << 2,
     ]
+}
+
+static CARD_WINDOW_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host keeps a page of zeros on the card and
+/// computes [`super::shader::USER_MEMORY_WINDOW`], for
+/// [`super::walk::CARD_WINDOW`].
+pub fn set_card_window(on: bool) {
+    CARD_WINDOW_HOST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `VICTORY_CARD_WINDOW=1` asks for [`card_window`].
+pub fn card_window_asked() -> bool {
+    super::walk_on(super::walk::CARD_WINDOW)
+}
+
+/// Whether reads at the card's own address ([`card_reads`]) take their
+/// window from [`super::shader::USER_MEMORY_WINDOW`] and read a page of
+/// zeros outside it ([`super::walk::CARD_WINDOW`]): asked for, and the host
+/// made the page ([`set_card_window`]; a test brings its own).
+pub fn card_window() -> bool {
+    card_window_asked()
+        && (cfg!(test) || CARD_WINDOW_HOST.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static HOST_BVH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2081,7 +2109,64 @@ pub fn set_host_bvh(on: bool) {
 /// Whether the node test is translated to the card's own instruction
 /// ([`set_host_bvh`]).
 pub fn host_bvh() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HOST_BVH_HERE.get() {
+        return on;
+    }
     HOST_BVH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_bvh`], for its thread only.
+    pub(super) static HOST_BVH_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+static CARD_READS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`card_reads`], for its thread only.
+    pub(super) static CARD_READS_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether reads of title memory by address (`global_load_*`, `s_load_*` by
+/// address) in the programs that walk the structures (run the node test; not
+/// the structure builder's) are written as
+/// loads at the card's own addresses of title memory
+/// ([`super::shader::OP_CARD_LOAD`] over [`super::shader::USER_MEMORY_CARD`],
+/// where the card's node test reads the nodes), not as a look in the
+/// directory of host copies and a loop over the lanes' views. Asked for with
+/// `VICTORY_BVH_CARD_READS=1`; the host turns it on ([`set_card_reads`]) only
+/// with the node test on the card and a driver whose probe reads back what
+/// it wrote. A read past what the card holds gives zeros, as a page without
+/// a copy does through the directory, but notes no fault.
+pub fn card_reads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CARD_READS_HERE.get() {
+        return on;
+    }
+    CARD_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a program that writes title memory by address keeps its reads
+/// by address off the card's addresses ([`super::walk::COHERENT`],
+/// `VICTORY_CARD_READS_COHERENT`, on unless `=0`).
+pub fn card_reads_coherent() -> bool {
+    super::walk_on(super::walk::COHERENT)
+}
+
+/// Whether `VICTORY_BVH_CARD_READS=1` asks for [`card_reads`].
+pub fn card_reads_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_CARD_READS").is_some_and(|v| v == "1"))
+}
+
+/// Tells the translator to make [`card_reads`].
+pub fn set_card_reads(on: bool) {
+    CARD_READS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2763,6 +2848,11 @@ impl<'a> Lower<'a> {
             write_pages: false,
             ray_probe: false,
             loop_probe: false,
+            writes_by_address: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                let n = i.name();
+                (n.starts_with("global_") || n.starts_with("flat_"))
+                    && (n.contains("store") || n.contains("atomic"))
+            }),
             fault_tag: None,
             sick: false,
             sick_marks: HashMap::new(),
@@ -4726,6 +4816,9 @@ impl<'a> Lower<'a> {
         self.memory_view(lo, hi, guard, store, true, 1)
     }
 
+    /// [`Self::memory`] with the view's uniformity (`nonuniform`: the slot
+    /// may differ by lane) and the number of fault notes a missing page
+    /// leaves.
     fn memory_view(
         &mut self,
         lo: V,
@@ -4733,6 +4826,341 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
         store: bool,
         nonuniform: bool,
+        notes: usize,
+    ) -> (V, V) {
+        let (slot, byte) = self.memory_slot(lo, hi, guard, store, notes);
+        let h = self.memory_handle(slot, nonuniform);
+        (h, byte)
+    }
+
+    /// The raw view at heap slot `slot` of a host copy of title memory
+    /// ([`Self::memory_slot`]); `nonuniform`: the slot may differ by lane.
+    fn memory_handle(&mut self, slot: V, nonuniform: bool) -> V {
+        // The builder's threads read what others of the dispatch wrote (a
+        // refit climbs from children to parents): globally coherent.
+        let coherent = if crate::spill::is_spilled(self.x.native) {
+            0x4000
+        } else {
+            0
+        };
+        self.s
+            .heap_handle(self.cur, slot, nonuniform, (11 | 0x1000 | coherent, 0))
+    }
+
+    /// `n` dwords (1 to 4) of title memory at `lo`, `hi` ([`Self::memory`]),
+    /// for lanes that run (`guard`; others read zeros). With
+    /// [`super::uniform_memory`] the lanes take turns by the view they read
+    /// in a loop made here, each turn one view the same in every lane of
+    /// the turn, read once for all `n` dwords: the host compiler's own loop
+    /// over the lanes' views around each dword (a non-uniform view) is
+    /// gone, and where every lane reads one view (the common case: one
+    /// structure's nodes, one instance table) the loop turns once. Not in
+    /// pixel programs, whose helper lanes the host's wave operations leave
+    /// out (they would never have a turn). Goes on in another block.
+    /// `scalar`: the address is the console's SGPRs (`s_load_*`), the same in
+    /// every lane of the console wave: one turn, the first lane's.
+    fn memory_read(&mut self, lo: V, hi: V, guard: Option<V>, n: u8, scalar: bool) -> Vec<V> {
+        if self.card_reads_now() {
+            return self.card_read(lo, hi, guard, n, scalar);
+        }
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        // One dword a lane: the host compiler's loop over the lanes' views
+        // is one loop too, and shorter than a loop made here.
+        if !super::uniform_memory() || self.s.pixel || (n == 1 && !scalar) {
+            let (h, byte) = self.memory(lo, hi, guard, false);
+            let c = self.cur;
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            return (0..n)
+                .map(|k| {
+                    let x = self.s.m.extract(c, r, u32::from(k));
+                    self.as_int(x)
+                })
+                .collect();
+        }
+        let (slot, byte) = self.memory_slot(lo, hi, guard, false, 1);
+        self.s.flags |= flags::WAVE_OPS;
+        let head = self.cur;
+        if scalar {
+            let [slot, byte] = [slot, byte].map(|x| {
+                self.s.op(
+                    head,
+                    "waveReadLaneFirst.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    118,
+                    &[x],
+                )
+            });
+            let h = self.memory_handle(slot, false);
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                head,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            return (0..n)
+                .map(|k| {
+                    let x = self.s.m.extract(head, r, u32::from(k));
+                    self.as_int(x)
+                })
+                .collect();
+        }
+        let i1t = self.s.t.i1;
+        let [turn, pick, hit, latch, exit] = [(); 5].map(|_| self.s.m.new_block());
+        let gate = self.active_guard(guard);
+        match gate {
+            Some(g) => self.s.m.terminate(head, Term::CondBr(g, turn, exit)),
+            None => self.s.m.terminate(head, Term::Br(turn)),
+        }
+        // Every lane stays in the loop until none is left to serve, and a
+        // lane keeps what it read in a value the loop carries: a read made
+        // only on the way out of the loop would leave it, where the view's
+        // slot is no longer the same in every lane.
+        let count = self.s.m.phi(turn, i32t);
+        let served = self.s.m.phi(turn, i1t);
+        let kept: Vec<V> = (0..n).map(|_| self.s.m.phi(turn, i32t)).collect();
+        self.s.m.terminate(turn, Term::CondBr(served, latch, pick));
+        // A turn: the first waiting lane's view, read by the lanes that read it.
+        let first = self.s.op(
+            pick,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[slot],
+        );
+        let mine = self.s.m.cmp(pick, pred::EQ, slot, first);
+        self.s.m.terminate(pick, Term::CondBr(mine, hit, latch));
+        self.cur = hit;
+        let h = self.memory_handle(first, false);
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            hit,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let read: Vec<V> = (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(hit, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect();
+        self.s.m.terminate(hit, Term::Br(latch));
+        let yes = self.s.m.bool(true);
+        let now = self.s.m.phi(latch, i1t);
+        self.s
+            .m
+            .set_phi(now, vec![(yes, hit), (served, pick), (served, turn)]);
+        let carried: Vec<V> = (0..n as usize)
+            .map(|k| {
+                let p = self.s.m.phi(latch, i32t);
+                self.s
+                    .m
+                    .set_phi(p, vec![(read[k], hit), (kept[k], pick), (kept[k], turn)]);
+                p
+            })
+            .collect();
+        // Each turn serves at least the first waiting lane; the limit only
+        // keeps a broken card from hanging.
+        let one = self.s.m.i32(1);
+        let counted = self.s.m.bin(latch, Bin::Add, count, one);
+        let limit = self.s.m.i32(256);
+        let more = self.s.m.cmp(latch, pred::IULT, counted, limit);
+        let waiting = self.s.m.bin(latch, Bin::Xor, now, yes);
+        let any = self
+            .s
+            .op(latch, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[waiting]);
+        let again = self.s.m.bin(latch, Bin::And, any, more);
+        self.s.m.terminate(latch, Term::CondBr(again, turn, exit));
+        let (zero, no) = (self.s.m.i32(0), self.s.m.bool(false));
+        self.s
+            .m
+            .set_phi(count, vec![(zero, head), (counted, latch)]);
+        self.s.m.set_phi(served, vec![(no, head), (now, latch)]);
+        for k in 0..n as usize {
+            self.s
+                .m
+                .set_phi(kept[k], vec![(zero, head), (carried[k], latch)]);
+        }
+        self.cur = exit;
+        carried
+            .into_iter()
+            .map(|x| {
+                let p = self.s.m.phi(exit, i32t);
+                let mut incoming = vec![(x, latch)];
+                if gate.is_some() {
+                    incoming.push((zero, head));
+                }
+                self.s.m.set_phi(p, incoming);
+                p
+            })
+            .collect()
+    }
+
+    /// Whether this program's reads by address are [`Self::card_read`]s:
+    /// with [`super::card_reads`], in a program that runs the node test (a
+    /// walker). Those already ask for the card's words, so the host puts the
+    /// same barrier in front of them as before; a program that only reads
+    /// title memory by address would get one of its own. Not in a program
+    /// that also writes title memory by address ([`super::walk::COHERENT`]):
+    /// card reads may be moved above its stores and, scalar, read a cache
+    /// its vector stores do not reach. (A test's choice,
+    /// [`CARD_READS_HERE`], is for every program.)
+    fn card_reads_here(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = CARD_READS_HERE.get() {
+            return on && !(card_reads_coherent() && self.writes_by_address);
+        }
+        super::card_reads()
+            && !self.x.res.bvh.is_empty()
+            && !(card_reads_coherent() && self.writes_by_address)
+    }
+
+    /// Whether this program's reads by address are [`Self::card_read`]s
+    /// here: [`Self::card_reads_here`], but not in the structure builder's
+    /// programs nor under the probes.
+    fn card_reads_now(&self) -> bool {
+        self.card_reads_here()
+            && !crate::spill::is_spilled(self.x.native)
+            && !self.ray_probe
+            && !self.loop_probe
+    }
+
+    /// [`Self::memory_read`] with [`super::card_reads`]: `n` dwords (1 to 4,
+    /// or up to 16 for a scalar read, [`super::walk::SMEM_ONE_CHECK`]) at the
+    /// card's own address of title address `lo`, `hi` (40 bits), from
+    /// [`super::shader::USER_MEMORY_CARD`] as the card's node test takes it.
+    /// No branch and no loop: a lane that does not run (`guard`) or whose
+    /// dwords are not all where the card holds title memory reads the card's
+    /// first held byte and gets zeros. `scalar`: the first lane's address
+    /// for all, so that the host compiler sees one address (a scalar load).
+    /// More than 4 dwords are read 4 at a time from one checked address, so
+    /// that the host compiler can make one wide load of them.
+    fn card_read(&mut self, lo: V, hi: V, guard: Option<V>, n: u8, scalar: bool) -> Vec<V> {
+        use super::shader::USER_MEMORY_CARD;
+        let (i32t, i64t) = (self.s.t.i32, self.s.m.int(64));
+        let c = self.cur;
+        let (lo, hi) = if scalar && !self.s.pixel {
+            self.s.flags |= flags::WAVE_OPS;
+            let first = |l: &mut Self, x: V| {
+                l.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x])
+            };
+            (first(self, lo), first(self, hi))
+        } else {
+            (lo, hi)
+        };
+        if super::card_window() {
+            return self.card_read_windowed(lo, hi, guard, n);
+        }
+        let card: [V; 4] =
+            std::array::from_fn(|k| self.host_word(RootType::Other(USER_MEMORY_CARD), 0, k as u32));
+        let c = self.cur;
+        let top = self.s.m.i32(0xff);
+        let hi = self.s.m.bin(c, Bin::And, hi, top);
+        let address = self.join64(lo, hi);
+        let k6 = self.s.m.int_const(i64t, 6);
+        let first = self.s.m.cast(c, Cast::ZExt, card[2], i64t);
+        let first = self.s.m.bin(c, Bin::Shl, first, k6);
+        let held = self.s.m.cast(c, Cast::ZExt, card[3], i64t);
+        let held = self.s.m.bin(c, Bin::Shl, held, k6);
+        let from = self.s.m.bin(c, Bin::Sub, address, first);
+        let size = self.s.m.int_const(i64t, 4 * i64::from(n));
+        let end = self.s.m.bin(c, Bin::Add, from, size);
+        let starts = self.s.m.cmp(c, pred::IULT, from, held);
+        let ends = self.s.m.cmp(c, pred::IULE, end, held);
+        let mut there = self.s.m.bin(c, Bin::And, starts, ends);
+        if let Some(g) = guard {
+            there = self.s.m.bin(c, Bin::And, there, g);
+        }
+        let zero64 = self.s.m.int_const(i64t, 0);
+        let from = self.s.m.select(c, there, from, zero64);
+        let base = super::node_probe::card_base(&mut self.s, c, [card[0], card[1]], first);
+        let va = self.s.m.bin(c, Bin::Add, base, from);
+        let read = self.card_pieces(va, n);
+        self.s.flags |= flags::INT64;
+        let zero = self.s.m.i32(0);
+        read.into_iter()
+            .map(|x| self.s.m.select(c, there, x, zero))
+            .collect()
+    }
+
+    /// [`Self::card_read`] with [`super::card_window`]: from the host's
+    /// 64-bit words ([`super::shader::USER_MEMORY_WINDOW`]), `from` = the
+    /// address less the first held one, one unsigned compare with what is
+    /// held less the read's bytes, and the card's address of it, or of the
+    /// page of zeros for a read outside the window or a lane that does not
+    /// run (`guard`): what the load reads is the answer. The 64-bit numbers
+    /// are pairs of dwords ([`Self::pack64`]).
+    fn card_read_windowed(&mut self, lo: V, hi: V, guard: Option<V>, n: u8) -> Vec<V> {
+        use super::shader::USER_MEMORY_WINDOW;
+        let w: [V; 8] = std::array::from_fn(|k| {
+            self.host_word(RootType::Other(USER_MEMORY_WINDOW), 0, k as u32)
+        });
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let held = self.pack64(w[0], w[1]);
+        let card = self.pack64(w[2], w[3]);
+        let first = self.pack64(w[4], w[5]);
+        let zeros = self.pack64(w[6], w[7]);
+        let top = self.s.m.i32(0xff);
+        let hi = self.s.m.bin(c, Bin::And, hi, top);
+        let address = self.pack64(lo, hi);
+        let from = self.s.m.bin(c, Bin::Sub, address, first);
+        // (The host holds at least 64 bytes: no wrap.)
+        let size = self.s.m.int_const(i64t, 4 * i64::from(n));
+        let last = self.s.m.bin(c, Bin::Sub, held, size);
+        let mut there = self.s.m.cmp(c, pred::IULE, from, last);
+        if let Some(g) = guard {
+            there = self.s.m.bin(c, Bin::And, there, g);
+        }
+        let va = self.s.m.bin(c, Bin::Add, card, from);
+        let va = self.s.m.select(c, there, va, zeros);
+        self.s.flags |= flags::INT64;
+        self.card_pieces(va, n)
+    }
+
+    /// `n` dwords at the card's address `va` (64 bits), 4 at a time from
+    /// `va` on ([`super::node_probe::card_load`]).
+    fn card_pieces(&mut self, va: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let mut out = Vec::with_capacity(usize::from(n));
+        for first in (0..n).step_by(4) {
+            let m = (n - first).min(4);
+            let at = if first == 0 {
+                va
+            } else {
+                let k = self.s.m.int_const(i64t, 4 * i64::from(first));
+                self.s.m.bin(c, Bin::Add, va, k)
+            };
+            let read = super::node_probe::card_load(&mut self.s, c, at, m);
+            out.extend_from_slice(&read[..usize::from(m)]);
+        }
+        out
+    }
+
+    /// [`Self::memory`] up to the view: its heap slot and the byte in it.
+    fn memory_slot(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        store: bool,
         notes: usize,
     ) -> (V, V) {
         use super::shader::{
@@ -4829,20 +5257,10 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) {
-            0x4000
-        } else {
-            0
-        };
-        let h = self
-            .s
-            .heap_handle(c, slot, nonuniform, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (slot, byte)
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -5113,20 +5531,8 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let read = self.memory_read(lo, hi, guard, n, false);
+            for (k, x) in (0..n).zip(read) {
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
             return Ok(());
@@ -5295,7 +5701,7 @@ impl<'a> Lower<'a> {
             || !self.s.m.uniform_user_address(lo, user)
             || !self.s.m.uniform_user_address(hi, user);
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -5306,24 +5712,43 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
-        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        if count > 4 && super::walk_on(super::walk::SMEM_ONE_CHECK) && self.card_reads_now() {
+            // One check of the window for all the dwords, read from one
+            // address: one wide scalar load on the host.
+            let (lo, hi) = self.address_plus(lo, hi, offset);
+            let read = self.card_read(lo, hi, None, count, true);
+            for (k, x) in (0..count).zip(read) {
+                self.write(inst, Reg::S(code + k), x, None);
+            }
+            return Ok(());
+        }
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let read = if super::uniform_memory() && !self.s.pixel {
+                self.memory_read(lo, hi, None, n, true)
+            } else {
+                let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
+                let c = self.cur;
+                let res = self.s.t.res_ret;
+                let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+                let mask = self.s.m.i8((1u8 << n) - 1);
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                (0..n)
+                    .map(|k| {
+                        let x = self.s.m.extract(c, r, u32::from(k));
+                        self.as_int(x)
+                    })
+                    .collect()
+            };
+            for (k, x) in (0..n).zip(read) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
         }
@@ -7549,11 +7974,19 @@ impl<'a> Lower<'a> {
         let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
         let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
         let lane = self.s.m.select(c, in_lo, flo, fhi);
-        // no lane in EXEC: read this lane (one that is here); the read is not used
-        let me = self
-            .s
-            .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-        let lane = self.s.m.select(c, any, lane, me);
+        // No lane in EXEC: the read is not used (the wave's first lane is
+        // the answer). With `uniform_first_lane` it reads the lane the
+        // search gave (31: FirstbitLo of none is -1), the same in every lane,
+        // so the host compiler keeps the value scalar; else this lane (one
+        // that is here).
+        let lane = if super::uniform_first_lane() {
+            lane
+        } else {
+            let me = self
+                .s
+                .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            self.s.m.select(c, any, lane, me)
+        };
         let at = self.read_lane(x, lane);
         (self.s.m.select(c, any, at, first), any)
     }
@@ -14730,6 +15163,9 @@ impl<'a> Lower<'a> {
     }
 
     fn join64(&mut self, lo: V, hi: V) -> V {
+        if super::walk_on(super::walk::JOIN_PAIRS) {
+            return self.pack64(lo, hi);
+        }
         let c = self.cur;
         let ty = self.s.m.int(64);
         let lo = self.s.m.cast(c, Cast::ZExt, lo, ty);
@@ -14800,6 +15236,22 @@ impl<'a> Lower<'a> {
         let quiet = self.s.m.select(c, nan, quiet, zero);
         let special_bits = self.s.m.bin(c, Bin::Or, inf, quiet);
         self.s.m.select(c, special, special_bits, r)
+    }
+
+    /// The i64 whose dwords are `lo` and `hi`, made as the pair itself: a
+    /// double of the two dwords (`MakeDouble`, a 64-bit pair to the host
+    /// compiler), then its bits. No float operation touches it. The host
+    /// compiler does not fold `zext(lo) | zext(hi) << 32` ([`Self::join64`]):
+    /// RADV/ACO makes a 64-bit shift and two ORs of it.
+    pub(super) fn pack64(&mut self, lo: V, hi: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::DOUBLES | flags::INT64;
+        let f64t = self.s.m.double();
+        let pair = self
+            .s
+            .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo, hi]);
+        let i64t = self.s.m.int(64);
+        self.s.m.cast(c, Cast::Bitcast, pair, i64t)
     }
 
     /// The low and high dwords of an i64.

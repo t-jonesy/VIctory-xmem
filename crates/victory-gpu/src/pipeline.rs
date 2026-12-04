@@ -157,6 +157,9 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it runs the ray-tracing node test (a walker, [`walks`]).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) walks: bool,
 }
 
 #[cfg(windows)]
@@ -231,6 +234,19 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let walks = programs.iter().any(walks);
+    if walks
+        && stores_by_address
+        && victory_shader::emit::card_reads()
+        && victory_shader::emit::card_reads_coherent()
+    {
+        static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let programs = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::info!(
+            programs,
+            "a walker that also writes title memory by address: its reads by address go through the directory, not the card's addresses (VICTORY_CARD_READS_COHERENT; programs so far)"
+        );
+    }
     let used = programs
         .into_iter()
         .find(|p| {
@@ -249,6 +265,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        walks,
     })
 }
 
@@ -430,6 +447,17 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
             && i.name().is_none_or(|n| {
                 (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
             })
+    })
+}
+
+/// Whether a console program runs the ray-tracing node test
+/// (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`): a walker.
+#[cfg(windows)]
+fn walks(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::decode;
+    decode(&program.code).is_ok_and(|code| {
+        code.iter()
+            .any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
     })
 }
 
