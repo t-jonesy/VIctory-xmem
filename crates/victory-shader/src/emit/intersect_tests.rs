@@ -37,7 +37,7 @@ const BEFORE: [u32; 4] = [1, 2, 3, 4];
 
 /// How the program names the nodes' memory.
 #[derive(Clone, Copy, PartialEq)]
-enum Descriptor {
+pub(super) enum Descriptor {
     /// The buffer's descriptor from the table.
     Table,
     /// Numbers, as the title builds it: dwords 0 and 1 (the base address
@@ -48,12 +48,12 @@ enum Descriptor {
 
 /// The descriptor the title builds for the 64-bit form: the whole address
 /// space, sorted boxes, barycentrics returned.
-const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
+pub(super) const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
 
 /// The program: per thread, the record's twelve operand dwords in v1-v12,
 /// the instruction's result in v13-v16 (under a lane mask of the threads
 /// whose record says so), stored to the UAV at 16 bytes a thread.
-fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
+pub(super) fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     let mut w = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -115,7 +115,7 @@ fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     w
 }
 
-fn native(words: &[u32]) -> NativeProgram {
+pub(super) fn native(words: &[u32]) -> NativeProgram {
     let table = |kind, at| UsedResource {
         kind,
         root: RootType::Table,
@@ -833,28 +833,48 @@ fn mask_operations_on_a_joined_number_give_the_number() {
         0x8003_0115, // buffer_store_dword v1, v21, s[12:15], 0 offen
         0xBF81_0000, // s_endpgm
     ];
-    // The join may already translate; when it does not, it must be for the
-    // mask-on-a-number reason, and `translate` tries such a program once more
-    // with mask operations on numbers read as numbers.
-    match build_compute_shader(&native(&words)) {
-        Ok(_) => {}
+    // A full wave of 32 threads: every lane runs the join, so the first try
+    // ballots the lanes' bits (the number, exactly). With mask operations on
+    // numbers the retry lowers it too; both must give the console's values.
+    let full = native(&words);
+    let first = build_compute_shader(&full)
+        .expect("a full wave lowers on the first try")
+        .0;
+    let retried = lower::with_mask_ops_on_numbers(|| build_compute_shader(&full))
+        .expect("a full wave lowers with mask operations on numbers")
+        .0;
+    // A partial wave (24 of 32 lanes): a ballot would read the missing
+    // lanes as 0, so the first try is refused; `translate` tries such a
+    // program once more with mask operations on numbers read as numbers.
+    let mut partial = native(&words);
+    let StageIo::Cs(cs) = &mut partial.io else {
+        unreachable!("a compute program")
+    };
+    cs.threads = [24, 1, 1];
+    match build_compute_shader(&partial) {
         Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, lower::MASK_ELSEWHERE),
-        Err(other) => panic!("{other:?}"),
+        other => panic!("{:?}", other.map(|_| ())),
     }
-    let (shader, _) = lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words)))
-        .expect("the program lowers");
+    let partial_retried = lower::with_mask_ops_on_numbers(|| build_compute_shader(&partial))
+        .expect("a partial wave lowers with mask operations on numbers")
+        .0;
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     // The hardware device only: the program declares the console's 32
     // lanes (its wave operations), which WARP does not take.
     let mut ran = 0;
-    for (label, warp) in [("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
+    for (variant, shader, threads) in [
+        ("full wave, first try", &first, THREADS),
+        ("full wave, retried", &retried, THREADS),
+        ("partial wave, retried", &partial_retried, 24),
+    ] {
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
             continue;
         };
-        let (root, pso) = match host.compute_pipeline(&shader) {
+        let label = format!("{variant}, hardware");
+        let (root, pso) = match host.compute_pipeline(shader) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!(
@@ -881,14 +901,14 @@ fn mask_operations_on_a_joined_number_give_the_number() {
                                 data: &unused,
                                 stride: Stride::Raw,
                             },
-                            View::RawUav(4 * THREADS),
+                            View::RawUav(4 * threads),
                         ],
                         samplers: &[],
                         groups: [1, 1, 1],
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            for t in 0..THREADS as usize {
+            for t in 0..threads as usize {
                 assert_eq!(out[0][t], want, "{label} {constants:x?} thread {t}");
             }
         }

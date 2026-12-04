@@ -527,6 +527,10 @@ pub(crate) struct State {
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
     reflection_miss: Option<ID3D12Resource>,
+    /// Between the marks of a call of the title's structure builder that is
+    /// skipped (`crate::builder_lean::skipping`): the builder's dispatches
+    /// are dropped. Not kept over a reset.
+    builder_skip: bool,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1311,6 +1315,11 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// A mark of `crate::builder_lean::skipping`, at its place in the list.
+    pub(crate) fn set_builder_skip(&mut self, on: bool) {
+        self.builder_skip = on;
+    }
+
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
@@ -1864,6 +1873,9 @@ impl State {
     }
 
     fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2275,6 +2287,63 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // (`VICTORY_HW_RT=1`, only there in a
+                        // translation): the host structure of the console
+                        // structure whose address is in the descriptor the
+                        // title's table holds there (the empty one, counted,
+                        // if none was built). (Port of VIctory-NVIDIA PR #3706.)
+                        let source = t.ray_queries.tlas_srvs.iter().find(|&&(s, _, _)| s == slot);
+                        let console_va =
+                            source.map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        // (Diagnostics, logged once per missed address: the
+                        // program, and the descriptor the address came from.)
+                        let describe = || {
+                            let view = source.and_then(|&(_, table, dword)| {
+                                match self.roots_ref(compute).get(usize::from(table)) {
+                                    Some(&Root::Table(at)) => crate::descriptor::view(at + u64::from(dword) * 4),
+                                    _ => None,
+                                }
+                            });
+                            format!(
+                                "program {} slot {slot} source (table, dword) {:?} view {view:?}",
+                                stage.shader.hash,
+                                source.map(|&(_, table, dword)| (table, dword)),
+                            )
+                        };
+                        // (Review 1204 S1: is it given another TLAS frame
+                        // to frame? Counted, the line every 5 s.)
+                        crate::hwrt::live::tlas_chosen(
+                            std::sync::Arc::as_ptr(&stage.shader) as usize,
+                            &stage.shader.hash,
+                            slot,
+                            console_va,
+                        );
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va, describe);
+                        if gpu == 0 {
+                            once!(
+                                slot,
+                                "a lifted ray query, but no hardware ray tracing on the card (no DXR 1.1): its \
+                                 dispatches are dropped; run without VICTORY_HW_RT=1"
+                            );
+                            return false;
+                        }
+                        // (`VICTORY_HW_RT_TRACE=1`: logged when it changes.)
+                        crate::hwrt::trace_bind(&stage.shader.hash, u32::from(slot), console_va, gpu);
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
+                        }
+                        continue;
+                    }
                     let tabled = srv;
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2322,6 +2391,23 @@ impl State {
             }
             for &(slot, param) in &stage.root_uavs {
                 if Some(param) == stage.page_param {
+                    continue;
+                }
+                if slot == victory_shader::emit::SLOT_RT_FLAGS {
+                    // Ours: the ray-flags probe (`VICTORY_HW_RT_FLAGS_PROBE`).
+                    let Some(gpu) = crate::hwrt::live::flags_probe_gpu() else {
+                        once!("a lifted program notes its ray flags, but no probe buffer: its dispatches are dropped");
+                        return false;
+                    };
+                    // SAFETY: an open list; the buffer lives as long as the
+                    // process.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                        }
+                    }
                     continue;
                 }
                 if slot == victory_shader::emit::SLOT_FAULTS {
@@ -3405,6 +3491,7 @@ impl State {
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = EARLY_BUDGETS;
+        let early_ms = crate::live::EARLY_MS.get().map_or(early_ms, |v| v.clamp(0, 100) as u64);
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
@@ -4359,6 +4446,8 @@ impl State {
         use crate::host::rtstamps::Kind;
         if crate::pipeline::is_builder(self.pipeline as This) {
             Kind::Builder
+        } else if p.stages.iter().any(|s| s.translated().ray_queries.lifted() > 0) {
+            Kind::Lifted
         } else if p.stages.iter().any(|s| {
             s.translated()
                 .host
@@ -4386,10 +4475,19 @@ impl State {
     fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_drop(self.pipeline as This);
+            return;
+        }
+        // A call of the builder nothing reads the result of
+        // (`VICTORY_HW_RT_LEAN_BUILDER`): the whole call's stages.
+        if self.builder_skip && crate::pipeline::is_builder(self.pipeline as This) {
+            crate::builder_lean::dropped();
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
@@ -4471,12 +4569,17 @@ impl State {
                 };
             }
         }
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().ray_queries);
+        }
         #[cfg(feature = "diagnostics")]
         let probed = self.probe_before(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
         #[cfg(feature = "diagnostics")]
-        let stamp = crate::host::rtstamps::before(&list.list);
+        let stamp = crate::host::rtstamps::before(&list.list, || self.stamp_kind(p));
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
@@ -5647,10 +5750,17 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
+            return false;
+        }
+        if self.builder_skip && crate::pipeline::is_builder(self.pipeline as This) {
+            crate::builder_lean::dropped();
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
@@ -5867,6 +5977,14 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // (The title's traversal programs run indirect too: counted as a
+        // direct dispatch is.)
+        if kind == DISPATCH
+            && crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().ray_queries);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(
@@ -5882,7 +6000,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH {
-            crate::host::rtstamps::before(&list.list)
+            crate::host::rtstamps::before(&list.list, || self.stamp_kind(p))
         } else {
             None
         };

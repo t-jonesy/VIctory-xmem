@@ -30,17 +30,62 @@ pub(crate) enum Kind {
     Builder,
     /// A program that reads title memory by address (walks the structures).
     Walks,
+    /// A program with a traversal loop run as a hardware ray query
+    /// (`VICTORY_HW_RT=1`), whatever else it reads.
+    Lifted,
+    /// The host's own structure work for hardware ray tracing: builds,
+    /// refits and copies with the copies of their inputs (`crate::hwrt`).
+    HostBuild,
     /// Any other compute dispatch.
     Other,
 }
 
 impl Kind {
+    const ALL: [Kind; 5] = [Kind::Builder, Kind::Walks, Kind::Lifted, Kind::HostBuild, Kind::Other];
+
     fn name(self) -> &'static str {
         match self {
             Kind::Builder => "the structure builder",
             Kind::Walks => "programs that walk the structures",
+            Kind::Lifted => "programs with hardware ray queries",
+            Kind::HostBuild => "host structure builds and copies",
             Kind::Other => "other dispatches",
         }
+    }
+}
+
+/// Which dispatches get stamps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Off,
+    /// `VICTORY_RT_STAMPS=1`: every compute dispatch. (Some 3,000 pairs a
+    /// frame keep the card from overlapping its work: the frame takes about
+    /// twice as long, so only the split is of use.)
+    All,
+    /// `VICTORY_RT_STAMPS=rt`: the ray-tracing ones only (every kind but
+    /// [`Kind::Other`]), a few hundred a frame.
+    Rt,
+}
+
+fn mode_of(value: Option<&str>) -> Mode {
+    match value {
+        Some("1") => Mode::All,
+        Some("rt") => Mode::Rt,
+        _ => Mode::Off,
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| mode_of(std::env::var("VICTORY_RT_STAMPS").ok().as_deref()))
+}
+
+/// Whether a dispatch of `kind` is stamped in `mode`.
+fn stamped(mode: Mode, kind: Kind) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::All => true,
+        Mode::Rt => kind != Kind::Other,
     }
 }
 
@@ -84,11 +129,6 @@ struct Sums {
 
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
 
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1"))
-}
-
 fn ring() -> Option<&'static Ring> {
     RING.get_or_init(|| {
         let host = super::host()?;
@@ -129,13 +169,23 @@ impl Host {
     }
 }
 
-/// The first stamp of a dispatch about to be recorded into `list`; the pair's
-/// place, for [`after`].
-pub(crate) fn before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
-    if !on() {
+/// The first stamp of a dispatch of `kind` about to be recorded into `list`,
+/// if its kind is stamped; the pair's place, for [`after`].
+pub(crate) fn before(list: &ID3D12GraphicsCommandList, kind: impl FnOnce() -> Kind) -> Option<usize> {
+    let mode = mode();
+    if mode == Mode::Off || !stamped(mode, kind()) {
         return None;
     }
     start(list)
+}
+
+/// Stamps around the host's own structure work recorded into `list` until
+/// the scope is dropped (one pair for all of it), under `label`.
+pub(crate) fn host_build<'a>(list: &'a ID3D12GraphicsCommandList, label: &'static str) -> Option<Scope<'a>> {
+    if !stamped(mode(), Kind::HostBuild) {
+        return None;
+    }
+    start(list).map(|pair| Scope(Some((list, pair, label, 1, Kind::HostBuild)), None))
 }
 
 fn start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
@@ -147,17 +197,17 @@ fn start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
 }
 
 pub(crate) struct Scope<'a>(
-    Option<(&'a ID3D12GraphicsCommandList, usize, &'static str, u64)>,
+    Option<(&'a ID3D12GraphicsCommandList, usize, &'static str, u64, Kind)>,
     #[allow(dead_code)] Option<super::tiles::Scope>,
 );
 
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
-        if let Some((list, pair, label, weight)) = self.0 {
+        if let Some((list, pair, label, weight, kind)) = self.0 {
             after_weighted(
                 list,
                 Some(pair),
-                Kind::Other,
+                kind,
                 label.as_ptr() as usize,
                 label,
                 weight,
@@ -180,7 +230,7 @@ pub(crate) fn port<'a>(
     let tile = super::tiles::scope(list, label);
     let pair = if timed { start(list) } else { None };
     (pair.is_some() || tile.is_some())
-        .then(|| Scope(pair.map(|pair| (list, pair, label, 1)), tile))
+        .then(|| Scope(pair.map(|pair| (list, pair, label, 1, Kind::Other)), tile))
 }
 
 pub(crate) fn sample<'a>(
@@ -199,7 +249,7 @@ pub(crate) fn sample<'a>(
         return None;
     }
     let list = get();
-    start(list).map(|pair| Scope(Some((list, pair, label, 32)), None))
+    start(list).map(|pair| Scope(Some((list, pair, label, 32, Kind::Other)), None))
 }
 
 /// The second stamp of the dispatch just recorded, and its pair read back.
@@ -300,7 +350,7 @@ pub(crate) fn line(frames: f64) {
     };
     read(ring, sums, crate::frame::current());
     let ms = |ticks: u64| ticks as f64 / ring.ticks_per_ms / frames;
-    let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Other]
+    let mut kinds: Vec<String> = Kind::ALL
         .iter()
         .map(|k| {
             let (n, t) = sums.kinds.get(k).copied().unwrap_or_default();
@@ -312,7 +362,8 @@ pub(crate) fn line(frames: f64) {
         sums.lost as f64 / frames
     ));
     tracing::info!(
-        "renderer port RT: the card's time on dispatches per frame, by their own stamps (VICTORY_RT_STAMPS=1): {}",
+        "renderer port RT: the card's time on dispatches per frame, by their own stamps (VICTORY_RT_STAMPS=1, or =rt \
+         for the ray-tracing kinds only): {}",
         kinds.join(", ")
     );
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
@@ -328,4 +379,22 @@ pub(crate) fn line(frames: f64) {
     }
     sums.kinds.clear();
     sums.lost = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ray_tracing_mode_stamps_every_kind_but_the_others() {
+        assert_eq!(mode_of(None), Mode::Off);
+        assert_eq!(mode_of(Some("0")), Mode::Off);
+        assert_eq!(mode_of(Some("1")), Mode::All);
+        assert_eq!(mode_of(Some("rt")), Mode::Rt);
+        for kind in Kind::ALL {
+            assert!(!stamped(Mode::Off, kind), "{kind:?} with stamps off");
+            assert!(stamped(Mode::All, kind), "{kind:?} with every dispatch stamped");
+            assert_eq!(stamped(Mode::Rt, kind), kind != Kind::Other, "{kind:?} in the ray-tracing mode");
+        }
+    }
 }

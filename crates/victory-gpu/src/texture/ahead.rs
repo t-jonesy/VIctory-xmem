@@ -96,7 +96,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
             .find(|(serial, _)| *serial == copy.serial)
             .map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = MOST;
+    let most = crate::live::AHEAD_MB
+        .get()
+        .map_or(MOST, |v| (v.clamp(0, 2048) as u64) << 20);
     if BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0

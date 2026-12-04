@@ -21,6 +21,8 @@ mod ambient;
 mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+#[cfg(windows)]
+pub mod builder_lean;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -47,6 +49,10 @@ mod framegen;
 mod gpuvm;
 #[cfg(windows)]
 mod host;
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): host DXR 1.1 structures for the
+/// title's, from its `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` tap).
+#[cfg(windows)]
+pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -56,6 +62,8 @@ mod jobs;
 #[cfg(windows)]
 mod lightprobe;
 pub(crate) mod list;
+#[cfg(windows)]
+pub mod live;
 #[cfg(windows)]
 mod material_demand;
 #[cfg(windows)]

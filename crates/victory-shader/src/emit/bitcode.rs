@@ -984,7 +984,18 @@ impl Module {
                 V::Const(i) => funcs + i,
                 V::Inst(i) => {
                     let id = ids[i as usize];
-                    assert_ne!(id, u32::MAX, "use of a void value");
+                    assert_ne!(
+                        id,
+                        u32::MAX,
+                        "use of a void value (or of one with no place: in a block not laid out, or a join not live): \
+                         inst {i}, void {}, op {:?}",
+                        self.is_void(self.insts[i as usize].ty),
+                        match &self.insts[i as usize].op {
+                            Op::Call(f, _) => format!("call {}", self.funcs[*f as usize].name),
+                            Op::Phi(inc) => format!("phi of {} edges", inc.len()),
+                            _ => "other".to_owned(),
+                        }
+                    );
                     id
                 }
             }

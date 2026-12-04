@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -205,7 +205,9 @@ struct Pool {
     places: Vec<(usize, usize)>,
 }
 
+#[derive(Default)]
 struct State {
+    closing: BTreeSet<usize>,
     pools: Vec<Option<Pool>>,
     views: BTreeMap<usize, (usize, u32, u64)>,
     spans: BTreeMap<usize, usize>,
@@ -220,6 +222,21 @@ struct State {
 const CHANGES: usize = 1 << 16;
 
 impl State {
+    fn insert_pool(&mut self, pool: Pool) -> usize {
+        let slot = self
+            .pools
+            .iter()
+            .enumerate()
+            .find(|(id, p)| p.is_none() && !self.closing.contains(id));
+        if let Some((id, _)) = slot {
+            self.pools[id] = Some(pool);
+            id
+        } else {
+            self.pools.push(Some(pool));
+            self.pools.len() - 1
+        }
+    }
+
     fn touched(&mut self, at: usize, len: usize) {
         self.seq += 1;
         if self.changed.len() == CHANGES {
@@ -360,6 +377,17 @@ pub(crate) fn covers(at: u64, len: u64) -> bool {
     }
     let (first, last) = ((at >> 16) as usize, ((end - 1) >> 16) as usize);
     (first..=last).all(|page| COVER[page / 64].load(Ordering::Acquire) & 1 << (page % 64) != 0)
+}
+
+/// The card's address of title address `at` as the mirrors stand (0: its
+/// chunk has none), whatever is shown there; nothing is wanted or warmed
+/// for the asking (`crate::host`'s lines of a device gone).
+pub(crate) fn card_address(at: u64) -> u64 {
+    let Some(chunk) = (at as usize).checked_sub(SPACE.0).map(|from| from / STRIDE) else { return 0 };
+    match MIRROR_GPU.get(chunk).map_or(0, |gpu| gpu.load(Ordering::Acquire)) {
+        0 => 0,
+        gpu => gpu + (at - (SPACE.0 + chunk * STRIDE) as u64),
+    }
 }
 
 pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
@@ -656,17 +684,7 @@ fn load() -> Option<Um> {
         ram,
         vram,
         anchor: 0,
-        state: Mutex::new(State {
-            pools: Vec::new(),
-            views: BTreeMap::new(),
-            spans: BTreeMap::new(),
-            cpu_spans: BTreeMap::new(),
-            mirrors: BTreeMap::new(),
-            phases: BTreeMap::new(),
-            refused: false,
-            seq: 0,
-            changed: VecDeque::new(),
-        }),
+        state: Mutex::new(State::default()),
     };
     let (anchor, window, _) = um.memory(K64 as u64, false)?;
     um.anchor = anchor;
@@ -1024,7 +1042,12 @@ impl Um {
             size: len as u64,
         };
         let mut out = std::ptr::null_mut();
-        unsafe { (self.map2)(self.device, &info, &mut out) == 0 && out as usize == at }
+        let shown = unsafe { (self.map2)(self.device, &info, &mut out) == 0 && out as usize == at };
+        // (For a page fault's address: `crate::host::range_um`.)
+        if shown {
+            crate::host::range_um(at, len, protection & HIDDEN == 0);
+        }
+        shown
     }
 
     fn tests_nodes(&self) -> bool {
@@ -1081,7 +1104,11 @@ impl Um {
             flags: 0,
             memory: self.anchor,
         };
-        unsafe { (self.unmap2)(self.device, &info) == 0 }
+        let hidden = unsafe { (self.unmap2)(self.device, &info) == 0 };
+        if hidden {
+            crate::host::range_um(at, len, false);
+        }
+        hidden
     }
 }
 
@@ -1153,12 +1180,7 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         um.memory(bytes, combined)?
     };
     let mut state = um.state();
-    let id = state
-        .pools
-        .iter()
-        .position(|p| p.is_none())
-        .unwrap_or(state.pools.len());
-    let pool = Some(Pool {
+    let id = state.insert_pool(Pool {
         memory,
         window,
         paged,
@@ -1169,11 +1191,6 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         dead: false,
         places: Vec::new(),
     });
-    if id == state.pools.len() {
-        state.pools.push(pool);
-    } else {
-        state.pools[id] = pool;
-    }
     STATS[if vram { 1 } else { 0 }].fetch_add(bytes, Ordering::Relaxed);
     if paged && residency::takes(id, bytes) {
         residency::opened(id, window, bytes, vram, combined);
@@ -1257,19 +1274,38 @@ pub fn pool_gone(id: u32) {
     let Some(um) = get() else {
         return;
     };
-    let mut state = um.state();
-    let Some(Some(pool)) = state.pools.get_mut(id as usize) else {
+    close_pool(&um.state, id as usize, |pool| {
+        let _closed = lazy::pool_closing(id as usize);
+        um.free_pool(&pool, id as usize);
+    });
+}
+
+fn close_pool(state: &Mutex<State>, id: usize, free: impl FnOnce(Pool)) {
+    let mut held = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(pool)) = held.pools.get_mut(id) else {
         return;
     };
     pool.dead = true;
     card(pool);
-    if pool.views == 0 {
-        let gone = state.pools[id as usize].take();
-        drop(state);
-        let _closed = lazy::pool_closing(id as usize);
-        if let Some(pool) = gone {
-            um.free_pool(&pool, id as usize);
-        }
+    if pool.views != 0 {
+        return; // forget() releases it under the state mutex when the last view goes.
+    }
+    let pool = held.pools[id].take().unwrap();
+    // Teardown uses the numeric ID to remove lazy and residency metadata. Reserve the
+    // slot while the driver frees the old backing outside the state mutex.
+    // (Only with VICTORY_UM_POOL_LOCKS=1, upstream #392: off, as before.)
+    let reserve = lazy::pool_locks_on();
+    if reserve {
+        held.closing.insert(id);
+    }
+    drop(held);
+    free(pool);
+    if reserve {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closing
+            .remove(&id);
     }
 }
 
@@ -1891,6 +1927,44 @@ pub(crate) fn line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn test_pool(window: usize) -> Pool {
+        Pool {
+            window,
+            bytes: K64 as u64,
+            memory: 0,
+            vram: false,
+            paged: false,
+            card: false,
+            views: 0,
+            dead: false,
+            places: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn closing_pool_reserves_id_until_cleanup_finishes() {
+        let state = Mutex::new(State::default());
+        let pool = Pool {
+            views: 1,
+            ..test_pool(10)
+        };
+        let old = state.lock().unwrap().insert_pool(pool);
+        close_pool(&state, old, |_| panic!("still has a view"));
+        {
+            let mut held = state.lock().unwrap();
+            let pool = held.pools[old].as_mut().unwrap();
+            assert!(pool.dead);
+            pool.views = 0;
+        }
+        close_pool(&state, old, |retired| {
+            assert_eq!(retired.window, 10);
+            close_pool(&state, old, |_| panic!("freed twice"));
+            let new = state.lock().unwrap().insert_pool(test_pool(20));
+            assert_ne!(old, new);
+        });
+        assert_eq!(state.lock().unwrap().insert_pool(test_pool(30)), old);
+    }
 
     /// How fast the processor reads the card's memory each way
     /// ([`crate::safecopy::calibrate`], on 4 MiB of it), and which way

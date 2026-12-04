@@ -12,8 +12,9 @@
 //! device, gone when it ends.
 
 use victory_shader::emit::{
-    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, ROOT_CBV_SPACE,
-    bvh64_base_words, node_probe, node_probe_matches, node_probe_writer,
+    CARD_LOAD_RESULT, NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_RESULT,
+    ROOT_CBV_SPACE, bvh64_base_words, card_load_probe, card_load_probe_matches, node_probe,
+    node_probe_matches, node_probe_writer,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -27,13 +28,27 @@ const WAIT_MS: u32 = 10_000;
 /// For so long the probe's process is waited for.
 const APART_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What the probe process is asked ([`standalone`]).
+const KIND: &str = "VICTORY_NODE_PROBE_KIND";
+
 /// [`runs`] in a process of its own (`victory node-probe`, [`standalone`]).
 pub(super) fn apart() -> bool {
+    apart_for("node test")
+}
+
+/// [`card_reads`] in a process of its own: a driver without the operation
+/// may fail the pipeline, or worse, and the node test does not go with it.
+pub(super) fn card_reads_apart() -> bool {
+    apart_for("card reads")
+}
+
+fn apart_for(kind: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let mut child = match std::process::Command::new(exe)
         .arg("node-probe")
+        .env(KIND, kind)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .spawn()
@@ -65,8 +80,10 @@ pub(super) fn apart() -> bool {
 /// `victory node-probe`: [`runs`] on a device of this process's own; the
 /// exit code is 0 when the card gives the console's answer.
 pub fn standalone() -> i32 {
+    let card = std::env::var(KIND).is_ok_and(|k| k == "card reads");
     match victory_shader::emit::host::create_preferred_device() {
-        Ok(device) if runs(&device) => 0,
+        Ok(device) if card && card_reads(&device) => 0,
+        Ok(device) if !card && runs(&device) => 0,
         Ok(_) => 1,
         Err(error) => {
             tracing::info!(%error, "node probe: no host device");
@@ -75,8 +92,27 @@ pub fn standalone() -> i32 {
     }
 }
 
+/// Whether the card reads memory at its own addresses through the
+/// translator's operation for it ([`victory_shader::emit::card_load_probe`]).
+pub(crate) fn card_reads(device: &ID3D12Device) -> bool {
+    match run(device, &card_load_probe(), CARD_LOAD_RESULT) {
+        Ok(found) if card_load_probe_matches(&found) => true,
+        Ok(found) => {
+            tracing::warn!(
+                ?found,
+                "the card's reads at its own addresses read something else"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::info!(%error, "the card's reads at its own addresses do not run");
+            false
+        }
+    }
+}
+
 pub(super) fn runs(device: &ID3D12Device) -> bool {
-    match run(device) {
+    match run(device, &node_probe(), NODE_PROBE_RESULT) {
         Ok(found) if node_probe_matches(&found) => true,
         Ok(found) => {
             tracing::warn!(
@@ -92,7 +128,13 @@ pub(super) fn runs(device: &ID3D12Device) -> bool {
     }
 }
 
-fn run(device: &ID3D12Device) -> windows::core::Result<[[u32; 4]; NODE_PROBE_CASES]> {
+/// `code` run after the node probe's writer over one buffer; four dwords a
+/// case from byte `result` on.
+fn run<const N: usize>(
+    device: &ID3D12Device,
+    code: &[u8],
+    result: u32,
+) -> windows::core::Result<[[u32; 4]; N]> {
     let source = format!(
         "#define RS \"UAV(u0, space={ROOT_CBV_SPACE})\"\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() {{}}\n"
     );
@@ -101,7 +143,6 @@ fn run(device: &ID3D12Device) -> windows::core::Result<[[u32; 4]; NODE_PROBE_CAS
         windows::core::s!("main"),
         windows::core::s!("cs_5_1"),
     )?;
-    let code = node_probe();
     let writer = node_probe_writer();
     // SAFETY: plain object creation; the code lives through the calls. The
     // buffer is mapped for its life and read after its one list has run.
@@ -117,7 +158,7 @@ fn run(device: &ID3D12Device) -> windows::core::Result<[[u32; 4]; NODE_PROBE_CAS
                 ..Default::default()
             })
         };
-        let reader: ID3D12PipelineState = pipeline(&code)?;
+        let reader: ID3D12PipelineState = pipeline(code)?;
         let writer: ID3D12PipelineState = pipeline(&writer)?;
         let mut buffer: Option<ID3D12Resource> = None;
         device.CreateCommittedResource(
@@ -192,9 +233,33 @@ fn run(device: &ID3D12Device) -> windows::core::Result<[[u32; 4]; NODE_PROBE_CAS
             std::mem::forget((buffer, list, allocator, reader, writer, root, queue, fence));
             return Err(windows::core::Error::empty());
         }
-        let result = words.add(NODE_PROBE_RESULT as usize / 4);
+        let result = words.add(result as usize / 4);
         Ok(std::array::from_fn(|n| {
             std::array::from_fn(|k| result.add(4 * n + k).read_volatile())
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The card reads the node probe's nodes back at its own addresses of the
+    /// buffer through the translator's operation. Needs the RADV and
+    /// vkd3d-proton built with the `RADV.bvh64` loads (2-5); skipped on a host
+    /// without them unless `VICTORY_TEST_CARD_READS=1` asks for them.
+    #[test]
+    fn the_card_reads_memory_at_its_own_addresses() {
+        let Ok(device) = victory_shader::emit::host::create_preferred_device() else {
+            eprintln!("no device; skipped");
+            return;
+        };
+        let asked = std::env::var("VICTORY_TEST_CARD_READS").is_ok_and(|v| v == "1");
+        let reads = super::card_reads(&device);
+        if !reads && !asked {
+            eprintln!("the driver does not read at the card's addresses; skipped");
+            return;
+        }
+        assert!(reads);
+        // And the node test as before, from the same buffer.
+        assert!(super::runs(&device));
     }
 }

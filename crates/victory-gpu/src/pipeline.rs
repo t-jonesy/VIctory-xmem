@@ -73,6 +73,14 @@ pub(crate) struct Shader {
     pub(crate) bake: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// The unlifted twin of a compute program with lifted ray queries
+    /// (`VICTORY_HW_RT_LIFT=0`'s translation, [`Shader::twin`]): this one
+    /// is it.
+    #[cfg(windows)]
+    unlifted: bool,
+    /// Its unlifted twin's host pipeline, once asked for ([`Shader::twin`]).
+    #[cfg(windows)]
+    twin: OnceLock<Arc<make::Pending>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -139,15 +147,47 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     && crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                unlifted: false,
+                #[cfg(windows)]
+                twin: OnceLock::new(),
             })
         })
         .clone()
+}
+
+/// The live "lift off" (`crate::hwrt::walk_in_software`) began: the
+/// software-walk twins of the compute programs translated so far with
+/// lifted queries are started on the workers, so that the next frames'
+/// dispatches find them made. How many.
+#[cfg(windows)]
+pub(crate) fn prepare_twins() -> usize {
+    let shaders: Vec<Arc<Shader>> = SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|m| m.values().filter(|s| s.stage == "compute").cloned().collect())
+        .unwrap_or_default();
+    let mut n = 0;
+    for s in shaders {
+        if !matches!(s.translated.get(), Some(Some(t)) if t.ray_queries.lifted() > 0) {
+            continue;
+        }
+        if let Some(twin) = s.twin() {
+            make::early(twin, true);
+            n += 1;
+        }
+    }
+    n
 }
 
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// What became of its ray queries (`VICTORY_HW_RT=1`; empty without it):
+    /// the root slots its host structures are bound at ([`crate::hwrt`]).
+    pub(crate) ray_queries: victory_shader::emit::RayQueries,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -168,7 +208,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    translate(&self.container, self.unlifted)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -210,10 +250,44 @@ impl Shader {
 }
 
 #[cfg(windows)]
-impl Shader {}
+impl Shader {
+    /// The host pipeline of this compute program translated with no loop
+    /// lifted, as `VICTORY_HW_RT_LIFT=0` would (the live "lift off",
+    /// `crate::hwrt::walk_in_software`): `None` for a program with no lifted
+    /// query (it is its own software walk), and for a twin. Made once, by a
+    /// worker as any host pipeline, the first time it is asked for; its key
+    /// is its own ([`make::Pending::new`]).
+    fn twin(&self) -> Option<&Arc<make::Pending>> {
+        if self.unlifted || self.stage != "compute" {
+            return None;
+        }
+        if let Some(twin) = self.twin.get() {
+            return Some(twin);
+        }
+        if self.translated()?.ray_queries.lifted() == 0 {
+            return None;
+        }
+        Some(self.twin.get_or_init(|| {
+            let twin = Arc::new(Shader {
+                stage: self.stage,
+                hash: self.hash.clone(),
+                material_fields: self.material_fields,
+                container: self.container.clone(),
+                ambient: self.ambient,
+                probe: self.probe,
+                bake: self.bake,
+                translated: OnceLock::new(),
+                unlifted: true,
+                twin: OnceLock::new(),
+            });
+            tracing::info!(hash = %self.hash, "live: a lifted program's software-walk twin is made (hw_rt_lift=0)");
+            Arc::new(make::Pending::new(vec![twin], None))
+        }))
+    }
+}
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], unlifted: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -222,7 +296,17 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let (host, ray_queries) = if unlifted {
+        // (The live "lift off": `VICTORY_HW_RT_LIFT=0`'s translation, told
+        // as a twin: the lean builder is held off by the switch itself.)
+        let made = crate::shader_cache::host_shader_unlifted(container)?;
+        crate::hwrt::note_twin(&made.1);
+        made
+    } else {
+        let made = crate::shader_cache::host_shader(container)?;
+        crate::hwrt::note_program(container, &made.1);
+        made
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
@@ -244,6 +328,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        ray_queries,
         threads,
         used,
         tables,
@@ -323,6 +408,16 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     is_builder(this)
         && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the live controls leave out what runs `this` now (`crate::live`).
+#[cfg(windows)]
+pub(crate) fn live_skips(this: This) -> bool {
+    if !crate::live::enabled() || this.is_null() {
+        return false;
+    }
+    // (Every stage is counted, so no short cut.)
+    pipeline(this).named.iter().fold(false, |out, n| n.left_out() | out)
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -448,6 +543,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// What the live controls know its programs by (none without them).
+    #[cfg(windows)]
+    named: Vec<Arc<crate::live::Named>>,
     #[cfg(windows)]
     native: Option<Box<NativeGraphics>>,
 }
@@ -514,7 +612,16 @@ pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::Hos
     if this.is_null() {
         return None;
     }
-    make::ready_for_dispatch(&pipeline(this).host)
+    let p = pipeline(this);
+    // The live "lift off" (`VICTORY_LIVE`, `hw_rt_lift=0` or `hw_rt=0`): a
+    // program with lifted queries runs its software-walk twin.
+    if crate::hwrt::walk_in_software()
+        && let [shader] = p.shaders.as_slice()
+        && let Some(twin) = shader.twin()
+    {
+        return make::ready_for_dispatch(twin);
+    }
+    make::ready_for_dispatch(&p.host)
 }
 
 #[cfg(windows)]
@@ -540,6 +647,7 @@ pub(crate) fn create_native_graphics(
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         builder: false,
+        named: Vec::new(),
         native: Some(Box::new(NativeGraphics {
             key,
             state,
@@ -774,6 +882,11 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         #[cfg(windows)]
+        named: shaders
+            .iter()
+            .filter_map(|s| crate::live::named(s.stage, &s.hash, &s.container))
+            .collect(),
+        #[cfg(windows)]
         native: None,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -840,6 +953,7 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         builder: false,
+        named: Vec::new(),
         native: None,
         shaders: Vec::new(),
         bound: std::sync::atomic::AtomicBool::new(false),
