@@ -4135,6 +4135,19 @@ impl State {
                 let mut has_its_texture = heap
                     .handle(index)
                     .is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                // `VICTORY_WAITING_FIRST`: a slot waiting for a texture
+                // object's host copy (shown as nothing of it meanwhile) is
+                // let past the line, a frame's worth.
+                let mut admitted = false;
+                if !has_its_texture
+                    && heap
+                        .handle(index)
+                        .is_some_and(|handle| host.texture_slot_waits(index, handle))
+                    && crate::descriptor::host::waiting_admit(frame)
+                {
+                    admitted = true;
+                    has_its_texture = true;
+                }
                 if !has_its_texture && crate::residency::admit_texture_pass() {
                     _pin = heap
                         .handle(index)
@@ -4159,8 +4172,12 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                let n = if admitted {
+                    0
+                } else {
+                    HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1
+                };
+                if n == 1 || (n != 0 && n.is_multiple_of(500)) {
                     tracing::info!(
                         so_far = n,
                         slot = index,

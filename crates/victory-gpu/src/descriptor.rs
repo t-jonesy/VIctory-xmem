@@ -972,6 +972,13 @@ impl View {
 static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// The size of [`WAITING`]: textures, and title slots in all.
+#[cfg(windows)]
+pub(crate) fn waiting_size() -> (usize, usize) {
+    let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    (waiting.len(), waiting.values().map(Vec::len).sum())
+}
+
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());

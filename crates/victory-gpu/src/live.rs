@@ -16,6 +16,10 @@
 //!   `slot_keep_old` (0, 1, 2): the texture room lines and what a slot shows
 //!   while its new texture uploads; `slot_debug_colors` (0, 1): stand-ins
 //!   magenta, unmade slots cyan; each change is logged;
+//! - `rest_keep`, `rest_grace`, `waiting_first`, `gone_keep_ms`,
+//!   `record_keep_freed`, `record_fence`, `told_retry`: the records slots'
+//!   rest and free and the slots that show nothing of their record
+//!   (`crate::descriptor::host::rest_keep`, `crate::records`);
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -94,6 +98,16 @@ knobs! {
     // (`crate::descriptor::host::slot_debug_colors`,
     // `VICTORY_SLOT_DEBUG_COLORS`): 0 or 1.
     SLOT_DEBUG_COLORS "slot_debug_colors",
+    // The records slots' rest and free, and the slots that show nothing of
+    // their record (best1204l; `crate::descriptor::host::rest_keep` and the
+    // others, `crate::records`): each overrides its `VICTORY_*` switch.
+    REST_KEEP "rest_keep",
+    REST_GRACE "rest_grace",
+    WAITING_FIRST "waiting_first",
+    GONE_KEEP_MS "gone_keep_ms",
+    RECORD_KEEP_FREED "record_keep_freed",
+    RECORD_FENCE "record_fence",
+    TOLD_RETRY "told_retry",
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
