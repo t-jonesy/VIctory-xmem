@@ -819,36 +819,29 @@ impl Layout {
                 let (row, xor) = self.row(flips, m, y, first + z);
                 let mut tiled_row = (base + row) as usize;
                 let columns = flips[0].iter().fold(0, |a, &f| a | f);
-                if xor & columns == 0 {
-                    // No column sets the bits the row flips: they add.
-                    tiled_row += xor as usize;
-                }
-                if xor & columns != 0 {
-                    // XOR modes: the row flips bits the columns set too.
-                    for &(tiled, linear, len) in &runs {
-                        copy_run::<DETILE>(
-                            src,
-                            dst,
-                            tiled_row + (tiled ^ xor as usize),
-                            linear_row + linear,
-                            len,
-                        );
-                    }
+                // XOR modes: the row flips bits the columns set too. Else no
+                // column sets the bits the row flips: they add.
+                let xor = if xor & columns != 0 {
+                    xor as usize
                 } else {
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                    tiled_row += xor as usize;
+                    0
+                };
+                // A chunk stays whole when the row moves it by whole chunks.
+                let whole = |n: usize| tiled_row.is_multiple_of(n) && xor.is_multiple_of(n);
+                match chunk_size {
+                    Some(8) if whole(8) => {
+                        copy_runs::<8, DETILE>(src, dst, body, tiled_row, xor, linear_row)
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    Some(16) if whole(16) => {
+                        copy_runs::<16, DETILE>(src, dst, body, tiled_row, xor, linear_row)
+                    }
+                    Some(32) if whole(32) => {
+                        copy_runs::<32, DETILE>(src, dst, body, tiled_row, xor, linear_row)
+                    }
+                    _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, xor, linear_row),
                 }
+                copy_runs::<0, DETILE>(src, dst, last, tiled_row, xor, linear_row);
             }
         }
         Ok(())
@@ -873,28 +866,36 @@ fn copy_run<const DETILE: bool>(
 /// A row of equal runs is contiguous in linear memory. Treat it as a
 /// slice of arrays so only the tiled chunk needs a bounds check per copy.
 /// Use the byte ranges for irregular runs and the last run of each row.
+/// `xor` is what the row flips in each run's offset (0 but in XOR modes).
 fn copy_runs<const N: usize, const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
     runs: &[(usize, usize, usize)],
     tiled_row: usize,
+    xor: usize,
     linear_row: usize,
 ) {
     if N == 0 {
         for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
+            copy_run::<DETILE>(
+                src,
+                dst,
+                tiled_row + (tiled ^ xor),
+                linear_row + linear,
+                len,
+            );
         }
     } else if DETILE {
         let tiled = src.as_chunks::<N>().0;
         let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
         for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+            *out = tiled[(tiled_row + (offset ^ xor)) / N];
         }
     } else {
         let tiled = dst.as_chunks_mut::<N>().0;
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+            tiled[(tiled_row + (offset ^ xor)) / N] = *input;
         }
     }
 }
