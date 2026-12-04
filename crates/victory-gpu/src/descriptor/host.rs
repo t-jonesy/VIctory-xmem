@@ -584,6 +584,11 @@ pub(crate) struct Spans {
     /// with older ones (either kind) leaves their spans as they are and
     /// returns their slots as doubted, not stale ([`Spans::note_shaped`]).
     on_change: bool,
+    /// `VICTORY_STALE_OVERLAP_ONLY=0` ([`stale_overlap_only`] false): any
+    /// view that starts within [`HEAD`] of an older one clashes with it,
+    /// whatever their sizes. False (the default): only views whose first
+    /// blocks overlap.
+    head_window: bool,
     /// Where each slot's texture ends at full size (its span may end
     /// further, where a longer view at its start does).
     ends: std::collections::HashMap<u32, u64>,
@@ -649,6 +654,62 @@ pub(crate) fn stale_on_change() -> bool {
         on
     })
 }
+
+/// `VICTORY_STALE_OVERLAP_ONLY` (on by default; `=0` turns it off): a
+/// placed texture view clashes with an older one at another start only when
+/// their bytes overlap within the first `min(HEAD, size)` bytes of each
+/// ([`Spans::note_shaped`]). Off, any view that starts within [`HEAD`] of
+/// another clashes with it, as before. For textures of [`HEAD`] bytes or
+/// more the two are the same; tiny ones a title packs end to end (16xN
+/// RGBA16F and 133x1 sRGB palettes and tints, 0xa00-0xc00 bytes, 256-byte
+/// aligned) made each other null under the old rule though they share no
+/// byte (lod-black, review A finding 1).
+pub(crate) fn stale_overlap_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STALE_OVERLAP_ONLY").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::info!(
+                "VICTORY_STALE_OVERLAP_ONLY=0: a placed texture view that starts within 4 KiB of another makes it stale, whatever their sizes"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORY_STALE_KEEP_NAMED` (on by default; `=0` turns it off): a slot
+/// of the heap of views by record that a cell of a title heap still names
+/// ([`crate::records::named_slot`]) is never made null as stale or doubted
+/// out; it stays shown and queued. A slot made null that the title still
+/// names is made again when its cell is next told of
+/// (`crate::records` `told_at`). Two slots that truly clash then both stay
+/// shown (neither is made null, so neither is made again each round).
+/// (lod-black, review A finding 3.)
+pub(crate) fn stale_keep_named() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STALE_KEEP_NAMED").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::info!(
+                "VICTORY_STALE_KEEP_NAMED=0: view slots a title heap still names may be made null as stale"
+            );
+        }
+        on
+    })
+}
+
+/// Since the start: older spans within [`HEAD`] of a newer placed texture
+/// view left alone as their bytes do not overlap its first block
+/// (`VICTORY_STALE_OVERLAP_ONLY`); slots left shown as a title heap still
+/// names them, where they would have been made stale or doubted
+/// (`VICTORY_STALE_KEEP_NAMED`); such slots made null all the same (before
+/// they were named, or with the switch off) and made again as the title
+/// still names them; and under `VICTORY_STALE_ON_CHANGE=1`: doubted slots
+/// whose blank first block was found filled (queued again, not made null),
+/// and clashing slots not doubted as their host copy holds no title bytes
+/// (left shown and queued).
+pub(crate) static STALE_SKIPS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Since the start, slots of placed texture views found clashing with a
 /// newer view ([`Spans::note_shaped`]): made stale as it starts at the same address
@@ -766,7 +827,8 @@ impl Spans {
     /// [`Spans::note_shaped`] with no shape: the slots made stale.
     #[cfg(test)]
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
-        self.note_shaped(index, start, end, newer, [0; 4]).stale
+        self.note_shaped(index, start, end, newer, [0; 4], &|_| false)
+            .stale
     }
 
     /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
@@ -795,6 +857,13 @@ impl Spans {
     /// until their memory changes ([`Doubt`]).
     /// `shape`: of the texture the view is of ([`Shape`]), said in the
     /// stale census.
+    ///
+    /// Unless [`Spans::head_window`]: a view at another start clashes only
+    /// when the first `min(HEAD, size)` bytes of the two overlap (tiny
+    /// textures packed end to end do not; for textures of [`HEAD`] bytes or
+    /// more this is the window above). `named`: slots a title heap still
+    /// names ([`stale_keep_named`]): neither made stale nor doubted, they
+    /// stay in their spans.
     fn note_shaped(
         &mut self,
         index: u32,
@@ -802,6 +871,7 @@ impl Spans {
         end: u64,
         newer: bool,
         shape: Shape,
+        named: &dyn Fn(u32) -> bool,
     ) -> Clashed {
         use std::sync::atomic::Ordering::Relaxed;
         let on_change = self.on_change;
@@ -820,24 +890,50 @@ impl Spans {
         if end <= start {
             return clashed;
         }
-        // The spans the view cannot be there with.
+        // The spans the view cannot be there with: those whose first block
+        // overlaps its own (each block is the first `HEAD` bytes, or fewer
+        // for a smaller texture), or under `head_window` any within `HEAD`.
+        let head_end = |s: u64, e: u64| s.saturating_add(HEAD.min(e.saturating_sub(s)));
+        let head_window = self.head_window;
+        let mut apart = 0u64;
         let clashing: Vec<u64> = self
             .by_start
             .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+            .filter(|&(&at, span)| {
+                let overlap =
+                    at == start || (at < head_end(start, end) && start < head_end(at, span.0));
+                if !overlap && !head_window {
+                    apart += 1;
+                }
+                overlap || head_window
+            })
             .map(|(at, _)| *at)
             .collect();
+        if apart != 0 && newer {
+            STALE_SKIPS[0].fetch_add(apart, Relaxed);
+        }
         for at in clashing {
             let span = self.by_start.get(&at);
             if on_change && newer {
                 // Left where they are; the slots of other views doubted (at
-                // the same start: those of another length).
+                // the same start: those of another length), but for those
+                // a title heap still names.
                 let Some(span) = span else { continue };
+                let mut kept_named = 0u64;
                 let doubted: Vec<(u32, bool)> = span
                     .1
                     .iter()
                     .filter(|&&slot| at != start || self.ends.get(&slot) != Some(&end))
+                    .filter(|&&slot| {
+                        let keep = named(slot);
+                        kept_named += u64::from(keep);
+                        !keep
+                    })
                     .map(|&slot| (slot, at == start))
                     .collect();
+                if kept_named != 0 {
+                    STALE_SKIPS[1].fetch_add(kept_named, Relaxed);
+                }
                 if !doubted.is_empty() {
                     say_clash(index, start, end, shape, at, span, true);
                 }
@@ -862,14 +958,29 @@ impl Spans {
                 }
                 return clashed;
             }
-            if let Some(span) = self.by_start.remove(&at) {
-                STALE_KINDS[usize::from(at != start)].fetch_add(span.1.len() as u64, Relaxed);
+            // The slots a title heap still names stay, in their span.
+            let Some(span) = self.by_start.get_mut(&at) else {
+                continue;
+            };
+            let kept: std::collections::BTreeSet<u32> =
+                span.1.iter().copied().filter(|&slot| named(slot)).collect();
+            if !kept.is_empty() {
+                STALE_SKIPS[1].fetch_add(kept.len() as u64, Relaxed);
+            }
+            let stale: Vec<u32> = if kept.is_empty() {
+                let span = self.by_start.remove(&at).expect("looked up above");
                 say_clash(index, start, end, shape, at, &span, false);
-                for slot in span.1 {
-                    self.by_slot.remove(&slot);
-                    self.ends.remove(&slot);
-                    clashed.stale.push(slot);
-                }
+                span.1.into_iter().collect()
+            } else {
+                let stale: Vec<u32> = span.1.difference(&kept).copied().collect();
+                span.1 = kept;
+                stale
+            };
+            STALE_KINDS[usize::from(at != start)].fetch_add(stale.len() as u64, Relaxed);
+            for slot in stale {
+                self.by_slot.remove(&slot);
+                self.ends.remove(&slot);
+                clashed.stale.push(slot);
             }
         }
         let span = self
@@ -1231,6 +1342,12 @@ pub(crate) enum Verdict {
     Written,
     /// Less of it is mapped, or none: let go. Made null.
     Unmapped,
+    /// Its first block read all zero at the look before and holds bytes
+    /// now: filled (the title commits, writes the view, then streams or
+    /// has the card fill it), not rewritten. It stays shown, compared
+    /// with these bytes from now on, and is queued again so that its copy
+    /// is uploaded.
+    Filled,
 }
 
 /// Frames between looks at a doubted slot whose memory was found as it
@@ -1259,7 +1376,9 @@ impl Doubt {
         if mapped == 0 || (self.mapped != u64::MAX && mapped < self.mapped) {
             return Verdict::Unmapped;
         }
-        if self.head != 0 && head != self.head {
+        // Blank, then not: a fill.
+        let filled = self.head == HEAD_BLANK && head != HEAD_BLANK;
+        if !filled && self.head != 0 && head != self.head {
             return Verdict::Written;
         }
         self.head = head;
@@ -1270,7 +1389,11 @@ impl Doubt {
         };
         self.looks = self.looks.saturating_add(1);
         self.due = frame + (2u64 << self.looks.min(6)).min(DOUBT_FRAMES_MOST);
-        Verdict::Kept
+        if filled {
+            Verdict::Filled
+        } else {
+            Verdict::Kept
+        }
     }
 }
 
@@ -1308,6 +1431,23 @@ fn doubt_span(key: u64) -> Option<(u64, u64)> {
     let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let len = crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc))?;
     (at != 0 && len != 0).then_some((at, len))
+}
+
+/// Whether the host copy the record `key` shows holds title bytes: one
+/// upload filled it ([`crate::resource::HostTexture::holds`]) from memory
+/// that did not read all zero.
+fn copy_holds_title_bytes(key: u64) -> bool {
+    let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+        return false;
+    };
+    shown_copy(&view).is_some_and(|copy| {
+        copy.content.load(std::sync::atomic::Ordering::Relaxed) != crate::resource::CONTENT_BLANK
+            && copy
+                .holds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+    })
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
@@ -2381,6 +2521,7 @@ impl HostHeap {
                 let spans = std::sync::Arc::new(Mutex::new(Spans {
                     keep_same_start: !sampler && keep_same_start(),
                     on_change: !sampler && stale_on_change(),
+                    head_window: !sampler && !stale_overlap_only(),
                     ..Default::default()
                 }));
                 if !sampler {
@@ -3303,6 +3444,23 @@ impl HostHeap {
         }
     }
 
+    /// Whether host slot `slot` is one of the heap of views by record that a
+    /// cell of a title heap still names, under `VICTORY_STALE_KEEP_NAMED`
+    /// ([`stale_keep_named`]): not to be made null as stale.
+    fn named(&self, slot: u32) -> bool {
+        stale_keep_named() && crate::records::named_slot(self, slot)
+    }
+
+    /// Whether host slot `index` was made null as stale (or doubted out)
+    /// and not made since: [`crate::records`] makes it again if the title
+    /// still names it (`VICTORY_STALE_KEEP_NAMED`). Two loads.
+    pub(crate) fn stale_null(&self, index: u32) -> bool {
+        self.null_why
+            .get(index as usize)
+            .is_some_and(|why| why.load(std::sync::atomic::Ordering::Relaxed) & NULL_STALE != 0)
+            && self.made.get(index) == Some(0)
+    }
+
     /// Made slots a newer view clashed with (`VICTORY_STALE_ON_CHANGE=1`):
     /// each with the record it was made from, whether it starts where the
     /// newer view does, and its texture's memory. They stay shown, out of
@@ -3430,7 +3588,7 @@ impl HostHeap {
                 Some(doubt.judge(head, mapped, frame))
             };
             match verdict {
-                Some(Verdict::Kept) => {
+                Some(v @ (Verdict::Kept | Verdict::Filled)) => {
                     ON_CHANGE[4].fetch_add(1, Relaxed);
                     let mut doubts = self.doubts.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(d) = doubts.get_mut(&slot).filter(|d| d.key == doubt.key) {
@@ -3440,6 +3598,16 @@ impl HostHeap {
                         *d = doubt;
                         if told {
                             d.due = d.due.min(frame + 1);
+                        }
+                        // Filled from blank: its copy is uploaded (the
+                        // doubt took it out of the queue).
+                        if v == Verdict::Filled {
+                            drop(doubts);
+                            STALE_SKIPS[3].fetch_add(1, Relaxed);
+                            self.textures
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .changed(slot, frame, frame);
                         }
                     }
                 }
@@ -3477,6 +3645,18 @@ impl HostHeap {
                 self.doubted.remove(slot);
             }
             if self.made.get(slot) != Some(key) {
+                return false;
+            }
+            // Named by a title heap since it was doubted
+            // (`VICTORY_STALE_KEEP_NAMED`): doubted no more, and queued
+            // again, its memory being the title's word.
+            if self.named(slot) {
+                STALE_SKIPS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let frame = crate::frame::current();
+                self.textures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .changed(slot, frame, frame);
                 return false;
             }
             self.placed
@@ -3749,7 +3929,8 @@ impl HostHeap {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     self.spanned.put(index);
-                    let clashed = placed.note_shaped(index, start, end, !seen, shape);
+                    let clashed = placed
+                        .note_shaped(index, start, end, !seen, shape, &|slot| self.named(slot));
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)
@@ -3783,6 +3964,19 @@ impl HostHeap {
                 }
             }
         };
+        // Doubted only if what it shows holds title bytes (review A finding
+        // 4): a slot made but whose host copy no upload has filled yet (or
+        // filled from memory that read zero) would show that blank copy for
+        // good, out of the queue. Such a slot stays shown and queued. (Out
+        // of the lock of `placed`: this looks up the host copy.)
+        if !doubted.is_empty() {
+            let before = doubted.len();
+            doubted.retain(|&(_, key, ..)| copy_holds_title_bytes(key));
+            let left = before - doubted.len();
+            if left != 0 {
+                STALE_SKIPS[4].fetch_add(left as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if !doubted.is_empty() {
             self.doubt(doubted);
         }
@@ -6905,6 +7099,154 @@ mod tests {
         assert_eq!(spans.by_slot.len(), 3);
     }
 
+    /// Tiny textures a title packs end to end (16x10 RGBA16F palettes of
+    /// 0xb00 bytes, 133x1 sRGB ramps) start within 4 KiB of each other but
+    /// share no byte: none makes another stale (review A finding 1). Under
+    /// `VICTORY_STALE_OVERLAP_ONLY=0` (the old rule) each made the one
+    /// before it stale.
+    #[test]
+    fn packed_tiny_textures_end_to_end_do_not_clash() {
+        let x = 0xb_a5c9_7200u64;
+        let tiny = 0xb00;
+        let mut spans = Spans::default();
+        for (slot, at) in [(1, x), (2, x + tiny), (3, x + 2 * tiny)] {
+            assert!(spans.note(slot, at, at + tiny, true).is_empty());
+        }
+        // A 133x1 ramp right after them, and one after that.
+        let ramp = x + 3 * tiny;
+        assert!(spans.note(4, ramp, ramp + 0x300, true).is_empty());
+        assert!(spans.note(5, ramp + 0x300, ramp + 0x600, true).is_empty());
+        // Written again, from other slots too: still nothing stale.
+        assert!(spans.note(1, x, x + tiny, true).is_empty());
+        assert!(spans.note(6, x + tiny, x + 2 * tiny, true).is_empty());
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [1, 2, 3, 4, 5, 6]);
+        // A draw's view of one of them is not left out.
+        assert!(spans.note(7, x + 2 * tiny, x + 3 * tiny, false).is_empty());
+        assert_eq!(spans.by_slot.get(&7), Some(&(x + 2 * tiny)));
+        // The old rule: each newer one makes the one before it stale.
+        let mut spans = Spans {
+            head_window: true,
+            ..Default::default()
+        };
+        assert!(spans.note(1, x, x + tiny, true).is_empty());
+        assert_eq!(spans.note(2, x + tiny, x + 2 * tiny, true), [1]);
+        assert_eq!(spans.note(3, x + 2 * tiny, x + 3 * tiny, true), [2]);
+    }
+
+    /// What the stale rule is for stays: a newer texture whose first block
+    /// overlaps an older one's first block makes it stale, tiny or not, and
+    /// for textures of 4 KiB or more the rule is the 4 KiB window as before.
+    #[test]
+    fn an_overlap_within_the_first_block_still_clashes() {
+        let x = 0x7_0000_0000u64;
+        let tiny = 0xb00;
+        let mut spans = Spans::default();
+        // A tiny texture written over the middle of another.
+        assert!(spans.note(1, x, x + tiny, true).is_empty());
+        assert_eq!(spans.note(2, x + 0x400, x + 0x400 + tiny, true), [1]);
+        // A large texture over the end of a tiny one's bytes.
+        assert_eq!(spans.note(3, x + 0x800, x + 0x2_c800, true), [2]);
+        // A tiny one inside the large one's first block, and a large one
+        // just before a tiny one whose first bytes it covers.
+        assert_eq!(spans.note(4, x + 0x1000, x + 0x1000 + tiny, true), [3]);
+        assert_eq!(spans.note(5, x + 0x200, x + 0x2_c200, true), [4]);
+        // The same start with another length.
+        assert_eq!(spans.note(6, x + 0x200, x + 0x200 + tiny, true), [5]);
+        // A tiny one right past a large one's first block: apart, as under
+        // the old rule (exactly 4 KiB).
+        assert!(spans.note(7, x + 0x1_0000, x + 0x3_c000, true).is_empty());
+        assert!(
+            spans
+                .note(8, x + 0x1_1000, x + 0x1_1000 + tiny, true)
+                .is_empty()
+        );
+        // A large one that starts where a tiny one ends: apart (under the
+        // old rule it clashed, 0xb00 bytes on).
+        assert!(
+            spans
+                .note(9, x + 0x2_0000, x + 0x2_0000 + tiny, true)
+                .is_empty()
+        );
+        assert!(spans.note(10, x + 0x2_0b00, x + 0x4_cb00, true).is_empty());
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [6, 7, 8, 9, 10]);
+    }
+
+    /// `VICTORY_STALE_KEEP_NAMED`: a slot a title heap still names is not
+    /// made stale by a newer view that clashes with it; it stays in its
+    /// span, and the others there go as before. Under
+    /// `VICTORY_STALE_ON_CHANGE=1` it is not doubted either.
+    #[test]
+    fn a_named_slot_is_not_made_stale() {
+        let named = |slot: u32| slot == 1;
+        let x = 0x7_0000_0000u64;
+        let mut spans = Spans::default();
+        assert!(
+            spans
+                .note_shaped(1, x, x + 0x2c000, true, [0; 4], &named)
+                .stale
+                .is_empty()
+        );
+        assert!(
+            spans
+                .note_shaped(2, x, x + 0x2c000, true, [0; 4], &named)
+                .stale
+                .is_empty()
+        );
+        // Inside the first block: slot 2 stale, slot 1 kept in its span.
+        let clashed = spans.note_shaped(3, x + 0x800, x + 0x1800, true, [0; 4], &named);
+        assert_eq!(clashed.stale, [2]);
+        assert_eq!(spans.slots_at(x), [1]);
+        assert_eq!(spans.slots_at(x + 0x800), [3]);
+        // The same start with another length: slot 1 kept again, and the
+        // newer view joins its span.
+        let clashed = spans.note_shaped(4, x, x + 0xb000, true, [0; 4], &named);
+        assert_eq!(clashed.stale, [3]);
+        assert_eq!(spans.slots_at(x), [1, 4]);
+        assert_eq!(spans.by_start.get(&x).map(|s| s.0), Some(x + 0x2c000));
+        // Only named slots there: nothing stale, nothing forgotten.
+        let mut spans = Spans::default();
+        let all = |_| true;
+        assert!(
+            spans
+                .note_shaped(1, x, x + 0x2c000, true, [0; 4], &all)
+                .stale
+                .is_empty()
+        );
+        assert!(
+            spans
+                .note_shaped(2, x + 0x800, x + 0x1800, true, [0; 4], &all)
+                .stale
+                .is_empty()
+        );
+        let mut left = spans.slots_in(0, u64::MAX);
+        left.sort_unstable();
+        assert_eq!(left, [1, 2]);
+        // Under VICTORY_STALE_ON_CHANGE=1: the named slot is not doubted.
+        let mut spans = Spans {
+            on_change: true,
+            ..Default::default()
+        };
+        assert!(
+            spans
+                .note_shaped(1, x, x + 0x2c000, true, [0; 4], &named)
+                .doubted
+                .is_empty()
+        );
+        assert!(
+            spans
+                .note_shaped(2, x, x + 0x2c000, true, [0; 4], &named)
+                .doubted
+                .is_empty()
+        );
+        let clashed = spans.note_shaped(3, x + 0x800, x + 0x1800, true, [0; 4], &named);
+        assert!(clashed.stale.is_empty());
+        assert_eq!(clashed.doubted, [(2, false)]);
+    }
+
     /// `VICTORY_STALE_SAME_START=keep`: a view at the start of another with
     /// another length leaves the other's slots, and their span ends where
     /// the longer view does; a view at another start within 4 KiB makes
@@ -6952,7 +7294,7 @@ mod tests {
             ..Default::default()
         };
         let note = |spans: &mut Spans, index, start, end, newer| {
-            spans.note_shaped(index, start, end, newer, [0; 4])
+            spans.note_shaped(index, start, end, newer, [0; 4], &|_| false)
         };
         let at = 0x7_0000_0000u64;
         assert_eq!(note(&mut spans, 1, at, at + 0x2c000, true), Clashed::default());
@@ -6999,10 +7341,10 @@ mod tests {
         };
         let at = 0x7_0000_0000u64;
         assert!(spans.note(1, at, at + 0x2c000, true).is_empty());
-        let clashed = spans.note_shaped(3, at, at + 0xb000, true, [0; 4]);
+        let clashed = spans.note_shaped(3, at, at + 0xb000, true, [0; 4], &|_| false);
         assert!(clashed.stale.is_empty());
         assert_eq!(clashed.doubted, [(1, true)]);
-        let clashed = spans.note_shaped(4, at + 0x800, at + 0x1800, true, [0; 4]);
+        let clashed = spans.note_shaped(4, at + 0x800, at + 0x1800, true, [0; 4], &|_| false);
         assert!(clashed.stale.is_empty());
         assert_eq!(clashed.doubted, [(1, false), (3, false)]);
     }
@@ -7046,10 +7388,17 @@ mod tests {
         let mut doubt = Doubt::new(key, at, len, Some(0x51), 30);
         assert_eq!(look(doubt, 0x53, 0x2c000, 30), Verdict::Written);
         assert_eq!(doubt.judge(0x51, 0x2c000, 30), Verdict::Kept);
-        // A block that reads zero at the first look, written later.
+        // A block that reads zero at the first look, written later: a
+        // fill, kept (and queued again by the heap); a change after that is
+        // a write.
         let mut doubt = Doubt::new(key, at, len, None, 40);
         assert_eq!(doubt.judge(HEAD_BLANK, 0x2c000, 40), Verdict::Kept);
-        assert_eq!(doubt.judge(0x51, 0x2c000, 44), Verdict::Written);
+        assert_eq!(doubt.judge(0x51, 0x2c000, 44), Verdict::Filled);
+        assert_eq!(doubt.head, 0x51);
+        assert_eq!(doubt.judge(0x51, 0x2c000, 48), Verdict::Kept);
+        assert_eq!(look(doubt, 0x53, 0x2c000, 52), Verdict::Written);
+        // Filled, then blank again: written (or let go).
+        assert_eq!(look(doubt, HEAD_BLANK, 0x2c000, 52), Verdict::Written);
     }
 
     /// An upload put off for pending pages (`VICTORY_UPLOAD_WAIT_PENDING=1`)

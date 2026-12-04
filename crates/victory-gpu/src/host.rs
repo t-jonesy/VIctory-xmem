@@ -7767,9 +7767,14 @@ fn lod_black_line() {
     let [picked, stale, gone, waiting, unmade] = census.unwrap_or_default();
     let [put_off, put_off_shown, fast_looks] =
         [0, 1, 2].map(|i| crate::draw::UPLOAD_PENDING[i].load(Ordering::Relaxed));
+    let [skip_apart, skip_named, remade_named] =
+        [0, 1, 2].map(|i| crate::descriptor::host::STALE_SKIPS[i].load(Ordering::Relaxed));
     tracing::info!(
         picked,
         null_stale = stale,
+        stale_skipped_apart = skip_apart,
+        stale_skipped_named = skip_named,
+        stale_remade_named = remade_named,
         null_gone = gone,
         null_waiting = waiting,
         null_unmade = unmade,
@@ -8006,6 +8011,8 @@ impl Meter {
                     .map(|i| crate::descriptor::host::STALE_KINDS[i].load(Ordering::Relaxed));
                 let [there_looked, there, there_null, there_not] = [0, 1, 2, 3]
                     .map(|i| crate::descriptor::host::STALE_THERE[i].load(Ordering::Relaxed));
+                let [skip_apart, skip_named, remade_named, oc_filled, oc_not_held] = [0, 1, 2, 3, 4]
+                    .map(|i| crate::descriptor::host::STALE_SKIPS[i].load(Ordering::Relaxed));
                 let [oc_same, oc_other, oc_written, oc_unmapped, oc_looks, oc_told, oc_now] =
                     [0, 1, 2, 3, 4, 5, 6]
                         .map(|i| crate::descriptor::host::ON_CHANGE[i].load(Ordering::Relaxed));
@@ -8025,7 +8032,10 @@ impl Meter {
                          still null, {there_not} unmapped or changed; VICTORY_STALE_ON_CHANGE=1: {oc_same} made slots kept shown at \
                          the same start, {oc_other} at another start, of them {oc_written} made null later as their first block changed \
                          and {oc_unmapped} as their memory went, {oc_looks} looks found theirs as it was, {oc_told} told of by the \
-                         runtime, {oc_now} kept now), \
+                         runtime, {oc_now} kept now, {oc_filled} found filled from blank and queued again, {oc_not_held} \
+                         not doubted as their host copy held no title bytes); {skip_apart} older views within 4 KiB left alone \
+                         as their first blocks do not overlap (VICTORY_STALE_OVERLAP_ONLY), {skip_named} slots left shown as a \
+                         title heap still names them and {remade_named} made again for it (VICTORY_STALE_KEEP_NAMED); \
                          {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
                          {} made slots found unmapped and made null",
                     crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
