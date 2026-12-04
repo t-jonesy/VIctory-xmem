@@ -72,7 +72,7 @@ struct Job {
     /// The submission that copies it.
     flown: u64,
     ms: u64,
-    causes: [u64; 4],
+    causes: [u64; 5],
     phase: usize,
     /// `crate::list::totals` when the frame was presented.
     counts: [u64; 3],
@@ -240,7 +240,7 @@ struct Seen {
 struct Picture {
     frame: u64,
     ms: u64,
-    causes: [u64; 4],
+    causes: [u64; 5],
     phase: usize,
     counts: [u64; 3],
     rgb: Vec<u8>,
@@ -454,7 +454,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
                     .map(|(a, b)| a.saturating_sub(*b))
                     .collect();
                 tracing::info!(
-                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
+                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale, mismatched placed alias] {since:?}",
                     now.frame,
                     now.ms as f64 / 1e3
                 );

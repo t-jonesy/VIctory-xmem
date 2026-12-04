@@ -5105,9 +5105,11 @@ fn same_bytes(old: u64, new: u64) {
 
 /// For `crate::popwatch`, since the start: slots made null as they were
 /// written with another texture, such that kept the old one, slots given the
-/// neutral texture, slots made null as their memory was another's.
+/// neutral texture, slots made null as their memory was another's, and
+/// placed views refused an alias because their shape differs from the
+/// host-written texture at the same address.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn pop_causes() -> [u64; 4] {
+pub(crate) fn pop_causes() -> [u64; 5] {
     use std::sync::atomic::Ordering::Relaxed;
     let all: u64 = REWRITTEN[..4].iter().map(|n| n.load(Relaxed)).sum();
     let kept = REWRITTEN[4].load(Relaxed);
@@ -5116,6 +5118,7 @@ pub(crate) fn pop_causes() -> [u64; 4] {
         kept,
         LATE[3].load(Relaxed),
         STALE[0].load(Relaxed),
+        crate::resource::ALIAS_MISMATCH.load(Relaxed),
     ]
 }
 
