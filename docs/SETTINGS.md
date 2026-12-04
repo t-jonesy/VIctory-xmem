@@ -74,6 +74,7 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_RAM_GUARD_STALL` | `40` | 0, 20, 30, 40, 50 | With the guard on: RAM-pressure `full` percentage over 10 s that stops the run; 0 turns this off |
 | `KEEP_FREE` | `8192` | 2048, 4096, 8192, 12288 | MiB of RAM left to the system. 2048 by default on hosts with 18 GiB or less |
 | `VICTORY_TILE_HEAP_MB` | unset | 3977, 4500, 5000, 5500 | Series X streaming heap in MiB (the title's own is 6236). 3977 is Series S's size: much less pinned RAM, for PCs with 16 GB. Series X may stream more and count on the larger heap, so it can show late or blurry textures or other issues. See [16 GB of RAM](../README.md#16-gb-of-ram) |
+| `VICTORY_DRV_KEEP_BOS` | unset | 1 | The driver keeps its own freed buffers (command buffers' IBs, upload buffers, fences; up to 8 MiB each) mapped and hands them out again for the same size and kind, instead of unmapping them: each unmap makes the kernel clear page-table entries, wait for the card's work in flight and flush its TLB before the next submission. Held up to `VICTORY_DRV_KEEP_BOS_MB` MiB (default 256), oldest dropped first; memory the title allocates is never kept. Off by default; needs the Mesa built from `patches/` |
 
 `VICTORY_CARD_PULL`:
 
