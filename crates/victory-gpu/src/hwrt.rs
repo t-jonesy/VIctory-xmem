@@ -5302,6 +5302,15 @@ unsafe impl Sync for HwRtManager {}
 /// structure buffers alive lost to 64 KiB placement ([`placement_waste`]).
 static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
+/// The card's memory host structures take, in bytes: the blocks of them
+/// alive, whole, and the structures with a buffer of their own (every TLAS,
+/// and a BLAS with blocks off). For the VRAM governor's line, which never
+/// waits for a pool: `None` if one is held.
+pub(crate) fn card_bytes() -> Option<u64> {
+    let (blocks, held) = crate::pool::structures_now()?;
+    Some(blocks * crate::pool::BLOCK + STATS[14].load(Ordering::Relaxed).saturating_sub(held))
+}
+
 /// What the builds were given since the start: 0 index copies dispatched on
 /// the card, 1 vertex copies dispatched on the card, 2 geometries that
 /// could not be given (built empty in their place: a bug), 3 geometries

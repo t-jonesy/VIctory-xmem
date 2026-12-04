@@ -56,6 +56,14 @@ struct Pool {
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
+/// Heaps made (never given back), for the VRAM governor's line.
+static HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The card's memory the pool's heaps take, in bytes.
+pub(crate) fn bytes() -> u64 {
+    HEAPS.load(std::sync::atomic::Ordering::Relaxed) * BLOCK
+}
+
 /// Whether small buffers are placed here (`VICTORY_CARD_POOL=0`: no).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -123,6 +131,7 @@ impl Pool {
             heap: heap?,
             used: 0,
         });
+        HEAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.blocks.len() % 16 == 1 {
             let used: u64 = self
                 .blocks

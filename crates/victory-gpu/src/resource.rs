@@ -1780,6 +1780,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
+    // `VICTORY_VRAM_GOVERNOR=1`, over its budget for a while: none past the
+    // floor until it is under again.
+    if crate::governor::hold_textures() {
+        return false;
+    }
     match memory {
         // What is kept for the render targets a world makes in its first
         // frame ([`targets_room_kept`]) counts as used.
@@ -2405,38 +2410,11 @@ fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
         if bytes >= budget {
             break;
         }
-        // SAFETY: as in `take_idle` (the caller holds the table).
-        let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
-            continue;
+        if let Some((b, start)) = move_one(at, waited) {
+            bytes += b;
+            n += 1;
+            starts.push(start);
         }
-        let Ok(mut made) = r.host.made.try_lock() else {
-            continue;
-        };
-        if r.host.copy_destination.load(Relaxed) {
-            continue;
-        }
-        let inside = made.as_ref().is_some_and(|(host, twin)| {
-            twin.is_none() && host.piece.is_some_and(|p| waited.contains(&p.block()))
-        });
-        if !inside {
-            continue;
-        }
-        // Under the lock, as in `want_level`.
-        crate::texture::unstage(at as This);
-        r.host.grown.store(true, Relaxed);
-        if let Some(old) = made.take() {
-            bytes += old.0.bytes;
-            if old.0.filled {
-                sweep_members().remove(&at);
-            }
-            REPLACED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((crate::host::moment(), old));
-        }
-        n += 1;
-        starts.push(r.data() as u64);
     }
     if n == 0 {
         return;
@@ -2457,6 +2435,90 @@ fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
             "texture pool: textures in use moved out of blocks being emptied (VICTORY_POOL_MOVE)"
         );
     }
+}
+
+/// [`move_out`] of one texture, `at` in the table (which the caller holds),
+/// if its host copy lies in one of the blocks `waited`: the bytes let go
+/// and its title address.
+#[cfg(windows)]
+fn move_one(at: usize, waited: &[usize]) -> Option<(u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: as in `take_idle` (the caller holds the table).
+    let r = unsafe { &*(at as *const Resource) };
+    if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+        return None;
+    }
+    let mut made = r.host.made.try_lock().ok()?;
+    if r.host.copy_destination.load(Relaxed) {
+        return None;
+    }
+    let inside = made.as_ref().is_some_and(|(host, twin)| {
+        twin.is_none() && host.piece.is_some_and(|p| waited.contains(&p.block()))
+    });
+    if !inside {
+        return None;
+    }
+    // Under the lock, as in `want_level`.
+    crate::texture::unstage(at as This);
+    r.host.grown.store(true, Relaxed);
+    let mut bytes = 0;
+    if let Some(old) = made.take() {
+        bytes = old.0.bytes;
+        if old.0.filled {
+            sweep_members().remove(&at);
+        }
+        REPLACED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((crate::host::moment(), old));
+    }
+    Some((bytes, r.data() as u64))
+}
+
+/// The VRAM governor's compaction, on its own thread: moves out of the
+/// texture blocks `marked` the host copies found in the next `most` entries
+/// of the table from `cursor` on (wrapping), up to `VICTORY_POOL_MOVE_MB`
+/// (128) a view, as [`move_out`] does. The table is only tried: if a thread holds it, nothing
+/// is done this time. Holding it is bounded by `most` entries (some 0.5 ms
+/// for 8,192); the slots are made due once it is let go. The bytes and
+/// textures moved.
+#[cfg(windows)]
+pub(crate) fn compact_step(marked: &[usize], cursor: &mut usize, most: usize) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let budget = pool_move_bytes();
+    let (mut bytes, mut n) = (0u64, 0u64);
+    let mut starts = Vec::new();
+    {
+        let Ok(all) = TEXTURES.try_lock() else {
+            return (0, 0);
+        };
+        let mut looked = 0;
+        let mut last = None;
+        for &at in all.range(*cursor..).take(most) {
+            looked += 1;
+            last = Some(at);
+            if bytes >= budget {
+                break;
+            }
+            if let Some((b, start)) = move_one(at, marked) {
+                bytes += b;
+                n += 1;
+                starts.push(start);
+            }
+        }
+        *cursor = match last {
+            Some(at) if looked == most && bytes < budget => at + 1,
+            Some(at) if bytes >= budget => at,
+            _ => 0,
+        };
+    }
+    if n != 0 {
+        MOVED[0].fetch_add(n, Relaxed);
+        MOVED[1].fetch_add(bytes, Relaxed);
+        MOVED[2].fetch_add(1, Relaxed);
+        crate::descriptor::host::moved(starts);
+    }
+    (bytes, n)
 }
 
 #[cfg(windows)]
@@ -2597,6 +2659,15 @@ pub(crate) fn let_go_idle() {
         }
     };
     let idle_ms = keep.idle_ms;
+    // `VICTORY_VRAM_GOVERNOR=1`: whole blocks for what ours is over its
+    // budget, and (over it a while) idle copies outside blocks for it too.
+    // With the textures' own share low (`keep.room` none) the look runs for
+    // that alone and makes no room. (The governor's compaction is not done
+    // here: its own thread marks the blocks and moves textures out.)
+    let ask = crate::governor::textures();
+    let wanted_back = keep.back.max(ask.back);
+    let outside_back = if ask.outside { wanted_back } else { keep.back };
+    let room_wanted = if keep.room == u64::MAX { 0 } else { keep.room };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2617,7 +2688,7 @@ pub(crate) fn let_go_idle() {
         crate::host::retire(host);
         cost
     };
-    if keep.room == u64::MAX {
+    if keep.room == u64::MAX && !ask.any() {
         crate::pool::drain(&[]);
         end_lap();
         // While textures are kept for minutes, a part of them at each look,
@@ -2681,7 +2752,7 @@ pub(crate) fn let_go_idle() {
                 *sum += piece.bytes();
             }
         }
-        let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
+        let (fate, mut back) = block_fates(&blocks, &idle_in, wanted_back);
         emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
         let draining: Vec<usize> = (0..blocks.len())
             .filter(|&block| fate[block] != Fate::Kept)
@@ -2701,7 +2772,7 @@ pub(crate) fn let_go_idle() {
             }
         }
         for i in idle.iter().filter(|i| i.piece.is_none()) {
-            if back >= keep.back {
+            if back >= outside_back {
                 break;
             }
             if !alive(i.at) {
@@ -2723,7 +2794,7 @@ pub(crate) fn let_go_idle() {
         };
         let mut room = 0u64;
         for i in idle.iter().filter(|i| fate_of(i) == Fate::Kept) {
-            if room >= keep.room {
+            if room >= room_wanted {
                 break;
             }
             // For room, only what was idle as long as the textures' own
@@ -2738,6 +2809,7 @@ pub(crate) fn let_go_idle() {
         }
         // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
         // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
+        // (`VICTORY_VRAM_GOVERNOR=1` compacts on its own thread: `compact_step`.)
         if pool_move_on()
             && (!open || memory.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90))
         {
@@ -2933,6 +3005,13 @@ pub(crate) fn host_written_memory() -> Vec<(usize, usize)> {
             })
         })
         .collect()
+}
+
+/// The bytes of all host textures alive (`HOST_TEXTURES`), for the VRAM
+/// governor's line.
+#[cfg(windows)]
+pub(crate) fn host_texture_bytes() -> u64 {
+    HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Host textures alive (the title's and the twins) and the bytes the host

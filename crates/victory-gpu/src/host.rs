@@ -9298,7 +9298,9 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 
 /// `VICTORY_VRAM_BUDGET_MB`: the card's memory every budget-led choice
 /// (texture room, spare blocks, staging, mip caps) counts on, in place of
-/// the budget the system reports, above or below it. Unset: the system's.
+/// the budget the system reports, above or below it. Unset: the VRAM
+/// governor's (`VICTORY_VRAM_GOVERNOR=1`, `crate::governor`), else the
+/// system's.
 /// The system's budget is the card less what other programs hold; above it,
 /// new memory makes the kernel move buffers to the PC's memory, the least
 /// recently used first, whosever they are, unless the title's cgroup is
@@ -9355,7 +9357,9 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([
-            vram_budget().unwrap_or(own.Budget),
+            vram_budget()
+                .or_else(crate::governor::budget)
+                .unwrap_or(own.Budget),
             own.CurrentUsage,
             shared.Budget,
             shared.CurrentUsage,

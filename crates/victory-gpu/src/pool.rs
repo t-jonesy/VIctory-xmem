@@ -94,6 +94,33 @@ fn spares(memory: Option<[u64; 4]>) -> usize {
 /// ([`Pool::by_fence`]).
 const REST: u64 = 5000;
 
+/// [`Pool::rest_ms`] that means "as `VICTORY_STAGING_REUSE_MS` says"
+/// ([`staging_rest`]): the staging pool's.
+const STAGING_REST_SWITCH: u64 = u64::MAX;
+
+/// How long a staging piece given back rests before the clock alone frees
+/// it: `VICTORY_STAGING_REUSE_MS` (100 to 5,000), else [`REST`] (as before).
+/// A staging piece comes back with the last list that names it, which has
+/// finished by then, so the clock only has to cover lists recorded but not
+/// yet sent: upstream PR #393 (port of #279) rests it 250 ms, so the
+/// upload heap is reused and its blocks retired sooner while the world
+/// streams (an RX 9060 XT drive: staging blocks at most 2,048 -> 512 MiB,
+/// GTT at most 8,871 -> 7,538 MiB). Its risk: less slack than 5 s if a
+/// wait for a list's end fails.
+fn staging_rest() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_STAGING_REUSE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(REST, |ms| ms.clamp(100, REST));
+        if ms != REST {
+            tracing::info!(ms, "staging pieces rest this long before they are used again (VICTORY_STAGING_REUSE_MS)");
+        }
+        ms
+    })
+}
+
 /// How many submissions must have finished after the newest one that may
 /// name what a piece held, before the piece is used again by the fence
 /// ([`Pool::by_fence`]): as `host::BURY_LAG`, about two frames, for the
@@ -257,6 +284,10 @@ struct Block<B> {
     out: u64,
     leaving: u64,
     draining: bool,
+    /// Marked by the VRAM governor to be compacted (`crate::governor`):
+    /// drained whatever the texture look says, until it is whole again or
+    /// a piece is cut from it for want of room elsewhere.
+    compact: bool,
     /// Bytes of the pieces whose content was moved to another block since
     /// it was last marked to be emptied ([`Pool::mark_draining`]; blocks of
     /// structures only).
@@ -284,6 +315,9 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// How long a piece given back rests before the clock alone frees it
+    /// ([`REST`]; [`STAGING_REST_SWITCH`]: [`staging_rest`]).
+    rest_ms: u64,
     /// Blocks being emptied that a piece was cut from all the same, for
     /// want of room in the others, since the start.
     refilled: u64,
@@ -291,6 +325,10 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize, fenced: bool) -> Pool<B> {
+        Self::with_rest(most, fenced, REST)
+    }
+
+    const fn with_rest(most: usize, fenced: bool, rest_ms: u64) -> Pool<B> {
         Pool {
             blocks: Vec::new(),
             resting: VecDeque::new(),
@@ -300,7 +338,16 @@ impl<B: Clone> Pool<B> {
             spare: 0,
             most,
             retry_growth_at: 0,
+            rest_ms,
             refilled: 0,
+        }
+    }
+
+    fn rest(&self) -> u64 {
+        if self.rest_ms == STAGING_REST_SWITCH {
+            staging_rest()
+        } else {
+            self.rest_ms
         }
     }
 
@@ -423,6 +470,7 @@ impl<B: Clone> Pool<B> {
         block.used_to = block.used_to.max(start + len);
         block.out += len;
         let memory = block.memory.clone();
+        block.compact = false;
         if std::mem::take(&mut block.draining) {
             self.refilled += 1;
         }
@@ -584,6 +632,7 @@ impl<B: Clone> Pool<B> {
             out: 0,
             leaving: 0,
             draining: false,
+            compact: false,
             moved: 0,
         });
         i
@@ -606,7 +655,7 @@ impl<B: Clone> Pool<B> {
         let free_from = begun.saturating_add(FENCE_LAG);
         self.least = self.least.min(free_from);
         self.resting.push_back(Resting {
-            rested_at: now + REST,
+            rested_at: now + self.rest(),
             free_from,
             piece,
         });
@@ -749,6 +798,7 @@ impl<B: Clone> Pool<B> {
             for block in &mut self.blocks {
                 if let Some(b) = block.as_mut().filter(|b| b.free.whole(BLOCK)) {
                     b.draining = false;
+                    b.compact = false;
                     b.leaving = 0;
                     spare += 1;
                     if spare > most
@@ -774,7 +824,8 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(64, true));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, false));
+static STAGING: Mutex<Pool<Upload>> =
+    Mutex::new(Pool::with_rest(STAGING_KEPT, false, STAGING_REST_SWITCH));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -828,6 +879,10 @@ pub(crate) struct Standing {
     pub(crate) out: u64,
     pub(crate) leaving: u64,
     pub(crate) draining: bool,
+    /// Marked by the VRAM governor ([`texture_compact`]).
+    pub(crate) compact: bool,
+    /// When it was made (ms).
+    pub(crate) since: u64,
 }
 
 impl Standing {
@@ -840,24 +895,78 @@ pub(crate) fn texture_blocks() -> (Vec<Option<Standing>>, u64) {
     let each = lock(&TEXTURES)
         .blocks
         .iter()
-        .map(|block| {
-            block.as_ref().map(|b| Standing {
-                out: b.out,
-                leaving: b.leaving,
-                draining: b.draining,
-            })
-        })
+        .map(|block| block.as_ref().map(standing))
         .collect();
     (each, GOING.load(Ordering::Relaxed))
+}
+
+fn standing<B>(b: &Block<B>) -> Standing {
+    Standing {
+        out: b.out,
+        leaving: b.leaving,
+        draining: b.draining,
+        compact: b.compact,
+        since: b.since,
+    }
 }
 
 pub(crate) fn drain(only: &[usize]) {
     let mut pool = lock(&TEXTURES);
     for (i, block) in pool.blocks.iter_mut().enumerate() {
         if let Some(b) = block {
-            b.draining = only.contains(&i) || b.draining && b.out == b.leaving;
+            b.draining = only.contains(&i) || b.compact || b.draining && b.out == b.leaving;
         }
     }
+}
+
+/// The VRAM governor's marks: the texture blocks `only` are compacted
+/// (drained, whatever the texture look says), every other block not. The
+/// pool is only tried (the governor's thread never waits for it): false if
+/// another thread held it, and nothing changed.
+pub(crate) fn texture_compact(only: &[usize]) -> bool {
+    let Ok(mut pool) = TEXTURES.try_lock() else {
+        return false;
+    };
+    for (i, block) in pool.blocks.iter_mut().enumerate() {
+        if let Some(b) = block {
+            let mark = only.contains(&i);
+            if mark {
+                b.draining = true;
+            } else if b.compact {
+                b.draining = b.out == b.leaving;
+            }
+            b.compact = mark;
+        }
+    }
+    true
+}
+
+/// The texture blocks copied out at once, for the VRAM governor's thread,
+/// which never waits for the pool: `None` if another thread holds it.
+pub(crate) struct TextureSnapshot {
+    pub(crate) blocks: Vec<Option<Standing>>,
+    /// Bytes free in them ([`texture_room`]).
+    pub(crate) free: u64,
+    /// Blocks given back since the start.
+    pub(crate) gone: u64,
+}
+
+pub(crate) fn texture_snapshot() -> Option<TextureSnapshot> {
+    let pool = TEXTURES.try_lock().ok()?;
+    let blocks: Vec<Option<Standing>> = pool
+        .blocks
+        .iter()
+        .map(|b| b.as_ref().map(standing))
+        .collect();
+    let free = (pool.blocks() as u64 * BLOCK)
+        .saturating_sub(HELD.load(Ordering::Relaxed))
+        .saturating_sub(pool.resting_bytes);
+    drop(pool);
+    Some(TextureSnapshot {
+        blocks,
+        free,
+        gone: GONE.load(Ordering::Relaxed),
+    })
 }
 
 pub(crate) fn drains() -> [u64; 5] {
@@ -1226,6 +1335,20 @@ pub(crate) struct StructureBlocks {
 }
 
 /// For the report: the blocks of structures, by [`Lived`] (short first).
+/// Blocks of structures and the bytes structures hold in them, summed over
+/// the sets, without waiting for any set's pool (`None` if one is held).
+pub(crate) fn structures_now() -> Option<(u64, u64)> {
+    let mut blocks = 0;
+    for set in &STRUCTURES {
+        blocks += set.try_lock().ok()?.blocks() as u64;
+    }
+    let held = STRUCTURES_HELD
+        .iter()
+        .map(|h| h.load(Ordering::Relaxed))
+        .sum();
+    Some((blocks, held))
+}
+
 pub(crate) fn structures() -> [StructureBlocks; LIVED] {
     std::array::from_fn(|set| {
         let pool = lock(&STRUCTURES[set]);
@@ -2055,6 +2178,42 @@ mod tests {
              textures' copy footprints 210 MB in those 300 MB of pieces (90 MB lost to the pieces' rounding)"
         );
         assert!(texture_blocks_words(deciles, bytes, None).ends_with("(a diagnostics build measures them)"));
+    }
+
+    /// A staging piece rests what its pool says (upstream #393's 250 ms
+    /// here) where a texture's rests [`REST`].
+    #[test]
+    fn a_staging_piece_rests_less_than_a_texture_piece() {
+        const STAGING_REST: u64 = 250;
+        let mut staging: Pool<u32> = Pool::with_rest(STAGING_KEPT, false, STAGING_REST);
+        let mut textures: Pool<u32> = Pool::new(64, true);
+        let mut next = 0u32;
+        let mut make = || {
+            next += 1;
+            Some(next)
+        };
+        let (stg, _, _) = staging.take(24 << 20, 65536, 100, &mut make).0.unwrap();
+        let (tex, _, _) = textures.take(24 << 20, 65536, 100, &mut make).0.unwrap();
+        staging.give(stg, 100);
+        textures.give(tex, 100);
+        staging.reclaim(100 + STAGING_REST - 1, 0, true, 0);
+        assert!(staging.resting_bytes > 0);
+        staging.reclaim(100 + STAGING_REST, 0, true, 0);
+        assert_eq!(staging.resting_bytes, 0);
+        textures.reclaim(100 + STAGING_REST, 0, true, 0);
+        assert!(textures.resting_bytes > 0);
+        textures.reclaim(100 + REST, 0, true, 0);
+        assert_eq!(textures.resting_bytes, 0);
+    }
+
+    /// Unset, the staging pool's switch rests a piece [`REST`], as before.
+    #[test]
+    fn staging_rests_as_before_by_default() {
+        if std::env::var_os("VICTORY_STAGING_REUSE_MS").is_none() {
+            assert_eq!(staging_rest(), REST);
+        }
+        let pool: Pool<u32> = Pool::with_rest(STAGING_KEPT, false, STAGING_REST_SWITCH);
+        assert_eq!(pool.rest(), staging_rest());
     }
 
     #[test]

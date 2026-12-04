@@ -666,6 +666,9 @@ fn tick(ticks: u64, budget: &mut usize) {
     let room = crate::live::ROOM_MB
         .get()
         .map_or(room, |mb| (mb.clamp(0, 12288) as u64) << 20);
+    // `VICTORY_VRAM_GOVERNOR=1`: no more than the budget leaves free, less
+    // when over it.
+    let room = crate::governor::um_room(room);
     let warm_hits = crate::live::WARM
         .get()
         .map_or(WARM, |v| v.clamp(1, 200) as u8);

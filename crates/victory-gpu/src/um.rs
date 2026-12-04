@@ -248,6 +248,12 @@ unsafe impl Sync for Um {}
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
+/// Unified memory's bytes on the card now (pools that start there and
+/// pages page residency moved up), for the VRAM governor.
+pub(crate) fn card_bytes() -> u64 {
+    LIVE_VRAM.load(Ordering::Relaxed)
+}
+
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
@@ -885,6 +891,7 @@ impl Um {
         let Some((_, room)) = self.vram else {
             return false;
         };
+        let room = crate::governor::um_room(room);
         if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
             static LEFT: AtomicU64 = AtomicU64::new(0);
             let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -903,6 +910,7 @@ impl Um {
 
     fn card_memory(&self, bytes: u64) -> Option<(u64, usize)> {
         let (kind, room) = self.vram?;
+        let room = crate::governor::um_room(room);
         if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
             static LEFT: AtomicU64 = AtomicU64::new(0);
             let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
