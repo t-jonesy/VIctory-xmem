@@ -339,6 +339,7 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
+        sweep_lap();
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -347,6 +348,27 @@ fn sweep() {
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
+    crate::resource::let_go_idle();
+}
+
+/// The next look of a lap of the textures' look left half done
+/// (`VICTORY_SWEEP_LAP=1`, [`crate::resource::lap_open`]): a fifth of a
+/// second after the last, so a lap of some 60,000 textures in looks of 4 ms
+/// takes about a second and a half.
+fn sweep_lap() {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !crate::resource::lap_open() {
+        return;
+    }
+    let now = now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 200
+        || LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
     crate::resource::let_go_idle();
 }
 
@@ -4572,6 +4594,10 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if !sweep_drains() {
+            // A lap of the textures' look goes on behind flights too (it
+            // lets go as the sweep does: see `sweep_drains`).
+            sweep_lap();
         }
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
