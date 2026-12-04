@@ -3773,6 +3773,41 @@ fn lease_pool<T>(spare: u64) -> LeasePool<T> {
     if pool_on() { LeasePool::pooled(spare) } else { LeasePool::new() }
 }
 
+/// `VICTORY_HW_RT_TABLE_SPARE_MB` (1 to 4096; unset, [`LEASE_SPARE`], 256 MB
+/// as before): the most upload memory of spare remap tables kept, with or
+/// without `VICTORY_HW_RT_POOL`. Upstream #452 keeps 16 MB
+/// (`REMAP_TABLE_SPARE_BYTES`): a table is about 0.5-1 MB, and the spare is
+/// upload memory (GTT) nobody reads.
+fn table_spare() -> Option<u64> {
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = env_number("VICTORY_HW_RT_TABLE_SPARE_MB", 0, 1..=4096);
+        (mb != 0).then_some(mb << 20)
+    })
+}
+
+/// The pool of remap tables' upload memory ([`HwRtManager::tables`]): as
+/// [`lease_pool`], keeping [`table_spare`] if set.
+fn table_pool<T>() -> LeasePool<T> {
+    match table_spare() {
+        None => lease_pool(LEASE_SPARE),
+        Some(spare) if pool_on() => LeasePool::pooled(spare),
+        Some(spare) => LeasePool::with(spare, LEASE_IDLE_MS, false),
+    }
+}
+
+/// `VICTORY_HW_RT_REMAP_SNAPSHOTS=1` (off by default; upstream #452's name,
+/// on by default there): a TLAS remap whose list ran last with the same
+/// table (the ledger's BLASes unchanged, [`Ledger::version`]) keeps the
+/// piece that run wrote and leaves the indirect arguments as they are,
+/// instead of copying the table into a new piece and writing the arguments
+/// again ([`HwRtManager::write_table`]). Never with `VICTORY_HW_RT_NAMED`,
+/// whose tables each carry a stamp of their own.
+fn remap_snapshots_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_REMAP_SNAPSHOTS"))
+}
+
 /// Pieces of build memory lists hold now ([`Lease`]): their count, their
 /// bytes and the bytes they were asked for, which their sizes (powers of
 /// two) are rounded up from (the report's; what is alive of it at one time
@@ -5372,7 +5407,15 @@ struct RemapRun {
     number: u64,
     piece: Option<TablePiece>,
     refs: Option<Arc<BlasRefs>>,
+    /// The table `piece` holds ([`CachedBlasTable::version`] and `cap`),
+    /// which the remap's arguments name; `None` for one with a stamp
+    /// (`VICTORY_HW_RT_NAMED`), never the same.
+    table: Option<(u64, u32)>,
 }
+
+/// Remap runs that kept their list's last table and arguments
+/// (`VICTORY_HW_RT_REMAP_SNAPSHOTS`), since the start.
+static REMAP_SAME: AtomicU64 = AtomicU64::new(0);
 
 /// [`RemapRun`] of one remap in a list, which the list holds
 /// ([`HostList::hold`], at translation: the step may not, the list's steps
@@ -5930,6 +5973,7 @@ fn pool_line(mgr: &HwRtManager) {
     let cumulative: Vec<u64> = [lease[2], lease[3], lease[4], lease[5], inputs[2], inputs[3], inputs[5]]
         .into_iter()
         .chain([tables[2], tables[3], tables[5], b[0], blocks_in_play, b[2], b[3], b[4], stage[0], ibs])
+        .chain([REMAP_SAME.load(Ordering::Relaxed)])
         .collect();
     let (secs, before) = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -5953,7 +5997,8 @@ fn pool_line(mgr: &HwRtManager) {
          most {} MB, taken now {} MB; blocks of structures: taken spare {}, made in play {}, made ahead {}, \
          given back to the spare {}, let go {}; spare {} ({} MB), kept ready {} of at most {}; decoded \
          geometry past a list's chunk {} ({} MB in all); decoded meshlet indices given an upload buffer of \
-         their own {}; bytes the pools hold {} MB",
+         their own {}; bytes the pools hold {} MB; remap tables kept from their list's last run (the same \
+         table; VICTORY_HW_RT_REMAP_SNAPSHOTS {}) {}",
         if pool_on() { "on" } else { "off" },
         c(0),
         c(1),
@@ -5990,6 +6035,8 @@ fn pool_line(mgr: &HwRtManager) {
         stage[1] >> 20,
         c(16),
         held >> 20,
+        if remap_snapshots_on() { "on" } else { "off" },
+        c(17),
     );
 }
 
@@ -7022,7 +7069,7 @@ impl HwRtManager {
             tlas_floor,
             remap_sig,
             zero_table,
-            tables: Mutex::new(lease_pool(LEASE_SPARE)),
+            tables: Mutex::new(table_pool()),
             registry: RwLock::new(HashMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
@@ -8504,6 +8551,26 @@ impl HwRtManager {
             }
         }
         let cap = cached.cap;
+        // `VICTORY_HW_RT_REMAP_SNAPSHOTS` (upstream #452's arguments skip):
+        // the list's last run wrote this very table (same version, same
+        // size, no stamp), its piece is kept in `cell` and the arguments
+        // name it. Nothing is written: no new piece, no copy, and no
+        // rewrite of arguments an earlier run in flight may read.
+        let table = stamp.is_none().then_some((cached.version, cap));
+        if table.is_some() && remap_snapshots_on() {
+            let mut run = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+            if run.piece.is_some() && run.table == table {
+                debug_assert!(match (&run.refs, &cached.refs) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (a, b) => a.is_none() && b.is_none(),
+                });
+                let refs = cached.refs.clone();
+                drop(cached);
+                run.number = crate::host::submissions().0;
+                REMAP_SAME.fetch_add(1, Ordering::Relaxed);
+                return refs;
+            }
+        }
         // (With marks, the slots' indices and the stamp follow the slots.)
         let bytes = u64::from(cap) * if stamp.is_some() { 20 } else { 16 } + if stamp.is_some() { 4 } else { 0 };
         let Some(piece) = self.table_piece(bytes) else {
@@ -8539,6 +8606,7 @@ impl HwRtManager {
             REMAP_REWRITTEN.fetch_add(1, Ordering::Relaxed);
         }
         run.number = number;
+        run.table = table;
         if let Some(old) = run.piece.replace(piece) {
             retire(old);
         }
