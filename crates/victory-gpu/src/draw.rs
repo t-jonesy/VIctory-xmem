@@ -4365,10 +4365,18 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) {
             Kind::Builder
         } else if p.stages.iter().any(|s| {
-            s.translated()
-                .host
-                .root_srvs
-                .contains(&victory_shader::emit::SLOT_MEMORY)
+            let t = s.translated();
+            // A walker is a program that runs the node test: with card reads
+            // it may bind no directory, and a program that is not one may bind
+            // it (the shadow masks). `VICTORY_RT_STAMPS_WALKS=memory`: as
+            // before, any program that binds the directory.
+            if walks_by_memory() {
+                t.host
+                    .root_srvs
+                    .contains(&victory_shader::emit::SLOT_MEMORY)
+            } else {
+                t.walks
+            }
         }) {
             Kind::Walks
         } else {
@@ -6508,4 +6516,13 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// Diagnostics: `VICTORY_RT_STAMPS_WALKS=memory` counts as walks the
+/// dispatches that bind the directory of title memory (`SLOT_MEMORY`), as
+/// before; unset, those that run the node test (`Translated::walks`).
+#[cfg(feature = "diagnostics")]
+fn walks_by_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS_WALKS").is_some_and(|v| v == "memory"))
 }
