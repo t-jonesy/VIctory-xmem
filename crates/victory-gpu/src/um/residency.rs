@@ -3,6 +3,8 @@ use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+mod brake;
+
 const TICK: Duration = Duration::from_millis(200);
 const COLD: u8 = 150;
 const NEVER: u64 = 600;
@@ -225,6 +227,11 @@ struct Paged {
     views: Box<[AtomicU32]>,
     /// For the log alone: `ORIGIN` and `HEATED_UP`.
     note: Box<[AtomicU8]>,
+    /// `VICTORY_RESIDENCY_BRAKE=1` alone (empty otherwise): each page's
+    /// cool-down word and each run's (`brake::Knobs::region` pages), read and
+    /// written by the page residency thread alone.
+    cool: Box<[AtomicU32]>,
+    run_cool: Box<[AtomicU32]>,
 }
 
 impl Paged {
@@ -300,6 +307,12 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
         promoted: (0..pages).map(|_| AtomicU64::new(0)).collect(),
         views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
         note: bytes_of(pages),
+        cool: words_of(brake::knobs().map_or(0, |_| pages)),
+        run_cool: words_of(
+            brake::knobs()
+                .filter(|k| k.region != 0)
+                .map_or(0, |k| pages.div_ceil(k.region)),
+        ),
     });
     if card {
         UP_FROM[OPENED as usize].fetch_add(pages as u64, Ordering::Relaxed);
@@ -318,6 +331,10 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
             ACTIVE.store(false, Ordering::Release);
         }
     }
+}
+
+fn words_of(n: usize) -> Box<[AtomicU32]> {
+    (0..n).map(|_| AtomicU32::new(0)).collect()
 }
 
 pub(super) fn closed(id: usize) -> Option<u64> {
@@ -585,14 +602,83 @@ fn govern() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     let mut ticks = 0u64;
     let mut budget = most();
+    let mut brake = brake::knobs().map(|k| {
+        tracing::info!("page residency brake on (VICTORY_RESIDENCY_BRAKE=1): {k:?}");
+        brake::State::new(k, wave())
+    });
+    let tick_ms = TICK.as_millis() as u64;
     loop {
         std::thread::sleep(TICK);
         ticks += 1;
-        tick(ticks, &mut budget);
+        // `residency_brake=0|1` in a `VICTORY_LIVE` file turns a brake that
+        // `VICTORY_RESIDENCY_BRAKE=1` made off and on again (A/B in one
+        // scene); without that switch the pages keep no history to brake by.
+        let on = crate::live::RESIDENCY_BRAKE.on(|| true);
+        tick(ticks, &mut budget, brake.as_mut().filter(|_| on));
+        if let Some(line) = brake.as_mut().filter(|_| on).and_then(|b| {
+            b.line(
+                crate::host::now_ms(),
+                tick_ms,
+                wave(),
+                COUNTS[FREE_MB].load(Ordering::Relaxed),
+            )
+        }) {
+            tracing::info!("{line}");
+        }
     }
 }
 
-fn tick(ticks: u64, budget: &mut usize) {
+/// Why a page that would go up does not, with the brake on.
+fn braked(k: &brake::Knobs, paged: &Paged, index: usize, now_ms: u64) -> Option<brake::Blocked> {
+    let page = paged.cool.get(index)?.load(Ordering::Relaxed);
+    let run = (k.region != 0)
+        .then(|| paged.run_cool.get(index / k.region))
+        .flatten()
+        .map(|w| w.load(Ordering::Relaxed));
+    k.blocked(page, run, now_ms)
+}
+
+/// A page a touch brought down `elapsed` ms after it went up: with the brake
+/// on and within its window, a bounce, which cools the page and its run.
+fn bounced(
+    brake: Option<&mut brake::State>,
+    id: usize,
+    paged: &Arc<Paged>,
+    index: usize,
+    elapsed: Option<u64>,
+    now_ms: u64,
+) {
+    let Some(b) = brake else {
+        return;
+    };
+    let k = b.k;
+    if elapsed.is_none_or(|ms| ms > k.bounce_ms) {
+        return;
+    }
+    if let Some(word) = paged.cool.get(index) {
+        word.store(
+            k.bounced(word.load(Ordering::Relaxed), now_ms, k.cool_max_ms),
+            Ordering::Relaxed,
+        );
+    }
+    if let Some(word) = (k.region != 0)
+        .then(|| paged.run_cool.get(index / k.region))
+        .flatten()
+    {
+        word.store(
+            k.bounced(word.load(Ordering::Relaxed), now_ms, k.region_max_ms),
+            Ordering::Relaxed,
+        );
+    }
+    b.bounce(id, Arc::as_ptr(paged) as usize);
+}
+
+fn tick(ticks: u64, budget: &mut usize, mut brake: Option<&mut brake::State>) {
+    let tick_ms = TICK.as_millis() as u64;
+    let now_ms = crate::host::now_ms() + 1;
+    if let Some(b) = brake.as_deref_mut() {
+        b.decay(tick_ms);
+    }
     let pools: Vec<(usize, Arc<Paged>)> = POOLS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -685,11 +771,27 @@ fn tick(ticks: u64, budget: &mut usize) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let pass = ticks.is_multiple_of(wave());
-    let want_seen = pass && !pressed && moves() && seen_moves();
+    // With the brake, promotions (and the cold pages that go down to make
+    // room for them) have a pass of their own, at its interval; pages the
+    // processor touched and pages that go down for room keep the base wave.
+    let base = ticks.is_multiple_of(wave());
+    let promote = brake
+        .as_deref()
+        .map_or(base, |b| b.due(ticks, wave()));
+    let pass = base || promote;
+    let want_seen = promote && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
+    let mut blocked = [0u64; 3];
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
+        // The brake, at a promotion pass: whether the pool is held to probes
+        // (its hottest pages, `brake::Knobs::probe` a pass).
+        let key = Arc::as_ptr(paged) as usize;
+        let brake_here = brake
+            .as_deref_mut()
+            .filter(|_| promote)
+            .map(|b| (b.k, b.refresh(*id, key)));
+        let mut probes: Vec<Move> = Vec::new();
         let settled = BUSY_TICKS
             .load(Ordering::Relaxed)
             .saturating_sub(paged.opened)
@@ -723,6 +825,9 @@ fn tick(ticks: u64, budget: &mut usize) {
                     && seen.len() < *budget
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
+                    && brake_here.is_none_or(|(k, excluded)| {
+                        !excluded && braked(k, paged, index, now_ms).is_none()
+                    })
                     && seen_untouched(paged, index)
                 {
                     seen.push(Move {
@@ -776,17 +881,44 @@ fn tick(ticks: u64, budget: &mut usize) {
                     continue;
                 }
             }
-            up.push(Move {
+            let m = Move {
                 id: *id,
                 index,
                 weight: hits,
-            });
+            };
+            if let Some((k, excluded)) = brake_here {
+                match braked(k, paged, index, now_ms) {
+                    Some(brake::Blocked::Page) => blocked[0] += 1,
+                    Some(brake::Blocked::Run) => blocked[1] += 1,
+                    None if excluded => probes.push(m),
+                    None => up.push(m),
+                }
+                continue;
+            }
+            up.push(m);
         }
+        if let Some((k, _)) = brake_here.filter(|_| !probes.is_empty()) {
+            probes.sort_unstable_by_key(|m| std::cmp::Reverse(m.weight));
+            blocked[2] += probes.len().saturating_sub(k.probe) as u64;
+            probes.truncate(k.probe);
+            if let Some(b) = brake.as_deref_mut() {
+                b.w.probes += probes.len() as u64;
+            }
+            up.append(&mut probes);
+        }
+    }
+    if let Some(b) = brake.as_deref_mut().filter(|_| promote) {
+        b.w.blocked_page += blocked[0];
+        b.w.blocked_run += blocked[1];
+        b.w.blocked_pool += blocked[2];
+        b.last_blocked = blocked;
     }
     if !pass {
         return;
     }
     let mut remaining = *budget;
+    // The brake's caps on a pass (none without it).
+    let caps = brake.as_deref().map(|b| (b.k.up, b.k.down, b.k.room));
     let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize)> = Vec::new();
     let mut planned =
         |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
@@ -797,13 +929,20 @@ fn tick(ticks: u64, budget: &mut usize) {
             pages as u64
         };
     let mut freed = 0;
+    let mut deferred = 0;
     if !reached.is_empty() {
         let mut all = usize::MAX;
-        freed += planned(reached, DOWN_MOST, false, DOWN_TOUCHED, &mut all) * K64 as u64;
+        let touched = reached.len();
+        let most = caps.map_or(DOWN_MOST, |(_, down, _)| down);
+        let pages = planned(reached, most, false, DOWN_TOUCHED, &mut all);
+        deferred = touched as u64 - pages.min(touched as u64);
+        freed += pages * K64 as u64;
     }
     if pressed && moves() {
         let need = LOW.saturating_sub(free).max(live.saturating_sub(room));
-        let most = (need.div_ceil(K64 as u64) as usize).max(RUN);
+        let most = (need.div_ceil(K64 as u64) as usize)
+            .max(RUN)
+            .min(caps.map_or(usize::MAX, |(_, _, room)| room));
         cold.append(&mut on_card);
         freed += planned(
             std::mem::take(&mut cold),
@@ -814,13 +953,14 @@ fn tick(ticks: u64, budget: &mut usize) {
         ) * K64 as u64;
     }
     count(WAITING, up.len() as u64);
-    if !pressed && moves() {
+    if !pressed && moves() && promote {
+        let cap = caps.map_or(usize::MAX, |(up, _, _)| up);
         let live = LIVE_VRAM.load(Ordering::Relaxed);
         let space = room
             .saturating_sub(live)
             .min((free + freed).saturating_sub(RESERVE));
         let mut most = (space / K64 as u64) as usize;
-        let lacking = up.len().min(remaining).saturating_sub(most);
+        let lacking = up.len().min(remaining).min(cap).saturating_sub(most);
         if lacking != 0 {
             most += planned(
                 std::mem::take(&mut cold),
@@ -830,6 +970,7 @@ fn tick(ticks: u64, budget: &mut usize) {
                 &mut remaining,
             ) as usize;
         }
+        let most = most.min(cap);
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
         let warm = planned(up, most, true, UP, &mut remaining) as usize;
         let left = most.saturating_sub(warm);
@@ -837,11 +978,30 @@ fn tick(ticks: u64, budget: &mut usize) {
             planned(seen, left, true, UP_SEEN, &mut remaining);
         }
     }
+    // The pass's runs in order (down for a touch, for room, cold, then up),
+    // in batches: one without the brake, else of `brake::Knobs::batch` pages,
+    // each placed and kicked on its own with a gap after it, so no
+    // submission of the title's validates more than a batch.
+    let flat: Vec<((usize, bool, usize), usize, usize)> = plan
+        .into_iter()
+        .flat_map(|(runs, card, what)| {
+            runs.into_iter()
+                .map(move |(id, first, n)| ((id, card, what), first, n))
+        })
+        .collect();
+    let batches = brake::batches(&flat, brake.as_deref().map_or(0, |b| b.k.batch));
+    let gap = brake
+        .as_deref()
+        .map_or(Duration::ZERO, |b| Duration::from_millis(b.k.gap_ms));
     let started = Instant::now();
     let moving_before = COUNTS[MOVE_MICROS].load(Ordering::Relaxed);
     let quick_before = COUNTS[QUICK_RETURN].load(Ordering::Relaxed);
-    for (runs, card, _) in &plan {
-        for &(id, first, n) in runs {
+    let mut moved = 0u64;
+    let (mut kicks, mut largest) = (0u64, 0u64);
+    let mut by_what = [0u64; 4];
+    let last = batches.len().saturating_sub(1);
+    for (b, batch) in batches.into_iter().enumerate() {
+        for &((id, card, _), first, n) in &batch {
             let Some(paged) = by_id(id) else {
                 continue;
             };
@@ -862,20 +1022,25 @@ fn tick(ticks: u64, budget: &mut usize) {
                 }
             }
         }
-    }
-    let mut moved = 0u64;
-    let pass_ms = crate::host::now_ms() + 1;
-    let moving = lazy::moving();
-    for (runs, card, what) in plan {
-        for (id, first, n) in runs {
+        let mut here = 0u64;
+        let pass_ms = crate::host::now_ms() + 1;
+        let moving = lazy::moving();
+        for ((id, card, what), first, n) in batch {
             let Some(paged) = by_id(id) else {
                 continue;
             };
             if !place(paged, first, n, card, true) {
                 continue;
             }
-            moved += n as u64;
+            here += n as u64;
             count(what, n as u64);
+            if let Some(slot) = by_what.get_mut(what) {
+                *slot += n as u64;
+            }
+            let key = Arc::as_ptr(paged) as usize;
+            if let Some(b) = brake.as_deref_mut().filter(|_| card) {
+                b.up(id, key, n as u64);
+            }
             for index in first..first + n {
                 if card {
                     paged.promoted[index].store(pass_ms, Ordering::Relaxed);
@@ -886,9 +1051,10 @@ fn tick(ticks: u64, budget: &mut usize) {
                     paged.note[index].store(origin, Ordering::Relaxed);
                     UP_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
                 } else {
-                    returned(paged, index, pass_ms, what == DOWN_TOUCHED);
+                    let elapsed = returned(paged, index, pass_ms, what == DOWN_TOUCHED);
                     if what == DOWN_TOUCHED {
                         strike(paged, index);
+                        bounced(brake.as_deref_mut(), id, paged, index, elapsed, pass_ms);
                     }
                 }
             }
@@ -897,22 +1063,46 @@ fn tick(ticks: u64, budget: &mut usize) {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
                     if touched_by_processor(paged, index) && place(paged, index, 1, false, true) {
                         count(DOWN_TOUCHED, 1);
-                        returned(paged, index, pass_ms, true);
+                        by_what[DOWN_TOUCHED] += 1;
+                        here += 1;
+                        let elapsed = returned(paged, index, pass_ms, true);
                         strike(paged, index);
+                        bounced(brake.as_deref_mut(), id, paged, index, elapsed, pass_ms);
                     }
                 }
             }
         }
+        // Every placement of the batch is told and every view it retired is
+        // marked: the guard goes before the kick. The kick is where the
+        // kernel moves the pages (and waits up to a second for that): under
+        // the guard, every title thread that touched a page for the first
+        // time meanwhile (`lazy::materialize`), any page, waited for the
+        // whole move. Now only a thread that touches a page being moved
+        // waits, in the kernel.
+        drop(moving);
+        if here != 0 {
+            kick();
+            kicks += 1;
+        }
+        moved += here;
+        largest = largest.max(here);
+        if b != last && !gap.is_zero() {
+            std::thread::sleep(gap);
+        }
     }
-    // Every placement of the pass is told and every view it retired is
-    // marked: the guard goes before the kick. The kick is where the kernel
-    // moves the pages (and waits up to a second for that): under the guard,
-    // every title thread that touched a page for the first time meanwhile
-    // (`lazy::materialize`), any page, waited for the whole move. Now only
-    // a thread that touches a page being moved waits, in the kernel.
-    drop(moving);
-    if moved != 0 {
-        kick();
+    if let Some(b) = brake {
+        b.w.passes += 1;
+        b.w.kicks += kicks;
+        b.w.batches += kicks;
+        b.w.largest_batch = b.w.largest_batch.max(largest);
+        b.w.largest_pass = b.w.largest_pass.max(moved);
+        b.w.down_touched += by_what[DOWN_TOUCHED];
+        b.w.down_cold += by_what[DOWN_COLD];
+        b.w.down_room += by_what[DOWN_ROOM];
+        b.w.deferred += deferred;
+        if promote {
+            b.promoted(ticks, wave(), tick_ms, free >> 20);
+        }
     }
     let pass_us = started.elapsed().as_micros() as u64;
     COUNTS[PASS_MICROS].store(pass_us, Ordering::Relaxed);
@@ -933,15 +1123,19 @@ fn tick(ticks: u64, budget: &mut usize) {
     }
 }
 
-fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
+/// A page that went down: how long after its promotion, if a touch brought
+/// it down and it had been promoted.
+fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) -> Option<u64> {
     let at = paged.promoted[index].swap(0, Ordering::Relaxed);
-    if touched && at != 0 && now_ms - at <= QUICK_MS {
+    let elapsed = (touched && at != 0).then(|| now_ms.saturating_sub(at));
+    if elapsed.is_some_and(|ms| ms <= QUICK_MS) {
         count(QUICK_RETURN, 1);
     }
     if touched {
         let origin = paged.note[index].load(Ordering::Relaxed) & ORIGIN;
         BACK_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
     }
+    elapsed
 }
 
 #[cfg(test)]

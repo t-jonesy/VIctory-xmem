@@ -68,6 +68,7 @@ knobs! {
     PAGE_PASS_MS "page_pass_ms",
     PAGE_MOVE_MB "page_move_mb",
     PAGE_ADAPTIVE "page_adaptive",
+    RESIDENCY_BRAKE "residency_brake",
     ROOM_MB "room_mb",
     WARM "warm",
     POOL_MOVE "pool_move",
