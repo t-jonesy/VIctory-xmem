@@ -252,6 +252,14 @@ pub(crate) struct OwnedBuild {
     pub num_descs: u32,
     pub instance_descs_va: u64,
     pub geometries: Vec<OwnedGeometry>,
+    /// The bytes the title's memory holds at `dest_va` after the call are
+    /// this request's structure (its header is the one its builder wrote,
+    /// or a rehydrate's packed one in place): what
+    /// `VICTORY_HW_RT_REUSE` reads there is judged. Not so for a request
+    /// the lean builder kept from the title's builder
+    /// (`crate::builder_lean::wrote`), nor for a rehydrate from another
+    /// address while it does.
+    pub header_ours: bool,
 }
 
 /// A tapped call as recorded in the title's list ([`execute_op`] runs it
@@ -269,7 +277,7 @@ enum Op {
     /// the title's `COMPACT` copy of a BLAS whose source, as its calls left
     /// it, allows compaction and no update: compacted later at a card point
     /// ([`interlude`]).
-    Copy { dest_va: u64, src_va: u64, dest: Arc<HostAs>, src: Arc<HostAs>, compact: bool },
+    Copy { dest_va: u64, src_va: u64, dest: Arc<HostAs>, src: Arc<HostAs>, compact: bool, header_ours: bool },
 }
 
 /// A build request with what the tap fixed for it.
@@ -438,6 +446,88 @@ fn read_title(addr: u64, len: u64) -> Option<Vec<u8>> {
     }
     let mut bytes = vec![0u8; usize::try_from(len).ok()?];
     crate::host::read_into(addr as *const u8, &mut bytes).then_some(bytes)
+}
+
+/// `VICTORY_HW_RT_DECODE_CHECK=1` (diagnostics, off by default): what the
+/// processor decodes of title memory at translation (meshlet indices,
+/// quant24 vertices, an unaligned transform), which may be before the
+/// title has written it (thin lists translate while the title records; the
+/// copies the card reads are refreshed only at submission), is read again
+/// at the list's submission and compared ([`DECODE_CHECK`]). (Review
+/// 2026-12-03, hwrt-review-host.md.)
+fn decode_check_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_HW_RT_DECODE_CHECK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("hwrt: title bytes decoded at translation are read again at submission (VICTORY_HW_RT_DECODE_CHECK)");
+        }
+        on
+    })
+}
+
+/// [`decode_check_on`]: 0 decodings checked at a submission, 1 whose bytes
+/// had changed since translation (the build got what was there before), 2
+/// unreadable then; by kind (0 meshlet indices, 1 quant24 vertices, 2
+/// transforms) at 3 + 2 * kind: checked, changed.
+static DECODE_CHECK: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// A hash of title memory `ranges` (address, bytes), `None` if a page of
+/// them is not there.
+fn title_hash(ranges: &[(u64, u64)]) -> Option<u64> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(at, len) in ranges {
+        for b in read_title(at, len)? {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h = (h ^ len).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(h)
+}
+
+/// The title memory a meshlet index decoding reads first: the header and
+/// the packed triangles (not the vertex indices they name, which lie
+/// past them). At most 1 MiB of triangles.
+fn meshlet_ranges(ib_va: u64, icount: u32) -> Vec<(u64, u64)> {
+    let ib = ib_va & !3;
+    let Some(head) = read_title(ib, 8) else { return vec![(ib, 8)] };
+    let packed_off = u64::from(((word_at(&head, 0) << 4) & 0x1F_FFF0) | 12);
+    vec![(ib, 8), (ib + packed_off, (u64::from(icount / 3) * 4).min(1 << 20))]
+}
+
+/// [`decode_check_on`]: `ranges` of title memory (`kind`, [`DECODE_CHECK`])
+/// were decoded at this translation: hashed now and again by a step of
+/// `list` at its submission.
+fn decode_check(list: &HostList, kind: usize, ranges: Vec<(u64, u64)>) {
+    if !decode_check_on() || ranges.is_empty() {
+        return;
+    }
+    let Some(then) = title_hash(&ranges) else { return };
+    let (from, len) = ranges.iter().fold((u64::MAX, 0u64), |(lo, hi), &(at, n)| (lo.min(at), hi.max(at + n)));
+    list.defer_host_read(from as usize, (len - from) as usize, move || {
+        DECODE_CHECK[0].fetch_add(1, Ordering::Relaxed);
+        DECODE_CHECK[3 + 2 * kind].fetch_add(1, Ordering::Relaxed);
+        match title_hash(&ranges) {
+            Some(now) if now == then => {}
+            Some(_) => {
+                DECODE_CHECK[1].fetch_add(1, Ordering::Relaxed);
+                DECODE_CHECK[4 + 2 * kind].fetch_add(1, Ordering::Relaxed);
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        kind,
+                        at = format_args!("{from:#x}"),
+                        bytes = len - from,
+                        "hwrt: title bytes a BLAS was decoded from at translation changed before its submission \
+                         (the build has the old ones; VICTORY_HW_RT_DECODE_CHECK)"
+                    );
+                }
+            }
+            None => {
+                DECODE_CHECK[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
 }
 
 /// The little-endian `u32` at byte `at` of `bytes` (in range).
@@ -4713,8 +4803,12 @@ fn reuse_on() -> bool {
 /// dropped as they landed (a later write's header landed first); 11 older
 /// ones found that no longer stood (nothing dropped), 12 writes over their
 /// own copy's source (not judged); 13 us in the step, 14 its longest (us),
-/// 15 copies asked of a source dropped here (a failure).
-static REUSE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// 15 copies asked of a source dropped here (a failure); 16 writes not
+/// judged as the title's builder did not write their header (the lean
+/// builder kept it from them: what is there is an older structure's); 17
+/// rehydrates from another address than their own (with the lean builder,
+/// not judged either).
+static REUSE: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
 /// The header of one BLAS write, copied back by its list: `wrote` is set
 /// by the list's step ([`HwRtManager::heads_step`]) when the write stands
@@ -4905,11 +4999,13 @@ pub(crate) fn reuse_step() {
 }
 
 /// The report's line of [`REUSE`].
-fn reuse_line(r: &[u64; 16], spans: usize, waiting: usize, first_missing: Option<u64>) -> String {
+fn reuse_line(r: &[u64; 18], spans: usize, waiting: usize, first_missing: Option<u64>) -> String {
     format!(
         "hardware RT title bytes written again (VICTORY_HW_RT_REUSE; since the start): headers asked for after a \
          write {} (no copy of title memory there {}, no slot {}), landed {} (of a write no longer at its address {}, \
-         no structure's header {}), extents known {} (noted now {spans}, waiting for a card point {waiting}). \
+         no structure's header {}), extents known {} (noted now {spans}, waiting for a card point {waiting}); \
+         writes not judged as the title's builder did not write their header (lean builder) {}, rehydrates from \
+         another address {}. \
          Structures the title wrote another over, dropped: {} ({} MB of host structures), of them as their own \
          header landed {}; older ones no longer standing {}; writes over their own source (not judged) {}. CHECK \
          (must be 0): copies asked of a source dropped here {}, updates asked of one dropped here (built in full) \
@@ -4922,6 +5018,8 @@ fn reuse_line(r: &[u64; 16], spans: usize, waiting: usize, first_missing: Option
         r[4],
         r[5],
         r[6],
+        r[16],
+        r[17],
         r[7],
         r[8] >> 20,
         r[10],
@@ -5387,7 +5485,22 @@ struct DecodedIb {
     icount: u32,
     /// The largest index in it ([`MeshletIb::max_index`]).
     max_index: u32,
+    /// The title's first 8 bytes there when decoded (meshlet count and
+    /// packing): another mesh's indices at the same address, the title's
+    /// memory handed out again with no free, have others (0: not read).
+    head: u64,
+    /// When a build last took it ([`now_ms`]): one no build took for
+    /// [`DECODED_IB_IDLE_MS`] goes.
+    used: AtomicU64,
 }
+
+/// How long a decoded meshlet index buffer no build takes is kept (ms): a
+/// skinned BLAS is built again every frame from it.
+const DECODED_IB_IDLE_MS: u64 = 30_000;
+
+/// Decoded meshlet index buffers: 0 found with another header than when
+/// decoded (decoded again), 1 let go for being idle, 2 bytes alive.
+static DECODED_IB: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for DecodedIb {}
@@ -5396,6 +5509,7 @@ unsafe impl Sync for DecodedIb {}
 
 impl Drop for DecodedIb {
     fn drop(&mut self) {
+        DECODED_IB[2].fetch_sub(u64::from(self.icount) * 2, Ordering::Relaxed);
         retire_resource(self.buffer.clone());
     }
 }
@@ -5901,12 +6015,42 @@ pub(crate) fn report_line(frames: f64) {
         map.values()
             .fold((0u32, 0u32), |(b, t), e| if e.host.kind == AsKind::Blas { (b + 1, t) } else { (b, t + 1) })
     };
+    // Decoded meshlet index buffers no build took for a while go (the
+    // title hands their memory out again with no free: they stayed for
+    // good). Lists and kept inputs that name one hold its buffer.
+    let ibs = {
+        let now = now_ms();
+        let mut map = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|_, e| now.saturating_sub(e.used.load(Ordering::Relaxed)) < DECODED_IB_IDLE_MS);
+        DECODED_IB[1].fetch_add((before - map.len()) as u64, Ordering::Relaxed);
+        map.len()
+    };
+    let d = |i: usize| DECODED_IB[i].load(Ordering::Relaxed);
+    if decode_check_on() {
+        let c = |i: usize| DECODE_CHECK[i].load(Ordering::Relaxed);
+        tracing::info!(
+            "hardware RT title bytes decoded at translation, read again at submission (VICTORY_HW_RT_DECODE_CHECK; \
+             since the start): checked {}, changed meanwhile {} (the build has the old ones: a wrong BLAS), \
+             unreadable then {}; meshlet indices {} / {} changed, quant24 vertices {} / {}, transforms {} / {}",
+            c(0),
+            c(1),
+            c(2),
+            c(3),
+            c(4),
+            c(5),
+            c(6),
+            c(7),
+            c(8),
+        );
+    }
     let s = |i: usize| STATS[i].load(Ordering::Relaxed);
     tracing::info!(
         "hardware RT: BLAS live {blas} (built {}, refit {}, update built again {}, rehydrated {}), TLAS live {tlas} \
          (builds {}), TLAS asked {} found / {} bound before the title built it (empty TLAS, as on the console), \
          copies {}, dropped with title memory {}, quant24 VB {} / meshlet IB {} decoded ({} MB), BLAS prep {} ms, \
-         TLAS prep {} ms, memory {} MB",
+         TLAS prep {} ms, memory {} MB; meshlet IBs kept decoded {ibs} ({} MB of indices), found with another \
+         header than decoded {}, let go idle {}",
         s(0),
         s(1),
         s(10),
@@ -5922,6 +6066,9 @@ pub(crate) fn report_line(frames: f64) {
         s(12) / 1000,
         s(13) / 1000,
         s(14) >> 20,
+        d(2) >> 20,
+        d(0),
+        d(1),
     );
     let m = |i: usize| MADE[i].load(Ordering::Relaxed);
     tracing::info!(
@@ -6516,7 +6663,7 @@ pub(crate) fn report_line(frames: f64) {
             (book.spans.len(), (missing != 0).then(|| book.dropped.get(&first).copied().unwrap_or(0)))
         };
         let waiting = mgr.heads.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let r: [u64; 16] = std::array::from_fn(|i| REUSE[i].load(Ordering::Relaxed));
+        let r: [u64; 18] = std::array::from_fn(|i| REUSE[i].load(Ordering::Relaxed));
         tracing::info!("{}", reuse_line(&r, spans, waiting, was_dropped));
     }
     let line = format!(
@@ -7600,8 +7747,15 @@ impl HwRtManager {
         }
         let Some(l) = list4(list) else { return Vec::new() };
         let mut tickets = Vec::with_capacity(writes.len());
-        // SAFETY: an open list (the copies wait for the builder's writes).
-        unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+        // The copies wait for the builder's writes. Not a UAV barrier: in
+        // vkd3d-proton that one's second scope is shader and structure-build
+        // stages only, not copies, so the header copy could read what was
+        // there before the builder's stores (a stale header: a wrong extent,
+        // which can drop a live structure). An aliasing barrier of no
+        // resources is a full barrier there (all commands, memory read and
+        // write). (Review 2026-12-03, hwrt-review-host.md.)
+        // SAFETY: an open list.
+        unsafe { l.ResourceBarrier(&[full_barrier()]) };
         for &(va, serial, src) in writes {
             REUSE[0].fetch_add(1, Ordering::Relaxed);
             let Some(shadow) = crate::shadow::find(va, 8) else {
@@ -8423,12 +8577,25 @@ impl HwRtManager {
         flip_winding: bool,
     ) -> Result<(u64, u32, u32, ID3D12Resource), &'static str> {
         let key = (ib_va & !3, icount, flip_winding);
+        // (The header as it is now, read where reading changes nothing: a
+        // cached decoding of another mesh's indices the title has put at
+        // the same address since is not taken. Review 2026-12-03,
+        // hwrt-review-host.md.)
+        let head = match peek_title(key.0) {
+            Peek::Value(v) => Some(v),
+            _ => None,
+        };
         if let Some(entry) = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            list.keep(&entry.buffer);
-            return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone()));
+            if head.is_none_or(|h| entry.head == 0 || h == entry.head) {
+                entry.used.store(now_ms(), Ordering::Relaxed);
+                list.keep(&entry.buffer);
+                return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone()));
+            }
+            DECODED_IB[0].fetch_add(1, Ordering::Relaxed);
         }
         let mut bytes = Vec::new();
         let decoded = decode_title_meshlet_ib(ib_va, icount, flip_winding, &mut bytes)?;
+        decode_check(list, 0, meshlet_ranges(ib_va, icount));
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let width = (bytes.len() as u64).max(256).next_multiple_of(256);
         const NO_MEMORY: &str = "meshlet indices: no upload memory for them";
@@ -8443,7 +8610,15 @@ impl HwRtManager {
             buffer.GetGPUVirtualAddress()
         };
         DECODED_IB_MADE.fetch_add(1, Ordering::Relaxed);
-        let entry = Arc::new(DecodedIb { buffer, gpu_va, icount: decoded.icount, max_index: decoded.max_index });
+        let entry = Arc::new(DecodedIb {
+            buffer,
+            gpu_va,
+            icount: decoded.icount,
+            max_index: decoded.max_index,
+            head: head.unwrap_or(0),
+            used: AtomicU64::new(now_ms()),
+        });
+        DECODED_IB[2].fetch_add(u64::from(entry.icount) * 2, Ordering::Relaxed);
         list.keep(&entry.buffer);
         let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone());
         self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
@@ -8969,11 +9144,22 @@ impl HwRtManager {
         if !events.is_empty() {
             // (`VICTORY_HW_RT_REUSE`: the header of each structure written,
             // as the title's builder left it here.)
+            // (Not those whose header the title's builder did not write:
+            // what is there is an older structure's, whose bytes could
+            // reach live ones. Review 2026-12-03, hwrt-review-host.md.)
+            let not_ours: Vec<u64> = builds.iter().filter(|p| !p.req.header_ours).map(|p| p.req.dest_va).collect();
             let writes: Vec<(u64, u64, u64)> = events
                 .iter()
                 .filter_map(|e| match e {
                     Event::Set { va, placed } if placed.blas => Some((*va, placed.serial, 0)),
                     _ => None,
+                })
+                .filter(|&(va, ..)| {
+                    let ours = !not_ours.contains(&va);
+                    if !ours && reuse_on() {
+                        REUSE[16].fetch_add(1, Ordering::Relaxed);
+                    }
+                    ours
                 })
                 .collect();
             let heads = self.head_tickets(list, &writes);
@@ -9096,6 +9282,7 @@ impl HwRtManager {
             } else {
                 // A rehydrated one is built once: into the batch's upload.
                 let d = decode_title_meshlet_ib(index_buffer, index_count, flip_winding, stage)?;
+                decode_check(list, 0, meshlet_ranges(index_buffer, index_count));
                 STATS[9].fetch_add(1, Ordering::Relaxed);
                 STATS[15].fetch_add(u64::from(d.icount) * 2, Ordering::Relaxed);
                 staged |= 2;
@@ -9200,6 +9387,11 @@ impl HwRtManager {
                 }
                 None => decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)?.0,
             };
+            if vertex_buffer >= 0x20 {
+                let stride = actual_stride.max(8);
+                let bytes = (u64::from(given_vc.saturating_sub(1)) * stride + 8).min(WIDEN_READ_MAX);
+                decode_check(list, 1, vec![(vertex_buffer - 0x20, 0x20), (vertex_buffer, bytes)]);
+            }
             STATS[15].fetch_add(u64::from(given_vc) * 12, Ordering::Relaxed);
             STATS[8].fetch_add(1, Ordering::Relaxed);
             staged |= 1;
@@ -9298,6 +9490,7 @@ impl HwRtManager {
                 staged |= STAGED_IN_PLACE;
                 tx
             } else if let Some(matrix) = read_title(transform3x4, 48) {
+                decode_check(list, 2, vec![(transform3x4, 48)]);
                 let tx_off = align_stage(stage);
                 stage.extend_from_slice(&matrix);
                 staged |= 4;
@@ -9480,6 +9673,13 @@ impl HwRtManager {
         };
         // SAFETY: an open list, live resources kept on it.
         unsafe {
+            // A build of no instances writes the TLAS that earlier ray
+            // queries of this list may still read (the remapped path has
+            // this barrier before its remap). (Review 2026-12-03,
+            // hwrt-review-host.md.)
+            if dst_inst_used.is_none() {
+                l.ResourceBarrier(&[uav_barrier()]);
+            }
             l.BuildRaytracingAccelerationStructure(
                 &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: dest_gpu,
@@ -9597,6 +9797,7 @@ impl HwRtManager {
         dest: &Arc<HostAs>,
         src: &Arc<HostAs>,
         compact: bool,
+        header_ours: bool,
     ) {
         let Some(l) = list4(list) else {
             NOT_DONE.fetch_add(1, Ordering::Relaxed);
@@ -9704,8 +9905,17 @@ impl HwRtManager {
         };
         // (`VICTORY_HW_RT_REUSE`: the header of the copy, as the title's
         // builder left it here.)
-        let heads =
-            if dest.kind == AsKind::Blas { self.head_tickets(list, &[(dest_va, dest.serial, src_va)]) } else { Vec::new() };
+        let heads = if dest.kind != AsKind::Blas {
+            Vec::new()
+        } else if !header_ours {
+            // (What is there is an older structure's: not judged.)
+            if reuse_on() {
+                REUSE[16].fetch_add(1, Ordering::Relaxed);
+            }
+            Vec::new()
+        } else {
+            self.head_tickets(list, &[(dest_va, dest.serial, src_va)])
+        };
         let (dest, src) = (dest.clone(), src.clone());
         list.defer_host(move || {
             if let Some(mgr) = manager() {
@@ -9718,6 +9928,14 @@ impl HwRtManager {
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
+}
+
+/// An aliasing barrier of no resources: every earlier command, of any
+/// stage, before any later one (vkd3d-proton: `ALL_COMMANDS`, memory write
+/// to memory read and write). For a copy reading what shaders wrote, which
+/// [`uav_barrier`] does not order there.
+fn full_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING, ..Default::default() }
 }
 
 fn manager() -> Option<&'static HwRtManager> {
@@ -9835,22 +10053,35 @@ unsafe fn owned_build(d: &XboxBuildDesc, is_rehydrate: bool) -> OwnedBuild {
         instance_descs_va: if is_tlas { d.inputs.descs } else { 0 },
         // SAFETY: the caller's.
         geometries: unsafe { read_geometries(&d.inputs) },
+        // (A rehydrate's: its caller's, which knows where it is from.)
+        header_ours: is_rehydrate || crate::builder_lean::wrote(d.dest_va),
     }
 }
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X` (and
 /// `BatchedX`), after the title's builder recorded it: host BLASes built
-/// from the same descriptions' geometry.
-pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc) {
+/// from the same descriptions' geometry. `src_vas`: `Batched2X`'s packed
+/// sources, one a description (null: `BatchedX`, or none given).
+pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc, src_vas: *const u64) {
     if !requested() || list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
+    let lean = crate::builder_lean::on();
     let builds = (0..num_descs as usize)
         .map(|i| {
             // SAFETY: the title passed `num_descs` descriptions.
             let d = unsafe { descs.add(i).read_unaligned() };
             // SAFETY: rehydration descriptions carry their geometry (#3706).
-            unsafe { owned_build(&d, true) }
+            let mut b = unsafe { owned_build(&d, true) };
+            // (With the lean builder nothing unpacks it: the header at its
+            // address is its packed one only if it is unpacked in place.)
+            // SAFETY: as many sources as descriptions, when given.
+            let src = if src_vas.is_null() { 0 } else { unsafe { src_vas.add(i).read_unaligned() } };
+            if src != 0 && src != d.dest_va {
+                REUSE[17].fetch_add(1, Ordering::Relaxed);
+                b.header_ours = !lean;
+            }
+            b
         })
         .filter(|b| {
             // (Diagnostics: a TLAS rehydrate is left out silently; each
@@ -9932,7 +10163,10 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
             "hwrt: a TLAS copied to an address new to copies"
         );
     }
-    crate::list::record_hwrt(list, HwRtOp { seq, what: Op::Copy { dest_va, src_va, dest, src, compact } });
+    // (`VICTORY_HW_RT_REUSE`: whether the title's builder wrote the copy,
+    // and so its header: `crate::builder_lean::wrote`.)
+    let header_ours = crate::builder_lean::wrote(dest_va);
+    crate::list::record_hwrt(list, HwRtOp { seq, what: Op::Copy { dest_va, src_va, dest, src, compact, header_ours } });
 }
 
 /// Runs a recorded operation on `list` (now, or in the title list's order
@@ -9972,10 +10206,10 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
                 mgr.execute_blas_batch(list, &mut bound, seq, &run);
             }
         }
-        Op::Copy { dest_va, src_va, dest, src, compact } => {
+        Op::Copy { dest_va, src_va, dest, src, compact, header_ours } => {
             #[cfg(feature = "diagnostics")]
             let _stamps = crate::host::rtstamps::host_build(&list.list, "hardware RT: structure copy");
-            mgr.execute_copy(list, seq, dest_va, src_va, &dest, &src, compact);
+            mgr.execute_copy(list, seq, dest_va, src_va, &dest, &src, compact, header_ours);
         }
     }
     bound

@@ -206,7 +206,7 @@ extern "system" fn rehydrate_batched2(
         call()
     };
     if hr >= 0 {
-        victory_gpu::hwrt::rehydrate_batched(list, num_descs, descs);
+        victory_gpu::hwrt::rehydrate_batched(list, num_descs, descs, src_vas);
     }
     hr
 }
@@ -227,7 +227,7 @@ extern "system" fn rehydrate_batched(
         call()
     };
     if hr >= 0 {
-        victory_gpu::hwrt::rehydrate_batched(list, num_descs, descs);
+        victory_gpu::hwrt::rehydrate_batched(list, num_descs, descs, std::ptr::null());
     }
     hr
 }

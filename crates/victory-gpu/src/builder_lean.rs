@@ -262,6 +262,18 @@ pub fn rehydrated(dests: impl Iterator<Item = u64>) {
     count(4, n as u64);
 }
 
+/// Whether the bytes at `dest` are those of the structure the title's last
+/// call there made, as the calls came: always without the switch; with it,
+/// only for a structure the title's builder really wrote (a kept build or
+/// copy, an update in place of one). Asked right after the tap handed the
+/// call to the builder. A skipped build, an update into another address
+/// and a rehydrate leave there what was there before, which
+/// `crate::hwrt`'s `VICTORY_HW_RT_REUSE` must not take for their header.
+/// (Review 2026-12-03, hwrt-review-host.md.)
+pub fn wrote(dest: u64) -> bool {
+    !on() || with(|l| l.real.contains(&dest))
+}
+
 /// A structure the title's builder wrote on the CPU at `dest` (its
 /// rehydrate with no list): real.
 pub fn made_on_cpu(dest: u64) {
