@@ -2078,6 +2078,19 @@ fn stamp_ms(anchors: &[(u32, u64)], stamp: u32) -> u64 {
     after.checked_sub(1).map_or(0, |i| anchors[i].1)
 }
 
+/// [`Ledger::catch_up`]'s time and frees, into [`FREED`] when it ends.
+struct CountedFrees(std::time::Instant, u64);
+
+impl Drop for CountedFrees {
+    fn drop(&mut self) {
+        let us = self.0.elapsed().as_micros() as u64;
+        FREED[6].fetch_add(1, Ordering::Relaxed);
+        FREED[7].fetch_add(self.1, Ordering::Relaxed);
+        FREED[8].fetch_add(us, Ordering::Relaxed);
+        FREED[9].fetch_max(us, Ordering::Relaxed);
+    }
+}
+
 /// What `VICTORY_HW_RT_NAMED` keeps of the marks: the index of each
 /// structure of the remap table by console address, the stamps given, the
 /// TLASes followed, and the last copy back sent and looked at.
@@ -4594,6 +4607,11 @@ impl<T: Clone> Ledger<T> {
     fn catch_up(&mut self, seq: u64) {
         self.at = seq;
         let n = self.frees.partition_point(|f| f.0 < seq);
+        if n == 0 {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let _counted = CountedFrees(started, n as u64);
         let due: Vec<(u64, u64, u64)> = self.frees.drain(..n).collect();
         for (_, lo, hi) in due {
             let mut blas = false;
@@ -5650,6 +5668,42 @@ unsafe impl Sync for HwRtManager {}
 /// structure buffers alive lost to 64 KiB placement ([`placement_waste`]).
 static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
+/// The cost of title memory freed or unmapped to hardware RT (upstream
+/// #429's question; always counted, two clock reads a call): 0 calls of
+/// [`title_memory_freed`], 1 their µs, 2 the longest; 3 scans of the
+/// registry and the books for freed ranges ([`invalidate_freed`]), 4 their
+/// µs, 5 of those the µs in the meshlet index caches; 6 [`Ledger::catch_up`]
+/// calls that applied frees (on the submitting thread), 7 the frees
+/// applied, 8 their µs, 9 the longest. Taken (swapped to 0) by
+/// [`freed_line`]; the longest are of the line's time.
+static FREED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// The line of [`FREED`], per second since the last.
+fn freed_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST.swap(now, Ordering::Relaxed);
+    let secs = if last == 0 { 1.0 } else { now.saturating_sub(last).max(1) as f64 / 1000.0 };
+    let f: Vec<u64> = FREED.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    let per = |i: usize| f[i] as f64 / secs;
+    tracing::info!(
+        "hardware RT frees, per second over {secs:.0} s: title memory freed or unmapped {:.0} calls, {:.0} µs \
+         (longest {} µs); scans of the structures for freed ranges {:.0}, {:.0} µs, of it the meshlet index \
+         caches {:.0} µs; ledger catch-ups applying frees (submitting thread) {:.0}, {:.0} frees, {:.0} µs \
+         (longest {} µs)",
+        per(0),
+        per(1),
+        f[2],
+        per(3),
+        per(4),
+        per(5),
+        per(6),
+        per(7),
+        per(8),
+        f[9],
+    );
+}
+
 /// What the builds were given since the start: 0 index copies dispatched on
 /// the card, 1 vertex copies dispatched on the card, 2 geometries that
 /// could not be given (built empty in their place: a bug), 3 geometries
@@ -6057,6 +6111,7 @@ pub(crate) fn report_line(frames: f64) {
     };
     pool_tick(mgr);
     pool_line(mgr);
+    freed_line();
     let (blas, tlas) = {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         map.values()
@@ -10412,7 +10467,19 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         return;
     }
     let Some(mgr) = manager() else { return };
-    let (lo, hi) = (at as u64, (at as u64).saturating_add(len as u64));
+    let started = std::time::Instant::now();
+    invalidate_freed(mgr, (at as u64, (at as u64).saturating_add(len as u64)));
+    let us = started.elapsed().as_micros() as u64;
+    FREED[0].fetch_add(1, Ordering::Relaxed);
+    FREED[1].fetch_add(us, Ordering::Relaxed);
+    FREED[2].fetch_max(us, Ordering::Relaxed);
+}
+
+/// [`title_memory_freed`]'s work for `[lo, hi)`: the registry, the books of
+/// `VICTORY_HW_RT_NAMED` and `VICTORY_HW_RT_REUSE`, the ledger and the
+/// meshlet index caches (counted in [`FREED`]).
+fn invalidate_freed(mgr: &HwRtManager, (lo, hi): (u64, u64)) {
+    let started = std::time::Instant::now();
     let inside = |va: u64| lo <= va && va < hi;
     // (Diagnostics: the TLAS addresses among those dropped.)
     let mut tlases = Vec::new();
@@ -10449,11 +10516,15 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
             );
         }
     }
+    let caches = std::time::Instant::now();
     mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
     mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
+    FREED[3].fetch_add(1, Ordering::Relaxed);
+    FREED[4].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    FREED[5].fetch_add(caches.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Whether a compaction waits for its card point ([`interlude`]): the list
