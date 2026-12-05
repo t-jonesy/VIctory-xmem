@@ -550,7 +550,7 @@ fn working(on: bool) -> bool {
 }
 
 /// [`WORKING`] as of now: microseconds worked so far.
-fn worked() -> u64 {
+pub(crate) fn worked() -> u64 {
     let since = WORKING[1].load(Ordering::Relaxed);
     let now = if since != 0 {
         (now_us() + 1).saturating_sub(since)
@@ -2356,6 +2356,10 @@ struct Deferred {
         std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// The last slow [`crate::memory::ready`] for this list
+    /// (`VICTORY_READY_MEMO=1`, upstream PR 533): what it answered, at its
+    /// epoch.
+    memo: Option<crate::memory::Memo>,
     texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
@@ -2501,6 +2505,13 @@ mod relay_tests {
 /// descriptor slots, upload memory and scratch chunks are held until then, and
 /// a frame's lists held all at once ran the slots out before (run 45).
 const LATE_MOST: usize = 256;
+
+/// [`LATE_MOST`], or what the live controls say.
+fn late_most() -> usize {
+    crate::live::LATE_MOST
+        .get()
+        .map_or(LATE_MOST, |v| v.clamp(16, 4096) as usize)
+}
 
 struct PlacedFlight {
     number: u64,
@@ -4014,7 +4025,9 @@ impl Host {
             let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         }
         if let Some((since, worked_then)) = state.1.take() {
-            CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let idle = since.elapsed().as_micros() as u64;
+            CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+            crate::live::CARD_IDLE_US.fetch_add(idle, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
         drop(state);
@@ -4285,7 +4298,7 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -4293,7 +4306,7 @@ impl Host {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else {
             LINE_MOVED.notify_one();
         }
@@ -6342,6 +6355,19 @@ impl HostList {
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
         self.deferred().textures.contains(&key)
+    }
+
+    /// [`crate::memory::ready`]'s memo of this list and whether a key was
+    /// asked about ([`HostList::used`]), under one look at them
+    /// (`VICTORY_READY_MEMO=1`, upstream PR 533).
+    pub(crate) fn with_ready_memo<R>(
+        &self,
+        f: impl FnOnce(&mut Option<crate::memory::Memo>, &dyn Fn(usize) -> bool) -> R,
+    ) -> R {
+        let mut d = self.deferred();
+        let d = &mut *d;
+        let (memo, textures) = (&mut d.memo, &d.textures);
+        f(memo, &|key| textures.contains(&key))
     }
 
     pub(crate) fn after_gpu(&self, work: impl Fn() + Send + 'static) {
