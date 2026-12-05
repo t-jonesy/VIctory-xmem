@@ -387,7 +387,10 @@ static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Which in-place indirect executions are clamped alone, outside any batch
-/// (`VICTORY_IN_PLACE_ALONE`): none by default; `dispatch` (#121) or `all`.
+/// (`VICTORY_IN_PLACE_ALONE`, live `in_place_alone` 0 none, 1 dispatch, 2
+/// all, 3 shadow): none by default; `dispatch` (#121), `all`, or `shadow`
+/// (upstream PR 445: only the title's ray-traced shadow and trace dispatches,
+/// 1.0.2.1 hashes, [`RT_TRACE_SHADERS`]).
 ///
 /// Alone, each costs a clamp of its own after a wait for every earlier
 /// shader write, and the title issues 5000 to 11000 a frame: RX 9070 XT,
@@ -395,25 +398,73 @@ static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3
 /// dispatch / 0 / dispatch: 21.5 / 14.2 / 23.3 / 14.9 fps, GPU wait 14 /
 /// 25 / 13 / 31 ms; `all` at night 11.8 fps against `dispatch`'s 13.2.
 /// Nothing went missing in either; turn it on where pop-in shows.
-fn in_place_alone(kind: u32) -> bool {
+fn in_place_alone(kind: u32, hash: Option<&str>) -> bool {
     static SET: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let set = *SET.get_or_init(|| {
-        let set = match std::env::var("VICTORY_IN_PLACE_ALONE").as_deref().map(str::trim) {
-            Ok("all") => 2,
-            Ok("dispatch") => 1,
-            _ => 0,
-        };
+    let launched = *SET.get_or_init(|| {
+        let set = alone_mode(std::env::var("VICTORY_IN_PLACE_ALONE").ok().as_deref());
         tracing::info!(
-            kinds = ["none", "dispatches", "all"][usize::from(set)],
+            kinds = ALONE_NAMES[usize::from(set)],
             "in-place indirect executions clamped alone (VICTORY_IN_PLACE_ALONE)"
         );
         set
     });
-    match set {
+    let set = crate::live::IN_PLACE_ALONE
+        .get()
+        .map_or(launched, |v| v.clamp(0, 3) as u8);
+    alone_for(set, kind, hash)
+}
+
+const ALONE_NAMES: [&str; 4] = ["none", "dispatches", "all", "shadow and trace dispatches"];
+
+/// [`in_place_alone`]'s setting: 0 none, 1 dispatches, 2 every kind, 3 the
+/// ray-traced shadow and trace dispatches.
+fn alone_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("all") => 2,
+        Some("dispatch") => 1,
+        Some("shadow") => 3,
+        _ => 0,
+    }
+}
+
+/// The shaders of the title's ray-traced shadow and trace passes (1.0.2.1),
+/// by the first 16 hex digits of their hashes (upstream PR 445): the in-place
+/// dispatches whose records a later pass writes before the batch clamp runs.
+const RT_TRACE_SHADERS: [&str; 5] = [
+    "0873f80dd84a3c5c",
+    "e8c962358d862e3f",
+    "afeea48bbb9913ad",
+    "a1b20bc47e3c9597",
+    "17829ac71aab4e8d",
+];
+
+/// Whether `kind` (PC numbering: 2 a dispatch) of the program `hash` is
+/// clamped alone under `mode` ([`alone_mode`]).
+fn alone_for(mode: u8, kind: u32, hash: Option<&str>) -> bool {
+    match mode {
         2 => true,
         1 => kind == 2, // DISPATCH in `execute_indirect`
+        3 => kind == 2 && hash.is_some_and(|h| RT_TRACE_SHADERS.contains(&h)),
         _ => false,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn in_place_alone_modes() {
+    assert_eq!(alone_mode(None), 0);
+    assert_eq!(alone_mode(Some("dispatch")), 1);
+    assert_eq!(alone_mode(Some(" all ")), 2);
+    assert_eq!(alone_mode(Some("shadow")), 3);
+    assert_eq!(alone_mode(Some("0")), 0);
+    assert!(alone_for(1, 2, None));
+    assert!(!alone_for(1, 10, None));
+    assert!(alone_for(2, 0, None));
+    assert!(!alone_for(0, 2, None));
+    assert!(alone_for(3, 2, Some("a1b20bc47e3c9597")));
+    assert!(!alone_for(3, 2, Some("0000000000000000")));
+    assert!(!alone_for(3, 0, Some("a1b20bc47e3c9597")));
+    assert!(!alone_for(3, 2, None));
 }
 
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
@@ -5786,7 +5837,8 @@ impl State {
         // palms and trees for runs of frames, runs pop-5 and pop-11 to
         // pop-15); each costs a clamp and a wait. By default batched, as
         // before #121: half again the frame rate here.
-        let alone = ordered && in_place_alone(kind);
+        let alone = ordered
+            && in_place_alone(kind, p.stages.first().map(|s| s.shader.hash.as_str()));
         if ordered {
             self.window = None;
         }

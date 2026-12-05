@@ -12,6 +12,9 @@
 //!   containers hold them);
 //! - `census=<anything>`: when its value changes, what ran since the last
 //!   census is written to `<file>.census`, by name;
+//! - `in_place_alone` (0 none, 1 dispatch, 2 all, 3 shadow): `crate::draw`
+//!   `in_place_alone` (`VICTORY_IN_PLACE_ALONE`; `shadow` after upstream PR
+//!   445);
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -77,6 +80,8 @@ knobs! {
     EARLY_MS "early_ms",
     TURN "turn",
     THROTTLE "throttle",
+    // `crate::draw` `in_place_alone`: 0 none, 1 dispatch, 2 all, 3 shadow.
+    IN_PLACE_ALONE "in_place_alone",
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
