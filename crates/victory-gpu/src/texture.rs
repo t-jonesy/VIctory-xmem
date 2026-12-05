@@ -164,8 +164,32 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+/// Brings `placed`, a texture a shader reads, up to date from the target
+/// in its memory if it is a placed view of one in another format
+/// ([`crate::resource::alias_lookup`], [`alias`]): whether it was. A view
+/// that was copied before and finds no target now, or whose copy is
+/// refused, is counted and said (`crate::resource::alias_lost`, ghost-1204l
+/// T1): it keeps showing its last copy.
+pub(crate) fn alias_refresh(list: &HostList, placed: This) -> bool {
+    use crate::resource::Miss;
+    match crate::resource::alias_lookup(placed) {
+        Ok(source) => {
+            let done = alias(list, placed, source);
+            if !done {
+                crate::resource::alias_lost(placed, None);
+            }
+            done
+        }
+        Err(Miss::NotPlaced) => false,
+        Err(miss) => {
+            crate::resource::alias_lost(placed, Some(miss));
+            false
+        }
+    }
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
-/// of `source` in another format (`crate::resource::alias_of`), up to date
+/// of `source` in another format (`crate::resource::alias_lookup`), up to date
 /// with what the host wrote to `source`: the texels of every level and
 /// layer are copied as they are.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
@@ -307,6 +331,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    crate::resource::alias_copied(
+        placed,
+        source,
+        crate::resource::made_copy(placed).as_deref(),
+    );
     let Some(buffer) = &through.buffer else {
         unsafe {
             for index in 0..through.parts.len() {
@@ -468,6 +497,9 @@ impl LateView {
         list.settle(&copy.from, 0x800);
         list.settle(&copy.to, 0x400);
         copy.record(&list.list);
+        copy.to
+            .refreshed
+            .store(crate::frame::current() + 1, std::sync::atomic::Ordering::Relaxed);
         for &i in &copy.parts {
             list.note_gpu_written(self.view.this(), Some(copy.twin.parts[i].2));
         }
@@ -476,6 +508,9 @@ impl LateView {
     }
 
     pub(crate) fn mark_written(&self, copy: &LateCopy) {
+        copy.to
+            .refreshed
+            .store(crate::frame::current() + 1, std::sync::atomic::Ordering::Relaxed);
         for &i in &copy.parts {
             let sub = copy.twin.parts[i].2;
             copy.to
@@ -551,6 +586,8 @@ pub(crate) fn twin_copy(
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, placed, COPY_DEST);
     record_twin_parts(&list.list, &twin, &from.texture, &to.texture, &parts);
+    to.refreshed
+        .store(crate::frame::current() + 1, std::sync::atomic::Ordering::Relaxed);
     for part in parts {
         list.note_gpu_written(placed, Some(part.2));
     }
@@ -974,13 +1011,30 @@ pub(crate) fn let_go_idle() {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+/// The textures of placed views a twin copy went into ([`host_written_view`],
+/// `VICTORY_PLACED_COPIED`): written by the host while the switch is on
+/// ([`host_wrote`]; apart from [`HOST_WRITTEN`] so that the switch can
+/// change live, best1204o).
+static TWIN_VIEWS: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// Whether [`TWIN_VIEWS`] ever had one (its lock is not taken before).
+static ANY_TWIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn twin_view(resource: usize) -> bool {
+    ANY_TWIN.load(std::sync::atomic::Ordering::Relaxed)
+        && TWIN_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&resource))
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default)
             .insert(resource as usize)
-    };
+    } && !twin_view(resource as usize);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -1025,6 +1079,15 @@ pub(crate) fn host_written(resource: This) {
 static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// Whether `address` lies in the memory of a texture the host copied into
+/// ([`HOST_WRITTEN_AT`]).
+pub(crate) fn host_written_at(address: u64) -> bool {
+    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    map.range(..=address)
+        .next_back()
+        .is_some_and(|(at, d)| address < *at + d.0)
+}
+
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
 /// copied into ([`host_written`]). Its own host copy is filled from title
@@ -1068,20 +1131,26 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// at that address the title copies into stays the one the views placed
 /// there read.
 pub(crate) fn host_written_view(view: This) {
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    ANY_TWIN.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut set = TWIN_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     set.get_or_insert_with(Default::default)
         .insert(view as usize);
 }
 
 /// Whether the host GPU wrote `resource` by a copy or resolve
-/// ([`host_written`]): its host copy cannot be made again from title
-/// memory.
+/// ([`host_written`]), or by a twin copy while `VICTORY_PLACED_COPIED` is
+/// on ([`host_written_view`]): its host copy cannot be made again from
+/// title memory. (Switched off live, a twin view's texture is the title's
+/// again: let go and filled from title memory like any other, except the
+/// levels the twin copies wrote while `VICTORY_KEEP_GPU_WRITTEN` keeps
+/// them.)
 pub(crate) fn host_wrote(resource: usize) -> bool {
     HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
+        || (crate::resource::placed_copied() && twin_view(resource))
 }
 
 /// The title released a resource.
@@ -1091,7 +1160,12 @@ pub(crate) fn forget(resource: usize) {
         map.remove(&resource);
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    let written = set.as_mut().is_some_and(|set| set.remove(&resource));
+    let written = set.as_mut().is_some_and(|set| set.remove(&resource))
+        | TWIN_VIEWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .is_some_and(|set| set.remove(&resource));
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
     if written {
@@ -1208,11 +1282,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         view.record_same_list(list);
         list.sync_placed_view(view);
     }
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
+    let host_written = host_wrote(resource as usize);
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too. With
     // `VICTORY_KEEP_GPU_WRITTEN` works level by level: the levels copies
@@ -2013,8 +2083,11 @@ impl Staging {
         self.dirty_levels
             .store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
-        #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        // (Three windows, as the prints look: a texture with any texel set
+        // leaves at its first non-zero word.)
+        if windows_zero(tiled) {
+            crate::blankwatch::detiled_blank(self.memory, &self.layout.desc, self.first, tiled.len());
+            #[cfg(feature = "diagnostics")]
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
@@ -2145,6 +2218,18 @@ fn print_of(bytes: &[u8], full: Option<Digest>) -> (u64, bool) {
         (print, blank)
     };
     ((print as u64 ^ (print >> 64) as u64) | 1, blank)
+}
+
+/// Whether the bytes [`print_of`] looks at are all zero.
+fn windows_zero(bytes: &[u8]) -> bool {
+    const WINDOW: usize = 16 << 10;
+    let len = bytes.len();
+    if len <= 3 * WINDOW {
+        return all_zero(bytes);
+    }
+    [0, (len / 2) & !0xfff, len - WINDOW]
+        .into_iter()
+        .all(|from| all_zero(&bytes[from..from + WINDOW]))
 }
 
 /// Whether every byte is zero (eight at a time).
@@ -3220,5 +3305,35 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+#[cfg(test)]
+mod twin_view_tests {
+    use super::*;
+
+    /// best1204o: a texture a twin copy went into counts as written by the
+    /// host while `VICTORY_PLACED_COPIED` is on, live; one the host copied
+    /// into otherwise counts whatever it says; both are forgotten when
+    /// released.
+    #[test]
+    fn a_twin_view_is_host_written_while_placed_copied_is_on() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (twin, copied) = (0x7_7770_0010usize, 0x7_7770_0020usize);
+        host_written_view(twin as This);
+        HOST_WRITTEN
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(copied);
+        crate::resource::PLACED_COPIED_IN_TEST.store(2, Relaxed);
+        assert!(host_wrote(twin) && host_wrote(copied));
+        crate::resource::PLACED_COPIED_IN_TEST.store(1, Relaxed);
+        assert!(!host_wrote(twin) && host_wrote(copied));
+        crate::resource::PLACED_COPIED_IN_TEST.store(2, Relaxed);
+        forget(twin);
+        forget(copied);
+        assert!(!host_wrote(twin) && !host_wrote(copied));
+        crate::resource::PLACED_COPIED_IN_TEST.store(0, Relaxed);
     }
 }

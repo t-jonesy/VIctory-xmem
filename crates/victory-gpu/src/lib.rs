@@ -19,6 +19,8 @@
 mod ambient;
 #[cfg(windows)]
 mod bench;
+#[cfg(windows)]
+mod blankwatch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -56,6 +58,8 @@ mod jobs;
 #[cfg(windows)]
 mod lightprobe;
 pub(crate) mod list;
+#[cfg(windows)]
+pub mod live;
 #[cfg(windows)]
 mod material_demand;
 #[cfg(windows)]
@@ -103,6 +107,8 @@ pub mod shader_cache;
 mod shadow;
 pub(crate) mod signature;
 mod switch;
+#[cfg(windows)]
+mod stale;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]

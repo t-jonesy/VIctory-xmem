@@ -74,6 +74,7 @@ pub(crate) const UNPLANNED: usize = 17;
 pub(crate) const APART: usize = 20;
 const UNMADE: usize = 21;
 const UNPLACED: usize = 22;
+const REMADE: usize = 18;
 
 pub(crate) fn count(what: usize, n: u64) {
     STATS[what].fetch_add(n, Relaxed);
@@ -154,6 +155,22 @@ pub(crate) fn canon() -> &'static Canon {
 }
 
 static READY: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether `host` is the heap of views by record and a cell of a title heap
+/// names its slot `slot` now (it holds it: `refs`, taken by `told_at`).
+/// False before the heap is made (no lookup that could make it).
+pub(crate) fn named_slot(host: &HostHeap, slot: u32) -> bool {
+    let at = READY.load(Acquire);
+    if at == 0 {
+        return false;
+    }
+    let c = unsafe { &*(at as *const Canon) };
+    std::ptr::eq(c.host, host)
+        && c.refs.get(slot as usize).is_some_and(|refs| {
+            let n = refs.load(Acquire);
+            n != 0 && n < BUSY
+        })
+}
 
 pub(crate) fn mirrored(chunk: usize, buffer: &ID3D12Resource, bytes: u64) {
     let at = READY.load(Acquire);
@@ -809,6 +826,15 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
         slot = resolve(c, &words);
         if slot == cell.load(Relaxed) {
             c.touch(slot);
+            // Made null as stale while the title names it (before it was
+            // named, or a clash that came with it): made again, once (the
+            // make clears the mark). With the switch, a named slot is never
+            // made null as stale, so two that clash cannot take turns.
+            if slot != 0 && crate::descriptor::host::stale_keep_named() && c.host.stale_null(slot) {
+                STATS[REMADE].fetch_add(1, Relaxed);
+                crate::descriptor::host::STALE_SKIPS[2].fetch_add(1, Relaxed);
+                c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
+            }
             return;
         }
         let mut tries = 0;
@@ -951,7 +977,7 @@ pub(crate) fn line(frames: f64) {
         c.free.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
     tracing::info!(
-        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
+        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory; {:.2} slots made null as stale while a title heap named them, made again (VICTORY_STALE_KEEP_NAMED)",
         s[TOLD],
         s[MOVED],
         s[STALE],
@@ -970,6 +996,7 @@ pub(crate) fn line(frames: f64) {
         s[LEFT],
         s[APART],
         s[UNPLANNED],
-        s[UNMADE]
+        s[UNMADE],
+        s[REMADE]
     );
 }
