@@ -12,6 +12,8 @@
 //!   containers hold them);
 //! - `census=<anything>`: when its value changes, what ran since the last
 //!   census is written to `<file>.census`, by name;
+//! - `recheck_by_frame` (0, 1): `crate::draw` `recheck_by_frame` (upstream PR
+//!   496);
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -77,6 +79,8 @@ knobs! {
     EARLY_MS "early_ms",
     TURN "turn",
     THROTTLE "throttle",
+    // `crate::draw` `recheck_by_frame` (upstream PR 496), 0 or 1.
+    RECHECK_BY_FRAME "recheck_by_frame",
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);

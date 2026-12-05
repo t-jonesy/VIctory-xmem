@@ -960,6 +960,22 @@ fn frame_ms(frame: u64) -> u64 {
     }
 }
 
+/// `VICTORY_RECHECK_BY_FRAME` (live `recheck_by_frame`; default 0): the cap
+/// of the looks again at away textures is timed by the title's frame
+/// (upstream PR 496, our 5adf2bb); 0: from texture pass to texture pass, as
+/// before it (it measured worse on an RX 9070 XT: late textures 18-19k ->
+/// 24-29k).
+fn recheck_by_frame() -> bool {
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::RECHECK_BY_FRAME.on(|| {
+        *LAUNCHED.get_or_init(|| {
+            let on = std::env::var("VICTORY_RECHECK_BY_FRAME").is_ok_and(|v| v.trim() == "1");
+            tracing::info!(on, "away textures' look-again cap timed by the frame (VICTORY_RECHECK_BY_FRAME, upstream PR 496)");
+            on
+        })
+    })
+}
+
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
@@ -3728,12 +3744,26 @@ impl State {
         // half a frame per second, while the title streams by the clock.
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
-        // Timed from frame to frame: timed from pass to pass (several a
-        // frame, of any heap and list) this was 256 frames nearly always,
-        // 10-18 s at 14-25 frames a second, and a texture whose memory the
-        // title streamed in was shown 0.9 s late on average and up to 16 s
-        // (`texture_late` "away_to_upload", the play of 2026-12-02).
-        let most = (4000 / frame_ms(frame)).clamp(16, 256);
+        // With `recheck_by_frame` (upstream PR 496): timed from frame to frame.
+        // Timed from pass to pass (several a frame, of any heap and list)
+        // this was 256 frames nearly always, 10-18 s at 14-25 frames a
+        // second, and a texture whose memory the title streamed in was shown
+        // 0.9 s late on average and up to 16 s (`texture_late`
+        // "away_to_upload", the play of 2026-12-02). But measured on an RX
+        // 9070 XT (upstream review 2026-12-04) late textures went 18-19k ->
+        // 24-29k with it, so by default from pass to pass, as before it.
+        // (Both kept timed every pass, so the live switch takes at once.)
+        static PASSED: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let took = now
+            .saturating_sub(PASSED.swap(now, Ordering::Relaxed))
+            .max(1);
+        let by_frame = frame_ms(frame);
+        let most = if recheck_by_frame() {
+            (4000 / by_frame).clamp(16, 256)
+        } else {
+            (4000 / took).clamp(16, 256)
+        };
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
