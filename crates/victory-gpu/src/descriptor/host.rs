@@ -852,6 +852,36 @@ pub(crate) fn stale_overlap_only() -> bool {
     })
 }
 
+/// `VICTORY_SKIP_ADDR0_SPANS` (live `skip_addr0_spans`; default 1, best1204n,
+/// after rdna2-3 6f22413): a placed texture view at address 0 (no memory given
+/// yet) is not noted in the [`Spans`]. Noted, it spanned `[0, bytes)`: it
+/// pinned [`SPANNED`]'s low end to 0 for the rest of the run (every write
+/// range then ran the overlap check), and the next address-0 view of another
+/// size clashed with it at start 0 and made the earlier address-0 slots stale
+/// (null, black). Such a view has no memory to keep apart from anything; its
+/// slot shows the neutral texture until the title writes it again with an
+/// address. 0: noted, as before.
+pub(crate) fn skip_addr0_spans() -> bool {
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::SKIP_ADDR0_SPANS.on(|| {
+        *LAUNCHED.get_or_init(|| {
+            std::env::var("VICTORY_SKIP_ADDR0_SPANS").map_or(true, |v| v.trim() != "0")
+        })
+    })
+}
+
+/// Since the last five-second line: placed texture views at address 0 that
+/// [`HostHeap::note_buffer`] noted in the spans (0) and left out of them
+/// ([`skip_addr0_spans`], 1); and (2) the slots such noted views made stale.
+pub(crate) static ADDR0_SPANS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The address a placed texture view's description gives (words 10 and 11
+/// of a placed view's sixteen; 0: no memory given yet).
+fn placed_address(desc: &[u32; 16]) -> u64 {
+    u64::from(desc[10]) | u64::from(desc[11]) << 32
+}
+
 /// `VICTORY_STALE_KEEP_NAMED` (on by default; `=0` turns it off): a slot
 /// of the heap of views by record that a cell of a title heap still names
 /// ([`crate::records::named_slot`]) is never made null as stale or doubted
@@ -4130,6 +4160,17 @@ impl HostHeap {
     /// caller's to make null when it has let go of its own slot's lock
     /// ([`HostHeap::unmake_stale`]).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
+        self.note_buffer_with(index, view, seen, skip_addr0_spans())
+    }
+
+    /// [`HostHeap::note_buffer`], with [`skip_addr0_spans`] given.
+    fn note_buffer_with(
+        &self,
+        index: u32,
+        view: Option<&View>,
+        seen: bool,
+        skip_addr0: bool,
+    ) -> Vec<(u32, u64)> {
         if self.sampler {
             return Vec::new();
         }
@@ -4169,6 +4210,7 @@ impl HostHeap {
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
         // slot shaders pick by index says what it says.
+        let mut addr0_noted = false;
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
                 if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
@@ -4176,15 +4218,28 @@ impl HostHeap {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
                 // and a pad.)
-                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let held =
-                    crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
-                Some((
-                    resource,
-                    at,
-                    desc[4],
-                    held.map_or(u64::MAX, |held| at.saturating_add(held)),
-                ))
+                let at = placed_address(desc);
+                if at == 0 {
+                    ADDR0_SPANS[usize::from(skip_addr0)]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    addr0_noted = !skip_addr0;
+                }
+                // At address 0 (no memory yet), with `skip_addr0_spans`: out
+                // of the spans (forgotten there below if it was in them).
+                if at == 0 && skip_addr0 {
+                    None
+                } else {
+                    let held = crate::resource::placed_bytes_from(
+                        resource,
+                        crate::resource::first_mip(desc),
+                    );
+                    Some((
+                        resource,
+                        at,
+                        desc[4],
+                        held.map_or(u64::MAX, |held| at.saturating_add(held)),
+                    ))
+                }
             }
             _ => None,
         };
@@ -4242,6 +4297,9 @@ impl HostHeap {
                                 stale.push((slot, key));
                             }
                         }
+                    }
+                    if addr0_noted && !stale.is_empty() {
+                        ADDR0_SPANS[2].fetch_add(stale.len() as u64, Relaxed);
                     }
                     stale
                 }
@@ -7145,8 +7203,22 @@ fn unmade_line() {
         },
         w[TOLD_RETRY_LONGEST] as f64 / 1e3
     );
+    let a0: [u64; 3] = std::array::from_fn(|i| ADDR0_SPANS[i].swap(0, Relaxed));
+    let low = SPANNED[0].load(Relaxed);
+    let addr0 = format!(
+        "address-0 placed texture views (skip_addr0_spans={}): noted in the spans {}, kept out of them {}, slots their spans made stale {}; spans' lowest start {}",
+        u8::from(skip_addr0_spans()),
+        a0[0],
+        a0[1],
+        a0[2],
+        if low == u64::MAX {
+            "none yet".to_string()
+        } else {
+            format!("{low:#x}")
+        }
+    );
     tracing::info!(
-        "unmade slots (5 s, cyan with slot_debug_colors; rest_keep={} rest_grace={} waiting_first={} gone_keep_ms={}): {by}. Kept at rest {}, named again {} ({} within {REMADE_SOON} frames of their rest); gone but kept shown {}, made null when their time was up {}; waiting texture objects put first {}, let past the room line {}, made {} (longest wait {} frames), the map {textures} textures / {handles} slots; told cells whose slot was not made from their record {}, made again {} ({told}); {}",
+        "unmade slots (5 s, cyan with slot_debug_colors; rest_keep={} rest_grace={} waiting_first={} gone_keep_ms={}): {by}; {addr0}. Kept at rest {}, named again {} ({} within {REMADE_SOON} frames of their rest); gone but kept shown {}, made null when their time was up {}; waiting texture objects put first {}, let past the room line {}, made {} (longest wait {} frames), the map {textures} textures / {handles} slots; told cells whose slot was not made from their record {}, made again {} ({told}); {}",
         u8::from(rest_keep()),
         rest_grace(),
         waiting_first(),
@@ -9290,6 +9362,53 @@ mod tests {
         heap.keep(6, None);
     }
 
+    /// Address-0 placed texture views (no memory yet) of two sizes clash at
+    /// start 0 when both are in the spans: the earlier slot is made stale
+    /// (null). With `skip_addr0_spans` (rdna2-3 6f22413) they are kept out
+    /// of the spans: nothing clashes, a slot of a placed view written again
+    /// at address 0 leaves the spans, and real views still clash as before.
+    #[test]
+    fn address_zero_views_stay_out_of_the_spans() {
+        let mut spans = Spans::default();
+        assert!(spans.note(1, 0, 0x1_0000, true).is_empty());
+        // The bug: noted, they clash.
+        assert_eq!(spans.note(2, 0, 0x2_0000, true), [1]);
+        let mut desc = [0u32; 16];
+        assert_eq!(placed_address(&desc), 0);
+        (desc[10], desc[11]) = (0xed00_0000, 0x7f);
+        assert_eq!(placed_address(&desc), 0x7f_ed00_0000);
+        if std::env::var_os("VICTORY_SKIP_ADDR0_SPANS").is_none() {
+            assert!(skip_addr0_spans());
+        }
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let marked = |slot: u32| heap.spanned.all(u64::MAX).contains(&slot);
+        let view = |address: u64, width: u32| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(
+                false,
+                [3, 0, 0, 0, width, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0],
+                desc,
+            )
+        };
+        let note = |slot: u32, at: u64, width: u32| {
+            heap.note_buffer_with(slot, Some(&view(at, width)), false, true)
+        };
+        let skipped = ADDR0_SPANS[1].load(std::sync::atomic::Ordering::Relaxed);
+        assert!(note(1, 0, 64).is_empty() && note(2, 0, 128).is_empty());
+        assert!(!marked(1) && !marked(2));
+        assert!(ADDR0_SPANS[1].load(std::sync::atomic::Ordering::Relaxed) >= skipped + 2);
+        // A slot with memory, written again at address 0: out of the spans.
+        let at = 0x7fee_0000_0000u64;
+        assert!(note(3, at, 64).is_empty() && marked(3));
+        assert!(note(3, 0, 64).is_empty() && !marked(3));
+        assert!(!heap.placed.lock().unwrap().by_slot.contains_key(&3));
+        // Views with memory clash as before.
+        assert!(note(4, at, 64).is_empty());
+        assert_eq!(note(5, at, 128), [(4, 0)]);
+    }
 
     /// A told cell's slot not made from its record is told apart by kind:
     /// a placed texture view in the texture queue (the pass makes it) or
@@ -9308,7 +9427,7 @@ mod tests {
         (desc[10], desc[11]) = (0x0000_0000, 0x7fef);
         let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
         let shader = View::Placed(false, resource, desc);
-        let _ = heap.note_buffer(1, Some(&shader), false);
+        let _ = heap.note_buffer_with(1, Some(&shader), false, true);
         assert_eq!(heap.told_kind(1, &shader), TOLD_KIND_QUEUED);
         assert_eq!(heap.told_kind(2, &shader), TOLD_KIND_UNQUEUED);
         assert_eq!(

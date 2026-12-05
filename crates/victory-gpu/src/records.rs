@@ -38,7 +38,10 @@ pub(crate) struct Canon {
     refs: Box<[AtomicU32]>,
     named: Box<[AtomicU32]>,
     shards: Box<[Shard]>,
-    free: Mutex<Vec<u32>>,
+    /// Freed slots in the order they were freed (entries left over are
+    /// skipped: [`Canon::parked`]); taken oldest first with
+    /// [`canon_oldest_first`], else newest first.
+    free: Mutex<std::collections::VecDeque<u32>>,
     next: AtomicU32,
     cursor: AtomicU32,
     /// Per slot: on the free list and not taken yet. With
@@ -151,6 +154,57 @@ pub(crate) fn record_fence() -> u32 {
         16,
     )
     .clamp(0, 1 << 20) as u32
+}
+
+/// `VICTORY_CANON_OLDEST_FIRST` (live `canon_oldest_first`; default 1,
+/// best1204n, after rdna2-3 6b70334): freed view slots are taken again oldest
+/// first (FIFO), not newest first (LIFO). The newest freed is the slot most
+/// likely still named by a record copy the CPU does not count and read by
+/// lists in flight, and with [`record_keep_freed`] the one most likely named
+/// again (revived) if left alone: oldest first gives every freed slot the
+/// whole free pool's time before it is evicted and taken for another key.
+/// Order only: a slot is parked only once [`record_fence`]d and
+/// unreferenced, an entry left over (revived, or parked again later) is
+/// skipped or taken on its flag as before, and `evict` still refuses a slot
+/// a cell holds again. 0: newest first, as before.
+pub(crate) fn canon_oldest_first() -> bool {
+    static LAUNCHED: OnceLock<i64> = OnceLock::new();
+    switch(
+        &crate::live::CANON_OLDEST_FIRST,
+        &LAUNCHED,
+        "VICTORY_CANON_OLDEST_FIRST",
+        1,
+    ) != 0
+}
+
+/// The next entry of the free list: the oldest with `oldest`, else the
+/// newest ([`canon_oldest_first`]).
+fn next_free(free: &mut std::collections::VecDeque<u32>, oldest: bool) -> Option<u32> {
+    if oldest {
+        free.pop_front()
+    } else {
+        free.pop_back()
+    }
+}
+
+/// The next slot of the free list `free` still parked, its flag of
+/// `parked` cleared (it is taken), in the order [`next_free`] gives. Entries
+/// left over (named again since, or taken by another entry of the same slot
+/// parked again) are dropped.
+fn pop_parked(
+    free: &Mutex<std::collections::VecDeque<u32>>,
+    parked: &[std::sync::atomic::AtomicBool],
+    oldest: bool,
+) -> Option<u32> {
+    loop {
+        let slot = next_free(&mut free.lock().unwrap_or_else(|e| e.into_inner()), oldest)?;
+        let Some(flag) = parked.get(slot as usize) else {
+            continue;
+        };
+        if flag.load(Acquire) && flag.swap(false, AcqRel) {
+            return Some(slot);
+        }
+    }
 }
 
 /// `VICTORY_TOLD_RETRY` (live `told_retry`; default 2048, 256 in best1204l): a told cell that
@@ -586,7 +640,7 @@ impl Canon {
             refs: cells(SLOTS),
             named: cells(SLOTS),
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
-            free: Mutex::new(Vec::new()),
+            free: Mutex::new(std::collections::VecDeque::new()),
             next: AtomicU32::new(1),
             cursor: AtomicU32::new(1),
             parked: (0..SLOTS)
@@ -684,7 +738,7 @@ impl Canon {
             self.free
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(slot);
+                .push_back(slot);
         }
     }
 
@@ -695,20 +749,8 @@ impl Canon {
         // (Parked only once fenced, `reclaim`, and in use again if named
         // since: `revive`. Counted should one not be fenced all the same.)
         let mut taken = 0;
-        loop {
-            let Some(slot) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
-                break;
-            };
-            let Some(parked) = self.parked.get(slot as usize) else {
-                continue;
-            };
-            // Left over: named again since, or taken by another entry.
-            if !parked.load(Acquire) {
-                continue;
-            }
-            if !parked.swap(false, AcqRel) {
-                continue;
-            }
+        let oldest = canon_oldest_first();
+        while let Some(slot) = pop_parked(&self.free, &self.parked, oldest) {
             self.free_n.fetch_sub(1, Relaxed);
             let key = self.keys[slot as usize].load(Acquire);
             if key == 0 || self.evict(slot, key) {
@@ -1294,10 +1336,11 @@ pub(crate) fn unmade_part() -> String {
             (c.free_n.load(Relaxed), REST.load(Relaxed))
         });
     format!(
-        "records (record_keep_freed={} record_fence={} told_retry={}): freed keeping their record {}, taken so {}, named again before {}, {free} free now; taken while a submission since their last use may run {}, rests and frees put off so {}; told retries over the round's budget {}; rest age {rest} rounds",
+        "records (record_keep_freed={} record_fence={} told_retry={} canon_oldest_first={}): freed keeping their record {}, taken so {}, named again before {}, {free} free now; taken while a submission since their last use may run {}, rests and frees put off so {}; told retries over the round's budget {}; rest age {rest} rounds",
         u8::from(record_keep_freed()),
         record_fence(),
         told_retry(),
+        u8::from(canon_oldest_first()),
         d[0],
         d[1],
         d[2],
@@ -1362,6 +1405,53 @@ mod tests {
         assert!(!passed(200, 100, 1));
     }
 
+    /// Freed slots are taken oldest first with `canon_oldest_first`, newest
+    /// first without; entries left over (a slot named again since, or one
+    /// parked again with an older entry still on the list) are skipped or
+    /// taken on the slot's flag alike, so no slot is handed out twice and
+    /// none that is in use again.
+    #[test]
+    fn freed_slots_are_taken_in_the_order_asked_and_left_overs_skipped() {
+        use std::sync::atomic::AtomicBool;
+        let parked: Vec<AtomicBool> = (0..8).map(|_| AtomicBool::new(false)).collect();
+        let park = |free: &Mutex<std::collections::VecDeque<u32>>, slot: u32| {
+            if !parked[slot as usize].swap(true, AcqRel) {
+                free.lock().unwrap().push_back(slot);
+            }
+        };
+        let revive = |slot: u32| parked[slot as usize].store(false, Release);
+        for oldest in [true, false] {
+            let free = Mutex::new(std::collections::VecDeque::new());
+            for slot in [3, 5, 1, 6] {
+                park(&free, slot);
+            }
+            // Slot 5 named again (revived), and parked again later: two
+            // entries, one left over.
+            revive(5);
+            park(&free, 5);
+            // Slot 6 named again and still in use: its entry is left over.
+            revive(6);
+            let mut taken = Vec::new();
+            while let Some(slot) = pop_parked(&free, &parked, oldest) {
+                taken.push(slot);
+            }
+            if oldest {
+                // 5's older entry is taken on its flag; its newer one is then
+                // left over.
+                assert_eq!(taken, [3, 5, 1]);
+            } else {
+                assert_eq!(taken, [5, 1, 3]);
+            }
+            assert!(free.lock().unwrap().is_empty());
+            assert!(parked.iter().all(|p| !p.load(Acquire)));
+        }
+        let mut q = std::collections::VecDeque::from([7, 8, 9]);
+        assert_eq!(next_free(&mut q, true), Some(7));
+        assert_eq!(next_free(&mut q, false), Some(9));
+        assert_eq!(next_free(&mut q, true), Some(8));
+        assert_eq!(next_free(&mut q, false), None);
+    }
+
     /// The switches are on (or at their defaults) unless set.
     #[test]
     fn record_switches_default_on() {
@@ -1373,6 +1463,9 @@ mod tests {
         }
         if std::env::var_os("VICTORY_TOLD_RETRY").is_none() {
             assert_eq!(told_retry(), 2048);
+        }
+        if std::env::var_os("VICTORY_CANON_OLDEST_FIRST").is_none() {
+            assert!(canon_oldest_first());
         }
     }
 }

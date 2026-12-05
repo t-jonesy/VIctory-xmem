@@ -23,6 +23,9 @@
 //! - `told_lawful`, `told_queued_lawful` (0, 1):
 //!   `crate::descriptor::host::told_lawful` and `told_queued_lawful`; these
 //!   and the records' knobs are logged when changed;
+//! - `skip_addr0_spans`, `canon_oldest_first` (0, 1):
+//!   `crate::descriptor::host::skip_addr0_spans` and
+//!   `crate::records::canon_oldest_first`, logged when changed;
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -115,10 +118,15 @@ knobs! {
     TOLD_LAWFUL "told_lawful",
     // `crate::descriptor::host::told_queued_lawful`, 0 or 1.
     TOLD_QUEUED_LAWFUL "told_queued_lawful",
+    // `crate::descriptor::host::skip_addr0_spans` (after the upstream
+    // branch rdna2-3's 6f22413), 0 or 1.
+    SKIP_ADDR0_SPANS "skip_addr0_spans",
+    // `crate::records::canon_oldest_first` (after rdna2-3's 6b70334), 0 or 1.
+    CANON_OLDEST_FIRST "canon_oldest_first",
 }
 
 /// Knobs whose changes are logged ("live: <key> = v").
-const LOGGED: [&str; 9] = [
+const LOGGED: [&str; 11] = [
     "rest_keep",
     "rest_grace",
     "waiting_first",
@@ -128,6 +136,8 @@ const LOGGED: [&str; 9] = [
     "told_retry",
     "told_lawful",
     "told_queued_lawful",
+    "skip_addr0_spans",
+    "canon_oldest_first",
 ];
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
