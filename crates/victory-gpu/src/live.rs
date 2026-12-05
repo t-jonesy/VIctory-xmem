@@ -12,6 +12,8 @@
 //!   containers hold them);
 //! - `census=<anything>`: when its value changes, what ran since the last
 //!   census is written to `<file>.census`, by name;
+//! - `indirect_split_after_write` (0, 1): `crate::draw` `split_after_write`
+//!   (upstream issue 523);
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -77,6 +79,8 @@ knobs! {
     EARLY_MS "early_ms",
     TURN "turn",
     THROTTLE "throttle",
+    // `crate::draw` `split_after_write` (upstream issue 523), 0 or 1.
+    INDIRECT_SPLIT_AFTER_WRITE "indirect_split_after_write",
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
