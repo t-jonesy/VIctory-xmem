@@ -41,12 +41,25 @@ pub(crate) struct Canon {
     free: Mutex<Vec<u32>>,
     next: AtomicU32,
     cursor: AtomicU32,
+    /// Per slot: on the free list and not taken yet. With
+    /// [`record_keep_freed`] a freed slot keeps its key, place, record and
+    /// view until it is taken ([`Canon::take`]); named again before that, it
+    /// is back in use ([`Canon::revive`]). Entries of `free` whose flag is
+    /// clear are left over and skipped.
+    parked: Box<[std::sync::atomic::AtomicBool]>,
+    /// How many slots are parked (free and not taken).
+    free_n: AtomicU32,
+    /// Per slot: the newest submission (low 32 bits) that may have named it
+    /// when a cell or a draw last did ([`record_fence`]).
+    last: Box<[AtomicU32]>,
 }
 
 unsafe impl Send for Canon {}
 unsafe impl Sync for Canon {}
 
 static STATS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+/// Counts of [`unmade_part`] (not reset by the records line).
+static MORE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static STEP: AtomicU32 = AtomicU32::new(1);
 static REST: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -74,10 +87,91 @@ pub(crate) const UNPLANNED: usize = 17;
 pub(crate) const APART: usize = 20;
 const UNMADE: usize = 21;
 const UNPLACED: usize = 22;
+/// [`MORE`]: freed slots that kept their record ([`record_keep_freed`]),
+/// taken again so, named again before that, slots handed out at a take
+/// although a submission since their last use may still run (none left
+/// fenced: [`record_fence`]), rests and frees put off so, retries of told
+/// cells ([`told_retry`]) put off for the round's budget.
+const PARKED: usize = 0;
+const TAKEN_PARKED: usize = 1;
+const REVIVED: usize = 2;
+const UNFENCED_TAKE: usize = 3;
+const FENCED_RECLAIM: usize = 4;
+const RETRY_OVER: usize = 5;
+const REMADE: usize = 18;
 
 pub(crate) fn count(what: usize, n: u64) {
     STATS[what].fetch_add(n, Relaxed);
 }
+
+/// A whole-number switch: the live control while set, else the launch's
+/// environment variable (read once), else `default`.
+fn switch(
+    knob: &crate::live::Knob,
+    launched: &'static OnceLock<i64>,
+    env: &str,
+    default: i64,
+) -> i64 {
+    knob.get().unwrap_or_else(|| {
+        *launched.get_or_init(|| {
+            std::env::var(env)
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(default)
+        })
+    })
+}
+
+/// `VICTORY_RECORD_KEEP_FREED` (live `record_keep_freed`; default 1): a slot
+/// the records free keeps its key, its place, its record and its view until
+/// the slot is taken for another key, instead of losing them at once (a
+/// record copy the GPU still read then found slot 0, black, or the slot's
+/// cyan). Named again meanwhile, it is in use again. 0: as before.
+pub(crate) fn record_keep_freed() -> bool {
+    static LAUNCHED: OnceLock<i64> = OnceLock::new();
+    switch(
+        &crate::live::RECORD_KEEP_FREED,
+        &LAUNCHED,
+        "VICTORY_RECORD_KEEP_FREED",
+        1,
+    ) != 0
+}
+
+/// `VICTORY_RECORD_FENCE` (live `record_fence`; default 16): a slot is put to
+/// rest, freed or taken for another key only once every submission that
+/// may have named it when a cell or a draw last did has finished, and this
+/// many more (review E R1: the rest age alone is a frame delay only by the
+/// size of the title's heaps). 0: by age alone, as before.
+pub(crate) fn record_fence() -> u32 {
+    static LAUNCHED: OnceLock<i64> = OnceLock::new();
+    switch(
+        &crate::live::RECORD_FENCE,
+        &LAUNCHED,
+        "VICTORY_RECORD_FENCE",
+        16,
+    )
+    .clamp(0, 1 << 20) as u32
+}
+
+/// `VICTORY_TOLD_RETRY` (live `told_retry`; default 256): a told cell that
+/// names its slot already, whose slot is not made from its record and does
+/// not wait for that lawfully (a texture object's host copy, a Flip, kept at
+/// rest), has it made again, up to this many a round (review E R4: a Flip
+/// dropped, a texture the pass took out of its queue, left them unmade for
+/// good, ~1,000 at steady state). 0: as before.
+pub(crate) fn told_retry() -> u32 {
+    static LAUNCHED: OnceLock<i64> = OnceLock::new();
+    switch(
+        &crate::live::TOLD_RETRY,
+        &LAUNCHED,
+        "VICTORY_TOLD_RETRY",
+        256,
+    )
+    .clamp(0, 1 << 20) as u32
+}
+
+/// Retries of told cells left this round ([`told_retry`]).
+static RETRIES: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn apart(address: u64, len: u64, format: u32, unordered: bool) {
     if STATS[APART].fetch_add(1, Relaxed) < 24 {
@@ -154,6 +248,22 @@ pub(crate) fn canon() -> &'static Canon {
 }
 
 static READY: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether `host` is the heap of views by record and a cell of a title heap
+/// names its slot `slot` now (it holds it: `refs`, taken by `told_at`).
+/// False before the heap is made (no lookup that could make it).
+pub(crate) fn named_slot(host: &HostHeap, slot: u32) -> bool {
+    let at = READY.load(Acquire);
+    if at == 0 {
+        return false;
+    }
+    let c = unsafe { &*(at as *const Canon) };
+    std::ptr::eq(c.host, host)
+        && c.refs.get(slot as usize).is_some_and(|refs| {
+            let n = refs.load(Acquire);
+            n != 0 && n < BUSY
+        })
+}
 
 pub(crate) fn mirrored(chunk: usize, buffer: &ID3D12Resource, bytes: u64) {
     let at = READY.load(Acquire);
@@ -264,10 +374,16 @@ fn places_of(key: u64) -> [usize; 2] {
 impl Places {
     fn put(&self, at: usize, key: u64, slot: u32) {
         let to = (self.card.data + at * PLACE) as *mut u32;
+        // The table is in the card's memory, written through a
+        // write-combined window: without the fences the card may see the new
+        // key beside the old slot (a cuckoo move), another view's texture
+        // for a read (review E 2a).
         unsafe {
             to.add(2).write_volatile(0);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             to.write_volatile(key as u32);
             to.add(1).write_volatile((key >> 32) as u32);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             to.add(2).write_volatile(slot);
         }
         self.held[at].store(slot, Release);
@@ -469,6 +585,11 @@ impl Canon {
             free: Mutex::new(Vec::new()),
             next: AtomicU32::new(1),
             cursor: AtomicU32::new(1),
+            parked: (0..SLOTS)
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
+            free_n: AtomicU32::new(0),
+            last: cells(SLOTS),
         }
     }
 
@@ -510,11 +631,96 @@ impl Canon {
         {
             named.store(now, Relaxed);
         }
+        self.used(slot);
     }
 
+    /// Slot `slot` was named by a cell or a draw: stamped with the newest
+    /// submission that may read it ([`record_fence`]), and in use again if
+    /// it was freed and not taken ([`Canon::revive`]).
+    fn used(&self, slot: u32) {
+        if let Some(last) = self.last.get(slot as usize) {
+            let now = crate::host::newest_submission() as u32;
+            if last.load(Relaxed) != now {
+                last.store(now, Relaxed);
+            }
+        }
+        self.revive(slot);
+    }
+
+    /// Whether every submission that may have named slot `slot` when it was
+    /// last named has finished, and [`record_fence`] more.
+    fn fenced(&self, slot: u32) -> bool {
+        let lag = record_fence();
+        if lag == 0 {
+            return true;
+        }
+        let last = self.last.get(slot as usize).map_or(0, |l| l.load(Relaxed));
+        passed(last, crate::host::submissions().1 as u32, lag)
+    }
+
+    /// A freed slot not yet taken ([`record_keep_freed`]) was named again:
+    /// in use again (its entry on the free list is skipped).
+    fn revive(&self, slot: u32) {
+        if let Some(parked) = self.parked.get(slot as usize)
+            && parked.load(Relaxed)
+            && parked.swap(false, AcqRel)
+        {
+            self.free_n.fetch_sub(1, Relaxed);
+            MORE[REVIVED].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Puts slot `slot` on the free list (its key let go of already, or
+    /// kept until it is taken: [`record_keep_freed`]).
+    fn park(&self, slot: u32) {
+        if let Some(parked) = self.parked.get(slot as usize)
+            && !parked.swap(true, AcqRel)
+        {
+            self.free_n.fetch_add(1, Relaxed);
+            self.free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(slot);
+        }
+    }
+
+    /// A free slot with no key: one that was freed (and its key let go of
+    /// now, if it kept it), or a new one; 0 if all are taken. Called with
+    /// no shard locked.
     fn take(&self) -> u32 {
-        if let Some(slot) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            return slot;
+        // (Parked only once fenced, `reclaim`, and in use again if named
+        // since: `revive`. Counted should one not be fenced all the same.)
+        let mut taken = 0;
+        loop {
+            let Some(slot) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+                break;
+            };
+            let Some(parked) = self.parked.get(slot as usize) else {
+                continue;
+            };
+            // Left over: named again since, or taken by another entry.
+            if !parked.load(Acquire) {
+                continue;
+            }
+            if !parked.swap(false, AcqRel) {
+                continue;
+            }
+            self.free_n.fetch_sub(1, Relaxed);
+            let key = self.keys[slot as usize].load(Acquire);
+            if key == 0 || self.evict(slot, key) {
+                if key != 0 {
+                    MORE[TAKEN_PARKED].fetch_add(1, Relaxed);
+                    if !self.fenced(slot) {
+                        MORE[UNFENCED_TAKE].fetch_add(1, Relaxed);
+                    }
+                }
+                taken = slot;
+                break;
+            }
+            // Held meanwhile: in use again.
+        }
+        if taken != 0 {
+            return taken;
         }
         let slot = self.next.fetch_add(1, AcqRel);
         if slot < SLOTS {
@@ -524,31 +730,69 @@ impl Canon {
         0
     }
 
+    /// Lets go of key `key` that freed slot `slot` kept
+    /// ([`record_keep_freed`]): out of its shard and the places, its record
+    /// zeroed. Its view stays until the slot is made from its new key. False
+    /// if a cell holds the slot again (it is in use).
+    fn evict(&self, slot: u32, key: u64) -> bool {
+        {
+            let mut map = self.shards[shard_of(key)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.keys[slot as usize].load(Acquire) != key
+                || self.refs[slot as usize]
+                    .compare_exchange(0, BUSY, AcqRel, Acquire)
+                    .is_err()
+            {
+                return false;
+            }
+            if map.get(&key) == Some(&slot) {
+                map.remove(&key);
+            }
+            if let Some(p) = places() {
+                p.remove(key, slot);
+            }
+            self.keys[slot as usize].store(0, Release);
+            unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile([0; 4]) };
+        }
+        self.refs[slot as usize].store(0, Release);
+        true
+    }
+
     pub(crate) fn slot(&self, key: u64, view: &View, now: bool) -> u32 {
         let frame = step();
         let shard = &self.shards[shard_of(key)];
+        let found =
+            |map: &HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>| {
+                let &slot = map.get(&key)?;
+                self.named[slot as usize].store(frame, Relaxed);
+                self.revive(slot);
+                Some(slot)
+            };
+        if let Some(slot) = found(&shard.lock().unwrap_or_else(|e| e.into_inner())) {
+            return slot;
+        }
+        // (Taken with no shard locked: a freed slot that kept its key lets
+        // go of it under that key's shard lock.)
+        let mut slot = self.take();
+        if slot == 0 {
+            let rest = REST.load(Relaxed);
+            self.reclaim(SLOTS, rest, rest);
+            slot = self.take();
+        }
         let slot = {
             let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&slot) = map.get(&key) {
-                self.named[slot as usize].store(frame, Relaxed);
-                return slot;
+            if let Some(found) = found(&map) {
+                if slot != 0 {
+                    self.park(slot);
+                }
+                return found;
             }
-            let mut slot = self.take();
             if slot == 0 {
-                drop(map);
-                let rest = REST.load(Relaxed);
-                self.reclaim(SLOTS, rest, rest);
-                map = shard.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(&slot) = map.get(&key) {
-                    return slot;
+                if STATS[FULL].fetch_add(1, Relaxed) == 0 {
+                    tracing::error!("records: every view slot is held; new views read nothing");
                 }
-                slot = self.take();
-                if slot == 0 {
-                    if STATS[FULL].fetch_add(1, Relaxed) == 0 {
-                        tracing::error!("records: every view slot is held; new views read nothing");
-                    }
-                    return 0;
-                }
+                return 0;
             }
             self.named[slot as usize].store(frame, Relaxed);
             self.keys[slot as usize].store(key, Release);
@@ -579,6 +823,7 @@ impl Canon {
             return false;
         };
         if refs.fetch_add(1, AcqRel) < BUSY && self.keys[slot as usize].load(Acquire) == key {
+            self.used(slot);
             return true;
         }
         refs.fetch_sub(1, AcqRel);
@@ -588,6 +833,7 @@ impl Canon {
     fn release(&self, slot: u32) {
         if let Some(refs) = self.refs.get(slot as usize) {
             self.named[slot as usize].store(step(), Relaxed);
+            self.used(slot);
             refs.fetch_sub(1, AcqRel);
         }
     }
@@ -605,16 +851,30 @@ impl Canon {
                 slot = 1;
             }
             let key = self.keys[slot as usize].load(Acquire);
-            if key == 0 || self.refs[slot as usize].load(Acquire) != 0 || aged(slot) < rest {
+            if key == 0
+                || self.parked[slot as usize].load(Relaxed)
+                || self.refs[slot as usize].load(Acquire) != 0
+                || aged(slot) < rest
+            {
+                continue;
+            }
+            if !self.fenced(slot) {
+                MORE[FENCED_RECLAIM].fetch_add(1, Relaxed);
                 continue;
             }
             if aged(slot) < long {
-                if self.host.rests(slot) {
+                let grace = crate::descriptor::host::rest_grace();
+                let hard = grace != 0 && aged(slot) >= rest.saturating_mul(grace);
+                if self.host.rests(slot, hard) {
                     continue;
                 }
                 if let Some(view) = crate::descriptor::view_of(key as u32, (key >> 32) as u32) {
-                    self.host.rest(slot);
+                    self.host.rest(slot, hard);
                     STATS[RESTED].fetch_add(1, Relaxed);
+                    // (`rest` stored `quick = 0` before this load of `refs`;
+                    // `told_at` adds to `refs` before it loads `quick`: one
+                    // of the two sees the other's store, review E 1a.)
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                     if self.refs[slot as usize].load(Acquire) != 0 || aged(slot) < rest {
                         self.host.mirror(
                             slot,
@@ -624,6 +884,24 @@ impl Canon {
                     }
                     continue;
                 }
+            }
+            // Freed keeping what it has until it is taken: a record copy the
+            // GPU still reads finds it as before.
+            if record_keep_freed() {
+                let _map = self.shards[shard_of(key)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if aged(slot) < rest
+                    || self.refs[slot as usize].load(Acquire) != 0
+                    || self.keys[slot as usize].load(Acquire) != key
+                {
+                    continue;
+                }
+                drop(_map);
+                self.park(slot);
+                MORE[PARKED].fetch_add(1, Relaxed);
+                STATS[FREED].fetch_add(1, Relaxed);
+                continue;
             }
             {
                 let mut map = self.shards[shard_of(key)]
@@ -645,23 +923,26 @@ impl Canon {
             }
             self.host.mirror(slot, self.handle(slot), false);
             self.refs[slot as usize].store(0, Release);
-            self.free
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(slot);
+            self.park(slot);
             STATS[FREED].fetch_add(1, Relaxed);
         }
     }
 
     fn long(&self, rest: u32) -> u32 {
-        let crowded = self.next.load(Relaxed) > SLOTS / 2
-            && self.free.lock().unwrap_or_else(|e| e.into_inner()).len() < (SLOTS / 16) as usize;
+        let crowded = self.next.load(Relaxed) > SLOTS / 2 && self.free_n.load(Relaxed) < SLOTS / 16;
         if crowded {
             rest.saturating_mul(LONG)
         } else {
             u32::MAX
         }
     }
+}
+
+/// Whether `lag` submissions have finished past `last` (low 32 bits of
+/// submission numbers, `finished` the last finished): wrapping, a stamp
+/// more than 2^31 submissions old is long done.
+fn passed(last: u32, finished: u32, lag: u32) -> bool {
+    finished.wrapping_sub(last) as i32 >= lag.min(i32::MAX as u32) as i32
 }
 
 fn typed(view: &View) -> bool {
@@ -809,6 +1090,36 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
         slot = resolve(c, &words);
         if slot == cell.load(Relaxed) {
             c.touch(slot);
+            // Named, but not made from its record, and not waiting for that
+            // lawfully: made again (review E R4).
+            if slot != 0 && c.host.quick_key(slot) != key {
+                crate::descriptor::host::UNMADE_MORE[crate::descriptor::host::MORE_TOLD_STUCK]
+                    .fetch_add(1, Relaxed);
+                if told_retry() != 0 && !c.host.slot_deferred(slot, key) {
+                    let left = RETRIES.load(Relaxed);
+                    if left != 0
+                        && RETRIES
+                            .compare_exchange(left, left - 1, Relaxed, Relaxed)
+                            .is_ok()
+                    {
+                        crate::descriptor::host::UNMADE_MORE
+                            [crate::descriptor::host::MORE_TOLD_RETRIED]
+                            .fetch_add(1, Relaxed);
+                        c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
+                        return;
+                    }
+                    MORE[RETRY_OVER].fetch_add(1, Relaxed);
+                }
+            }
+            // Made null as stale while the title names it (before it was
+            // named, or a clash that came with it): made again, once (the
+            // make clears the mark). With the switch, a named slot is never
+            // made null as stale, so two that clash cannot take turns.
+            if slot != 0 && crate::descriptor::host::stale_keep_named() && c.host.stale_null(slot) {
+                STATS[REMADE].fetch_add(1, Relaxed);
+                crate::descriptor::host::STALE_SKIPS[2].fetch_add(1, Relaxed);
+                c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
+            }
             return;
         }
         let mut tries = 0;
@@ -846,6 +1157,7 @@ pub(crate) fn forgotten(i: u32, generation: u32) {
 
 pub(crate) fn round(required: bool) {
     let c = canon();
+    RETRIES.store(told_retry(), Relaxed);
     let mut all = 0u64;
     let mut sweep = 0u32;
     crate::descriptor::title_view_heaps(|heap| {
@@ -940,6 +1252,30 @@ pub(crate) fn copy_aside(list: &crate::host::HostList, from: u64, len: u64) -> O
     Some(to as u64)
 }
 
+/// The records' part of the five-second line of slots that show nothing
+/// of their record (`crate::descriptor::host::unmade_line`), since the last.
+pub(crate) fn unmade_part() -> String {
+    let d: [u64; 6] = std::array::from_fn(|i| MORE[i].swap(0, Relaxed));
+    let (free, rest) = Some(READY.load(Acquire))
+        .filter(|&at| at != 0)
+        .map_or((0, 0), |at| {
+            let c = unsafe { &*(at as *const Canon) };
+            (c.free_n.load(Relaxed), REST.load(Relaxed))
+        });
+    format!(
+        "records (record_keep_freed={} record_fence={} told_retry={}): freed keeping their record {}, taken so {}, named again before {}, {free} free now; taken while a submission since their last use may run {}, rests and frees put off so {}; told retries over the round's budget {}; rest age {rest} rounds",
+        u8::from(record_keep_freed()),
+        record_fence(),
+        told_retry(),
+        d[0],
+        d[1],
+        d[2],
+        d[3],
+        d[4],
+        d[5]
+    )
+}
+
 pub(crate) fn line(frames: f64) {
     let s: Vec<f64> = STATS
         .iter()
@@ -948,10 +1284,10 @@ pub(crate) fn line(frames: f64) {
     let c = canon();
     let (held, free) = (
         c.next.load(Relaxed).min(SLOTS),
-        c.free.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        c.free_n.load(Relaxed) as usize,
     );
     tracing::info!(
-        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
+        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory; {:.2} slots made null as stale while a title heap named them, made again (VICTORY_STALE_KEEP_NAMED)",
         s[TOLD],
         s[MOVED],
         s[STALE],
@@ -970,6 +1306,42 @@ pub(crate) fn line(frames: f64) {
         s[LEFT],
         s[APART],
         s[UNPLANNED],
-        s[UNMADE]
+        s[UNMADE],
+        s[REMADE]
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slot is fenced once `lag` submissions past its last use have
+    /// finished, across the wrap of the 32-bit stamps.
+    #[test]
+    fn a_slot_is_fenced_once_its_last_use_is_done() {
+        assert!(passed(100, 116, 16));
+        assert!(!passed(100, 115, 16));
+        assert!(!passed(100, 90, 16));
+        assert!(passed(100, 100, 0));
+        // Across the wrap.
+        assert!(passed(u32::MAX - 4, 12, 16));
+        assert!(!passed(u32::MAX - 4, 10, 16));
+        // A stamp from far ahead (a newest submission not begun yet) is not
+        // done.
+        assert!(!passed(200, 100, 1));
+    }
+
+    /// The switches are on (or at their defaults) unless set.
+    #[test]
+    fn record_switches_default_on() {
+        if std::env::var_os("VICTORY_RECORD_KEEP_FREED").is_none() {
+            assert!(record_keep_freed());
+        }
+        if std::env::var_os("VICTORY_RECORD_FENCE").is_none() {
+            assert_eq!(record_fence(), 16);
+        }
+        if std::env::var_os("VICTORY_TOLD_RETRY").is_none() {
+            assert_eq!(told_retry(), 256);
+        }
+    }
 }

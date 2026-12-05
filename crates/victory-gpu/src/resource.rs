@@ -1174,7 +1174,21 @@ pub(crate) struct HostTexture {
     pub(crate) gpu_written: crate::texture::GpuWritten,
     piece: Option<crate::pool::Piece>,
     leaving_alone: std::sync::atomic::AtomicBool,
+    /// What the look at its memory after its last whole upload for a slot
+    /// picked by index found (`crate::draw`, `VICTORY_UPLOAD_WAIT_PENDING=1`):
+    /// [`CONTENT_UNKNOWN`], [`CONTENT_BLANK`] or [`CONTENT_FILLED`].
+    pub(crate) content: std::sync::atomic::AtomicU8,
 }
+
+/// [`HostTexture::content`]: not looked at.
+#[cfg(windows)]
+pub(crate) const CONTENT_UNKNOWN: u8 = 0;
+/// [`HostTexture::content`]: uploaded from memory that read all zero.
+#[cfg(windows)]
+pub(crate) const CONTENT_BLANK: u8 = 1;
+/// [`HostTexture::content`]: uploaded from memory that did not.
+#[cfg(windows)]
+pub(crate) const CONTENT_FILLED: u8 = 2;
 
 /// What a host copy was filled with last.
 #[cfg(windows)]
@@ -1867,12 +1881,15 @@ pub(crate) fn room_lately() -> bool {
 const ROOM_PERCENT: u64 = 86;
 
 /// The card's memory in use, less the free space of texture blocks, under
-/// which [`room`] lets new textures be made: `VICTORY_TEXTURE_ROOM_PERCENT`
+/// which [`room`] lets new textures be made: the live control
+/// `texture_room_percent` while set, else `VICTORY_TEXTURE_ROOM_PERCENT`
 /// (50 to 97), else [`ROOM_PERCENT`].
 #[cfg(windows)]
 pub(crate) fn room_percent() -> u64 {
     static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_PERCENT", ROOM_PERCENT))
+    let launched =
+        || *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_PERCENT", ROOM_PERCENT));
+    live_percent(crate::live::TEXTURE_ROOM_PERCENT.get()).unwrap_or_else(launched)
 }
 
 /// The card's memory in use, all of it, under which [`room`] lets new
@@ -1881,9 +1898,18 @@ pub(crate) fn room_percent() -> u64 {
 /// fit to the PC's memory, which the card then reads over the bus. Raised,
 /// fewer textures wait; too high, frames stall at random.
 #[cfg(windows)]
+/// The live control `texture_room_cap_percent` overrides it while set.
 pub(crate) fn room_cap_percent() -> u64 {
     static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_CAP_PERCENT", 92))
+    let launched = || *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_CAP_PERCENT", 92));
+    live_percent(crate::live::TEXTURE_ROOM_CAP_PERCENT.get()).unwrap_or_else(launched)
+}
+
+/// A room line the live controls give (`crate::live`), held to the
+/// environment's range, 50 to 97.
+#[cfg(windows)]
+fn live_percent(given: Option<i64>) -> Option<u64> {
+    given.map(|percent| percent.clamp(50, 97) as u64)
 }
 
 #[cfg(windows)]
@@ -2247,10 +2273,14 @@ fn block_fates(
 /// After crbns/victory-tapin's `drain_moves` (r30-r35), reimplemented on this tree's sweep.
 fn pool_move_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_some_and(|v| v == "1"))
+    crate::live::POOL_MOVE
+        .on(|| *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_some_and(|v| v == "1")))
 }
 
 fn pool_move_bytes() -> u64 {
+    if let Some(mb) = crate::live::POOL_MOVE_MB.get() {
+        return (mb.clamp(8, 4096) as u64) << 20;
+    }
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
         std::env::var("VICTORY_POOL_MOVE_MB")
@@ -2858,6 +2888,7 @@ impl HostTexture {
             gpu_written: crate::texture::GpuWritten::of(&desc),
             piece,
             leaving_alone: Default::default(),
+            content: std::sync::atomic::AtomicU8::new(CONTENT_UNKNOWN),
         }
     }
 }

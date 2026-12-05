@@ -325,6 +325,16 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
         && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// Whether the live controls leave out what runs `this` now (`crate::live`).
+#[cfg(windows)]
+pub(crate) fn live_skips(this: This) -> bool {
+    if !crate::live::enabled() || this.is_null() {
+        return false;
+    }
+    // (Every stage is counted, so no short cut.)
+    pipeline(this).named.iter().fold(false, |out, n| n.left_out() | out)
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
@@ -448,6 +458,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// What the live controls know its programs by (none without them).
+    #[cfg(windows)]
+    named: Vec<Arc<crate::live::Named>>,
     #[cfg(windows)]
     native: Option<Box<NativeGraphics>>,
 }
@@ -540,6 +553,7 @@ pub(crate) fn create_native_graphics(
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         builder: false,
+        named: Vec::new(),
         native: Some(Box::new(NativeGraphics {
             key,
             state,
@@ -774,6 +788,11 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         #[cfg(windows)]
+        named: shaders
+            .iter()
+            .filter_map(|s| crate::live::named(s.stage, &s.hash, &s.container))
+            .collect(),
+        #[cfg(windows)]
         native: None,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -840,6 +859,7 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         builder: false,
+        named: Vec::new(),
         native: None,
         shaders: Vec::new(),
         bound: std::sync::atomic::AtomicBool::new(false),
