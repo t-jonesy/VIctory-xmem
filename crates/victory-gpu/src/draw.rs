@@ -929,6 +929,53 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// The title's milliseconds a frame, smoothed over the last few frames,
+/// as the passes of `frame` see them (at least 1).
+fn frame_ms(frame: u64) -> u64 {
+    // The frame last seen and the moment it was first seen, and the
+    // smoothed milliseconds a frame (in sixteenths of one).
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static SMOOTHED: AtomicU64 = AtomicU64::new(0);
+    let before = SEEN[0].load(Ordering::Relaxed);
+    if frame > before
+        && SEEN[0]
+            .compare_exchange(before, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let now = crate::host::now_ms();
+        let then = SEEN[1].swap(now, Ordering::Relaxed);
+        if before != 0 && then != 0 {
+            // (A wait of more than a second, a loading screen, counts as
+            // a second.)
+            let each = (now.saturating_sub(then) / (frame - before)).min(1000) << 4;
+            let old = SMOOTHED.load(Ordering::Relaxed);
+            let new = if old == 0 { each } else { (old * 3 + each) / 4 };
+            SMOOTHED.store(new, Ordering::Relaxed);
+        }
+    }
+    match SMOOTHED.load(Ordering::Relaxed) >> 4 {
+        // Not timed yet: as at 60 frames a second.
+        0 => 16,
+        ms => ms,
+    }
+}
+
+/// `VICTORY_RECHECK_BY_FRAME` (live `recheck_by_frame`; default 0): the cap
+/// of the looks again at away textures is timed by the title's frame
+/// (upstream PR 496, our 5adf2bb); 0: from texture pass to texture pass, as
+/// before it (it measured worse on an RX 9070 XT: late textures 18-19k ->
+/// 24-29k).
+fn recheck_by_frame() -> bool {
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::RECHECK_BY_FRAME.on(|| {
+        *LAUNCHED.get_or_init(|| {
+            let on = std::env::var("VICTORY_RECHECK_BY_FRAME").is_ok_and(|v| v.trim() == "1");
+            tracing::info!(on, "away textures' look-again cap timed by the frame (VICTORY_RECHECK_BY_FRAME, upstream PR 496)");
+            on
+        })
+    })
+}
+
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
@@ -1864,6 +1911,9 @@ impl State {
     }
 
     fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -3405,6 +3455,7 @@ impl State {
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = EARLY_BUDGETS;
+        let early_ms = crate::live::EARLY_MS.get().map_or(early_ms, |v| v.clamp(0, 100) as u64);
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
@@ -3693,15 +3744,26 @@ impl State {
         // half a frame per second, while the title streams by the clock.
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
+        // With `recheck_by_frame` (upstream PR 496): timed from frame to frame.
+        // Timed from pass to pass (several a frame, of any heap and list)
+        // this was 256 frames nearly always, 10-18 s at 14-25 frames a
+        // second, and a texture whose memory the title streamed in was shown
+        // 0.9 s late on average and up to 16 s (`texture_late`
+        // "away_to_upload", the play of 2026-12-02). But measured on an RX
+        // 9070 XT (upstream review 2026-12-04) late textures went 18-19k ->
+        // 24-29k with it, so by default from pass to pass, as before it.
+        // (Both kept timed every pass, so the live switch takes at once.)
         static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
         let took = now
             .saturating_sub(PASSED.swap(now, Ordering::Relaxed))
             .max(1);
-        // (`took` is since the last pass, of any heap and list: several a
-        // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
-        // second)
-        let most = (4000 / took).clamp(16, 256);
+        let by_frame = frame_ms(frame);
+        let most = if recheck_by_frame() {
+            (4000 / by_frame).clamp(16, 256)
+        } else {
+            (4000 / took).clamp(16, 256)
+        };
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -4386,6 +4448,9 @@ impl State {
     fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5647,6 +5712,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
