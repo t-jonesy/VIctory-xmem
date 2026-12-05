@@ -164,8 +164,32 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+/// Brings `placed`, a texture a shader reads, up to date from the target
+/// in its memory if it is a placed view of one in another format
+/// ([`crate::resource::alias_lookup`], [`alias`]): whether it was. A view
+/// that was copied before and finds no target now, or whose copy is
+/// refused, is counted and said (`crate::resource::alias_lost`, ghost-1204l
+/// T1): it keeps showing its last copy.
+pub(crate) fn alias_refresh(list: &HostList, placed: This) -> bool {
+    use crate::resource::Miss;
+    match crate::resource::alias_lookup(placed) {
+        Ok(source) => {
+            let done = alias(list, placed, source);
+            if !done {
+                crate::resource::alias_lost(placed, None);
+            }
+            done
+        }
+        Err(Miss::NotPlaced) => false,
+        Err(miss) => {
+            crate::resource::alias_lost(placed, Some(miss));
+            false
+        }
+    }
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
-/// of `source` in another format (`crate::resource::alias_of`), up to date
+/// of `source` in another format (`crate::resource::alias_lookup`), up to date
 /// with what the host wrote to `source`: the texels of every level and
 /// layer are copied as they are.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
@@ -307,6 +331,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    crate::resource::alias_copied(placed, source);
     let Some(buffer) = &through.buffer else {
         unsafe {
             for index in 0..through.parts.len() {
@@ -1024,6 +1049,15 @@ pub(crate) fn host_written(resource: This) {
 /// format).
 static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether `address` lies in the memory of a texture the host copied into
+/// ([`HOST_WRITTEN_AT`]).
+pub(crate) fn host_written_at(address: u64) -> bool {
+    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    map.range(..=address)
+        .next_back()
+        .is_some_and(|(at, d)| address < *at + d.0)
+}
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -2013,8 +2047,11 @@ impl Staging {
         self.dirty_levels
             .store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
-        #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        // (Three windows, as the prints look: a texture with any texel set
+        // leaves at its first non-zero word.)
+        if windows_zero(tiled) {
+            crate::blankwatch::detiled_blank(self.memory, &self.layout.desc, self.first, tiled.len());
+            #[cfg(feature = "diagnostics")]
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
@@ -2145,6 +2182,18 @@ fn print_of(bytes: &[u8], full: Option<Digest>) -> (u64, bool) {
         (print, blank)
     };
     ((print as u64 ^ (print >> 64) as u64) | 1, blank)
+}
+
+/// Whether the bytes [`print_of`] looks at are all zero.
+fn windows_zero(bytes: &[u8]) -> bool {
+    const WINDOW: usize = 16 << 10;
+    let len = bytes.len();
+    if len <= 3 * WINDOW {
+        return all_zero(bytes);
+    }
+    [0, (len / 2) & !0xfff, len - WINDOW]
+        .into_iter()
+        .all(|from| all_zero(&bytes[from..from + WINDOW]))
 }
 
 /// Whether every byte is zero (eight at a time).
