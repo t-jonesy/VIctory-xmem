@@ -4547,14 +4547,56 @@ impl HostHeap {
     /// Nor is one made null on purpose: stale (a newer view of its memory;
     /// `VICTORY_STALE_KEEP_NAMED` makes named ones again itself), its memory
     /// gone, or kept shown after its view went ([`gone_keep_ms`]).
+    #[cfg(test)]
     pub(crate) fn slot_deferred(&self, index: u32, key: u64) -> bool {
-        if self.waits.has(index) || self.resting.has(index) {
-            return true;
+        self.slot_wait_why(index, key, 0, false).is_some()
+    }
+
+    /// As [`HostHeap::slot_deferred`], and why ([`TOLD_WAIT_NAMES`]). With
+    /// `more` ([`told_lawful`], best1204m) also two waits a remaking cannot
+    /// end, which used up the retries' budget for nothing: the record's view
+    /// is gone (the title released its resource and left the record in its
+    /// heap: [`HostHeap::mirror`] finds nothing to make), or it is of a
+    /// texture object with no host copy yet whose slot kept its old view
+    /// meanwhile (kept, it is not in `waits`, and a remaking from a told
+    /// cell, not a draw, keeps it again). The second is noted again in the
+    /// map of waiting slots under `handle` (the canon slot's record) if one
+    /// is given, so the texture's making makes it.
+    #[cfg(test)]
+    pub(crate) fn slot_wait_why(
+        &self,
+        index: u32,
+        key: u64,
+        handle: u64,
+        more: bool,
+    ) -> Option<usize> {
+        self.slot_wait(index, key, handle, more).ok()
+    }
+
+    /// As [`HostHeap::slot_wait_why`]: `Ok` with why it waits lawfully
+    /// ([`TOLD_WAIT_NAMES`]), else `Err` with what kind of slot waits for
+    /// nothing lawful ([`TOLD_KIND_NAMES`]; [`TOLD_KIND_OTHER`] without
+    /// `more`). With [`told_queued_lawful`] (best1204n) three of those kinds
+    /// wait lawfully too: a remaking from a told cell defers them by design
+    /// ([`HostHeap::mirror`] makes a placed view only for a draw), so a retry
+    /// could never make them, only queue them again.
+    pub(crate) fn slot_wait(
+        &self,
+        index: u32,
+        key: u64,
+        handle: u64,
+        more: bool,
+    ) -> Result<usize, usize> {
+        if self.waits.has(index) {
+            return Ok(0);
+        }
+        if self.resting.has(index) {
+            return Ok(1);
         }
         if self.null_why.get(index as usize).is_some_and(|why| {
             why.load(std::sync::atomic::Ordering::Relaxed) & (NULL_STALE | NULL_GONE) != 0
         }) {
-            return true;
+            return Ok(2);
         }
         if self
             .gone_kept
@@ -4562,10 +4604,77 @@ impl HostHeap {
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&index)
         {
-            return true;
+            return Ok(3);
         }
-        let pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        pending.contains(&(std::ptr::from_ref(self) as usize, index, key))
+        if NEW_PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(std::ptr::from_ref(self) as usize, index, key))
+        {
+            return Ok(4);
+        }
+        if !more || self.sampler {
+            return Err(TOLD_KIND_OTHER);
+        }
+        let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+            return Ok(5);
+        };
+        #[cfg(windows)]
+        if is_texture_view(&view)
+            && let Some(texture) = view.waiting_texture()
+        {
+            if handle != 0 {
+                super::wait_for(texture, handle);
+            }
+            return Ok(6);
+        }
+        let kind = self.told_kind(index, &view);
+        if told_queued_lawful() {
+            match kind {
+                TOLD_KIND_QUEUED => return Ok(7),
+                TOLD_KIND_PLACED_UAV => return Ok(8),
+                TOLD_KIND_WAITING_UAV => {
+                    // (Noted again, as the shader view's wait above: the
+                    // texture's making makes the slot.)
+                    #[cfg(windows)]
+                    if handle != 0
+                        && let Some(texture) = view.waiting_texture()
+                    {
+                        super::wait_for(texture, handle);
+                    }
+                    return Ok(9);
+                }
+                _ => {}
+            }
+        }
+        let _ = handle;
+        Err(kind)
+    }
+
+    /// What kind of view slot `index` is not made from, for a told cell
+    /// that waits for nothing lawful ([`TOLD_KIND_NAMES`]). A told cell's
+    /// remaking ([`HostHeap::mirror`] not for a draw) never makes a placed
+    /// texture view (`later`): a shader view's slot is queued for the
+    /// texture pass, which makes it with its upload; an unordered one's is
+    /// made by a draw that reads it. A view of a texture object with no host
+    /// copy waits for that copy (`super::wait_for`), whatever its kind. A
+    /// buffer view whose memory the card does not reach yet is not made
+    /// (`crate::records::unmade`).
+    fn told_kind(&self, index: u32, view: &View) -> usize {
+        match view {
+            View::Placed(false, resource, _) if resource[0] != 1 => {
+                if self.queued.may(index) {
+                    TOLD_KIND_QUEUED
+                } else {
+                    TOLD_KIND_UNQUEUED
+                }
+            }
+            View::Placed(true, resource, _) if resource[0] != 1 => TOLD_KIND_PLACED_UAV,
+            #[cfg(windows)]
+            _ if view.waiting_texture().is_some() => TOLD_KIND_WAITING_UAV,
+            _ if view_elements(view).is_some() => TOLD_KIND_BUFFER,
+            _ => TOLD_KIND_OTHER,
+        }
     }
 
     pub(crate) fn quick_key(&self, index: u32) -> u64 {
@@ -6886,6 +6995,93 @@ static UNMADE_COUNTS: [[std::sync::atomic::AtomicU64; UNMADE_KINDS]; 4] =
 pub(crate) static UNMADE_MORE: [std::sync::atomic::AtomicU64; 11] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 pub(crate) const MORE_TOLD_STUCK: usize = 8;
+
+/// Why told cells whose slot was not made from their record wait lawfully
+/// ([`HostHeap::slot_wait`]); (5) and (6) only with [`told_lawful`], the last
+/// three only with [`told_queued_lawful`] as well.
+pub(crate) const TOLD_WAIT_NAMES: [&str; 10] = [
+    "waiting texture object",
+    "kept at rest",
+    "stale or memory gone",
+    "gone but kept shown",
+    "Flip pending",
+    "view gone (released, record left)",
+    "waiting texture object, old view kept",
+    "placed texture in the texture queue",
+    "placed unordered texture (a draw makes it)",
+    "unordered view of a waiting texture object",
+];
+
+/// Since the last five-second line: told cells whose slot was not made from
+/// their record, by [`TOLD_WAIT_NAMES`], then (10) those that wait for
+/// nothing lawful (retried or over the budget), (11) retries after which the
+/// slot was still not made from the record, (12) nanoseconds the retries
+/// took, (13) the longest retry in nanoseconds.
+pub(crate) static TOLD_WAITS: [std::sync::atomic::AtomicU64; 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+pub(crate) const TOLD_UNLAWFUL: usize = 10;
+pub(crate) const TOLD_RETRY_UNMADE: usize = 11;
+pub(crate) const TOLD_RETRY_NS: usize = 12;
+pub(crate) const TOLD_RETRY_LONGEST: usize = 13;
+
+/// What kind of slot a told cell that waits for nothing lawful names
+/// ([`HostHeap::told_kind`]).
+pub(crate) const TOLD_KIND_NAMES: [&str; 6] = [
+    "placed texture in the texture queue",
+    "placed texture out of the queue",
+    "placed unordered texture",
+    "unordered view of a waiting texture object",
+    "buffer view not made (memory not reached)",
+    "other",
+];
+pub(crate) const TOLD_KIND_QUEUED: usize = 0;
+pub(crate) const TOLD_KIND_UNQUEUED: usize = 1;
+pub(crate) const TOLD_KIND_PLACED_UAV: usize = 2;
+pub(crate) const TOLD_KIND_WAITING_UAV: usize = 3;
+pub(crate) const TOLD_KIND_BUFFER: usize = 4;
+pub(crate) const TOLD_KIND_OTHER: usize = 5;
+
+/// Since the last five-second line, by [`TOLD_KIND_NAMES`]: told cells that
+/// wait for nothing lawful (0), and retries after which the slot was still
+/// not made from its record (1).
+pub(crate) static TOLD_KINDS: [[std::sync::atomic::AtomicU64; 6]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 2];
+
+/// `VICTORY_TOLD_QUEUED_LAWFUL` (live `told_queued_lawful`; default 1,
+/// best1204n): a told cell whose slot is not made from its record because it
+/// is a placed texture view still in the texture queue, a placed unordered
+/// texture view, or an unordered view of a texture object with no host copy
+/// yet, waits lawfully and is not retried ([`HostHeap::slot_wait`]). A retry
+/// is a remaking not for a draw, which defers all three by design: it could
+/// not make them (in n100 ~97 % of retries were still not made after, the
+/// "waiting for nothing lawful" class, ~9.7k a 5 s), and for a queued slot it
+/// wrote the slot's queue entry anew each time (a new write number: the
+/// pass's lease and progress on it lost, a slot held back for room let out
+/// again). The pass makes the first; a draw that reads it the second; the
+/// texture's making the third. A placed texture out of the queue is still
+/// retried (that queues it). 0: retried, as in best1204m.
+pub(crate) fn told_queued_lawful() -> bool {
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::TOLD_QUEUED_LAWFUL.on(|| {
+        *LAUNCHED.get_or_init(|| {
+            std::env::var("VICTORY_TOLD_QUEUED_LAWFUL").map_or(true, |v| v.trim() != "0")
+        })
+    })
+}
+
+/// `VICTORY_TOLD_LAWFUL` (live `told_lawful`; default 1): a told cell whose
+/// record's view is gone, or whose slot kept its old view while it waits
+/// for a texture object's host copy, waits lawfully and is not made again
+/// ([`HostHeap::slot_wait_why`]): remaking it changes nothing, and in
+/// best1204l's play those used up the retries' budget (~18k a 5 s, ~13k over
+/// the budget, the same every 5 s). 0: retried, as in best1204l.
+pub(crate) fn told_lawful() -> bool {
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::TOLD_LAWFUL.on(|| {
+        *LAUNCHED
+            .get_or_init(|| std::env::var("VICTORY_TOLD_LAWFUL").map_or(true, |v| v.trim() != "0"))
+    })
+}
 pub(crate) const MORE_TOLD_RETRIED: usize = 9;
 pub(crate) const MORE_ADMITTED: usize = 4;
 
@@ -6915,8 +7111,42 @@ fn unmade_line() {
         .collect::<Vec<_>>()
         .join("; ");
     let (textures, handles) = super::waiting_size();
+    let w: [u64; 14] = std::array::from_fn(|i| TOLD_WAITS[i].swap(0, Relaxed));
+    let kinds: [[u64; 6]; 2] =
+        std::array::from_fn(|k| std::array::from_fn(|i| TOLD_KINDS[k][i].swap(0, Relaxed)));
+    let by_kind = |k: usize| {
+        TOLD_KIND_NAMES
+            .iter()
+            .zip(kinds[k])
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let retried = m[MORE_TOLD_RETRIED];
+    let told = format!(
+        "told_lawful={} told_queued_lawful={}: lawful waits {}; waiting for nothing lawful {} ({}); retries still not made after {} ({}); retries took {:.1} ms, {:.2} us each, longest {:.1} us",
+        u8::from(told_lawful()),
+        u8::from(told_queued_lawful()),
+        TOLD_WAIT_NAMES
+            .iter()
+            .zip(w)
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        w[TOLD_UNLAWFUL],
+        by_kind(0),
+        w[TOLD_RETRY_UNMADE],
+        by_kind(1),
+        w[TOLD_RETRY_NS] as f64 / 1e6,
+        if retried == 0 {
+            0.0
+        } else {
+            w[TOLD_RETRY_NS] as f64 / 1e3 / retried as f64
+        },
+        w[TOLD_RETRY_LONGEST] as f64 / 1e3
+    );
     tracing::info!(
-        "unmade slots (5 s, cyan with slot_debug_colors; rest_keep={} rest_grace={} waiting_first={} gone_keep_ms={}): {by}. Kept at rest {}, named again {} ({} within {REMADE_SOON} frames of their rest); gone but kept shown {}, made null when their time was up {}; waiting texture objects put first {}, let past the room line {}, made {} (longest wait {} frames), the map {textures} textures / {handles} slots; told cells whose slot was not made from their record {}, made again {}; {}",
+        "unmade slots (5 s, cyan with slot_debug_colors; rest_keep={} rest_grace={} waiting_first={} gone_keep_ms={}): {by}. Kept at rest {}, named again {} ({} within {REMADE_SOON} frames of their rest); gone but kept shown {}, made null when their time was up {}; waiting texture objects put first {}, let past the room line {}, made {} (longest wait {} frames), the map {textures} textures / {handles} slots; told cells whose slot was not made from their record {}, made again {} ({told}); {}",
         u8::from(rest_keep()),
         rest_grace(),
         waiting_first(),
@@ -8989,7 +9219,12 @@ mod tests {
         let own = (std::ptr::from_ref(&heap) as usize, 4, 9 << 32 | 1);
         NEW_PENDING.lock().unwrap().insert(own);
         assert!(heap.slot_deferred(4, 9 << 32 | 1));
+        assert_eq!(heap.slot_wait_why(4, 9 << 32 | 1, 0, true), Some(4));
         NEW_PENDING.lock().unwrap().remove(&own);
+        // A record whose view is gone: nothing a remaking could make
+        // (best1204m, `told_lawful`); without it, retried as before.
+        assert_eq!(heap.slot_wait_why(4, 9 << 32 | 1, 0, false), None);
+        assert_eq!(heap.slot_wait_why(4, 9 << 32 | 1, 0, true), Some(5));
     }
 
     /// A slot that showed nothing of its record is counted made again only
@@ -9053,6 +9288,33 @@ mod tests {
                 > before
         );
         heap.keep(6, None);
+    }
+
+
+    /// A told cell's slot not made from its record is told apart by kind:
+    /// a placed texture view in the texture queue (the pass makes it) or
+    /// out of it, and a placed unordered one (a draw makes it).
+    #[test]
+    fn told_slots_not_made_are_told_apart_by_kind() {
+        if std::env::var_os("VICTORY_TOLD_QUEUED_LAWFUL").is_none() {
+            assert!(told_queued_lawful());
+        }
+        assert_eq!(TOLD_KIND_NAMES.len(), TOLD_KINDS[0].len());
+        assert_eq!(TOLD_WAIT_NAMES.len(), TOLD_UNLAWFUL);
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (0x0000_0000, 0x7fef);
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let shader = View::Placed(false, resource, desc);
+        let _ = heap.note_buffer(1, Some(&shader), false);
+        assert_eq!(heap.told_kind(1, &shader), TOLD_KIND_QUEUED);
+        assert_eq!(heap.told_kind(2, &shader), TOLD_KIND_UNQUEUED);
+        assert_eq!(
+            heap.told_kind(2, &View::Placed(true, resource, desc)),
+            TOLD_KIND_PLACED_UAV
+        );
     }
 
     /// Placed texture views at address 0 are told apart; buffers and

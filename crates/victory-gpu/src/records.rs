@@ -153,19 +153,23 @@ pub(crate) fn record_fence() -> u32 {
     .clamp(0, 1 << 20) as u32
 }
 
-/// `VICTORY_TOLD_RETRY` (live `told_retry`; default 256): a told cell that
+/// `VICTORY_TOLD_RETRY` (live `told_retry`; default 2048, 256 in best1204l): a told cell that
 /// names its slot already, whose slot is not made from its record and does
 /// not wait for that lawfully (a texture object's host copy, a Flip, kept at
 /// rest), has it made again, up to this many a round (review E R4: a Flip
 /// dropped, a texture the pass took out of its queue, left them unmade for
-/// good, ~1,000 at steady state). 0: as before.
+/// good, ~1,000 at steady state). 0: as before. Raised to 2048 in best1204m:
+/// a retry is one `HostHeap::mirror` (a view made, ~1-5 us; the five-second
+/// line now times them), the told cells run on the record jobs' threads, and
+/// with [`crate::descriptor::host::told_lawful`] the cells that only used up
+/// the budget no longer ask for one.
 pub(crate) fn told_retry() -> u32 {
     static LAUNCHED: OnceLock<i64> = OnceLock::new();
     switch(
         &crate::live::TOLD_RETRY,
         &LAUNCHED,
         "VICTORY_TOLD_RETRY",
-        256,
+        2048,
     )
     .clamp(0, 1 << 20) as u32
 }
@@ -1095,7 +1099,26 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
             if slot != 0 && c.host.quick_key(slot) != key {
                 crate::descriptor::host::UNMADE_MORE[crate::descriptor::host::MORE_TOLD_STUCK]
                     .fetch_add(1, Relaxed);
-                if told_retry() != 0 && !c.host.slot_deferred(slot, key) {
+                use crate::descriptor::host::{
+                    TOLD_KINDS, TOLD_RETRY_LONGEST, TOLD_RETRY_NS, TOLD_RETRY_UNMADE,
+                    TOLD_UNLAWFUL, TOLD_WAITS,
+                };
+                let why = c.host.slot_wait(
+                    slot,
+                    key,
+                    c.handle(slot),
+                    crate::descriptor::host::told_lawful(),
+                );
+                match why {
+                    Ok(why) => TOLD_WAITS[why].fetch_add(1, Relaxed),
+                    Err(kind) => {
+                        TOLD_KINDS[0][kind].fetch_add(1, Relaxed);
+                        TOLD_WAITS[TOLD_UNLAWFUL].fetch_add(1, Relaxed)
+                    }
+                };
+                if told_retry() != 0
+                    && let Err(kind) = why
+                {
                     let left = RETRIES.load(Relaxed);
                     if left != 0
                         && RETRIES
@@ -1105,7 +1128,15 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
                         crate::descriptor::host::UNMADE_MORE
                             [crate::descriptor::host::MORE_TOLD_RETRIED]
                             .fetch_add(1, Relaxed);
+                        let began = crate::clock::Instant::now();
                         c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
+                        let ns = began.elapsed().as_nanos() as u64;
+                        TOLD_WAITS[TOLD_RETRY_NS].fetch_add(ns, Relaxed);
+                        TOLD_WAITS[TOLD_RETRY_LONGEST].fetch_max(ns, Relaxed);
+                        if c.host.quick_key(slot) != key {
+                            TOLD_WAITS[TOLD_RETRY_UNMADE].fetch_add(1, Relaxed);
+                            TOLD_KINDS[1][kind].fetch_add(1, Relaxed);
+                        }
                         return;
                     }
                     MORE[RETRY_OVER].fetch_add(1, Relaxed);
@@ -1341,7 +1372,7 @@ mod tests {
             assert_eq!(record_fence(), 16);
         }
         if std::env::var_os("VICTORY_TOLD_RETRY").is_none() {
-            assert_eq!(told_retry(), 256);
+            assert_eq!(told_retry(), 2048);
         }
     }
 }

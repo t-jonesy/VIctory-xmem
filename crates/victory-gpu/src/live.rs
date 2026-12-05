@@ -20,6 +20,9 @@
 //!   `record_keep_freed`, `record_fence`, `told_retry`: the records slots'
 //!   rest and free and the slots that show nothing of their record
 //!   (`crate::descriptor::host::rest_keep`, `crate::records`);
+//! - `told_lawful`, `told_queued_lawful` (0, 1):
+//!   `crate::descriptor::host::told_lawful` and `told_queued_lawful`; these
+//!   and the records' knobs are logged when changed;
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -108,7 +111,24 @@ knobs! {
     RECORD_KEEP_FREED "record_keep_freed",
     RECORD_FENCE "record_fence",
     TOLD_RETRY "told_retry",
+    // `crate::descriptor::host::told_lawful`, 0 or 1.
+    TOLD_LAWFUL "told_lawful",
+    // `crate::descriptor::host::told_queued_lawful`, 0 or 1.
+    TOLD_QUEUED_LAWFUL "told_queued_lawful",
 }
+
+/// Knobs whose changes are logged ("live: <key> = v").
+const LOGGED: [&str; 9] = [
+    "rest_keep",
+    "rest_grace",
+    "waiting_first",
+    "gone_keep_ms",
+    "record_keep_freed",
+    "record_fence",
+    "told_retry",
+    "told_lawful",
+    "told_queued_lawful",
+];
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -220,7 +240,11 @@ fn set(key: &str, value: Option<&str>) {
             let now = value.and_then(|v| v.parse::<i64>().ok()).unwrap_or(UNSET);
             let was = k.value.swap(now, Relaxed);
             // (The texture room lines and what slots show meanwhile: logged.)
-            if was != now && (k.name.starts_with("texture_room") || k.name.starts_with("slot_")) {
+            if was != now
+                && (k.name.starts_with("texture_room")
+                    || k.name.starts_with("slot_")
+                    || LOGGED.contains(&k.name))
+            {
                 tracing::info!(
                     "live: {} = {}",
                     k.name,
