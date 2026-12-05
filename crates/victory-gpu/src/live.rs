@@ -12,6 +12,8 @@
 //!   containers hold them);
 //! - `census=<anything>`: when its value changes, what ran since the last
 //!   census is written to `<file>.census`, by name;
+//! - `land_off_submit` (0, 1): `crate::host` `land_off_submit` (upstream PR
+//!   512);
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -77,6 +79,8 @@ knobs! {
     EARLY_MS "early_ms",
     TURN "turn",
     THROTTLE "throttle",
+    // `crate::host` `land_off_submit` (upstream PR 512), 0 or 1.
+    LAND_OFF_SUBMIT "land_off_submit",
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);

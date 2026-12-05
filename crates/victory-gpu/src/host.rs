@@ -3369,6 +3369,23 @@ pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
 
+/// `VICTORY_LAND_OFF_SUBMIT` (live `land_off_submit`; default 0): the end of
+/// `send_late` leaves the reset of landed lists to [`late_helper`] (poked
+/// when more than [`BURY_LAG`] wait), and lands them itself only when more
+/// than four times that wait (upstream PR 512: allocator resets and list
+/// recycling off the `victory-submit` thread). 0: lands them every time, as
+/// before.
+fn land_off_submit() -> bool {
+    static LAUNCHED: OnceLock<bool> = OnceLock::new();
+    crate::live::LAND_OFF_SUBMIT.on(|| {
+        *LAUNCHED.get_or_init(|| {
+            let on = std::env::var("VICTORY_LAND_OFF_SUBMIT").is_ok_and(|v| v.trim() == "1");
+            tracing::info!(on, "landed lists reset off the submitting thread (VICTORY_LAND_OFF_SUBMIT, upstream PR 512)");
+            on
+        })
+    })
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -4271,12 +4288,15 @@ impl Host {
             return;
         };
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let most = {
+        let off_submit = land_off_submit();
+        let (most, backlog) = {
             let mut line = line();
             let Line {
                 line: items,
                 written,
                 lists: flying,
+                landed,
+                poke,
                 ..
             } = &mut *line;
             join_ranges(written, sent.texture_back_ranges.iter().copied());
@@ -4294,7 +4314,13 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= late_most()
+            // (`land_off_submit`: the helper lands what is due; this thread
+            // only once it has fallen far behind.)
+            if off_submit && landed.len() > BURY_LAG as usize {
+                *poke = true;
+            }
+            let backlog = !off_submit || landed.len() > (BURY_LAG as usize) * 4;
+            (*flying >= late_most(), backlog)
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -4307,8 +4333,14 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if off_submit {
+            // (The helper waits on this: it may have been poked above.)
+            LINE_MOVED.notify_one();
+        }
+        if backlog {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
