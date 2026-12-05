@@ -409,6 +409,13 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     crate::indirect::batch::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::waits::line(frames);
+    let splits = SPLITS.swap(0, Ordering::Relaxed);
+    if splits != 0 {
+        tracing::info!(
+            "indirect draw batches opened anew after a compute write per frame: {:.1} (VICTORY_INDIRECT_SPLIT_AFTER_WRITE, upstream issue 523)",
+            splits as f64 / frames
+        );
+    }
     let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
     if ranges.is_empty() {
         return;
@@ -444,6 +451,27 @@ struct Batch {
     scratch: ID3D12Resource,
     wrote: u8,
 }
+
+/// `VICTORY_INDIRECT_SPLIT_AFTER_WRITE` (live `indirect_split_after_write`;
+/// default 1): a draw record asked for after a compute write is clamped in
+/// a batch of its own, opened after a wait for that write ([`State::batched`],
+/// upstream issue 523). 0: the open batch serves it until the title's barrier, as
+/// before.
+fn split_after_write() -> bool {
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::INDIRECT_SPLIT_AFTER_WRITE.on(|| {
+        *LAUNCHED.get_or_init(|| {
+            let on = std::env::var("VICTORY_INDIRECT_SPLIT_AFTER_WRITE")
+                .map_or(true, |v| v.trim() != "0");
+            tracing::info!(on, "indirect draw batches split after a compute write (VICTORY_INDIRECT_SPLIT_AFTER_WRITE, upstream issue 523)");
+            on
+        })
+    })
+}
+
+/// Batches opened anew for a draw record after a compute write
+/// ([`split_after_write`]), since the last line.
+static SPLITS: AtomicU64 = AtomicU64::new(0);
 
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
@@ -1864,6 +1892,9 @@ impl State {
     }
 
     fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -3405,6 +3436,7 @@ impl State {
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = EARLY_BUDGETS;
+        let early_ms = crate::live::EARLY_MS.get().map_or(early_ms, |v| v.clamp(0, 100) as u64);
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
@@ -4386,6 +4418,9 @@ impl State {
     fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5615,14 +5650,37 @@ impl State {
             self.batch = None;
         }
         let (id, offset) = (args.source(), args.offset(arguments));
+        // A draw record (kinds 0, 1 and 10) asked for after a compute shader
+        // that writes buffers was recorded is not the one the open batch
+        // clamped: the title culls, then draws, several times over the same
+        // argument buffer, and a later group's draws read counts clamped
+        // before its own cull ran (upstream issue 523: vehicle bodies missing or
+        // solid black). A new batch, after a wait for those writes.
+        // (Dispatches, kind 2, as before: re-batching them cost ~30 %.)
+        let split = kind != 2
+            && split_after_write()
+            && self
+                .batch
+                .as_ref()
+                .is_some_and(|b| b.wrote & crate::waits::COMPUTE != 0);
+        if split {
+            self.batch = None;
+            SPLITS.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
             return Some((b.scratch.clone(), at));
         }
         self.batch = None;
+        // The new batch's pass reads what those shaders wrote: they finish
+        // first (named barriers: `open_batch`'s wait).
+        if split && list.list.precise().is_none() {
+            // SAFETY: an open list.
+            unsafe { list.list.barriers(&[crate::indirect::uav_barrier()]) };
+        }
         let (mut table, scratch) =
-            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), split)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -5647,6 +5705,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {

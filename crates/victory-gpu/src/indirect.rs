@@ -707,11 +707,14 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// buffer) and of the `recent` ones after it. The table to add them to,
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
-/// clamp is not available.
+/// clamp is not available. `wait`: the pass waits for every earlier compute
+/// write first (on a list of named barriers; the caller records a UAV
+/// barrier on another).
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
+    wait: bool,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -745,7 +748,7 @@ pub(crate) fn open_batch(
         c,
         &list.list,
         &dst,
-        around(list, || before, false),
+        around(list, || before, wait),
         budget,
         sources,
         jobs,
@@ -3699,6 +3702,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     &list,
                     (1, &sources[0]),
                     &[(1, sources[0].clone()), (2, sources[1].clone())],
+                    false,
                 )
                 .unwrap();
                 // SAFETY: an open list; the worker's root signature and
