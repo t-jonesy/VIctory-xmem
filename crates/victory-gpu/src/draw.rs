@@ -2973,6 +2973,9 @@ impl State {
             }
             TESTED_DEPTH.set((tested.0, false));
             table_readable(list, kind, &view, group.slot, k * 8);
+            if kind == ResourceType::Srv {
+                crate::stale::sampled(list, c.host, slot, &view);
+            }
             let depth = TESTED_DEPTH.get().1;
             read_depth |= depth;
             if words[3] & BUFFER == 0 {
@@ -5478,6 +5481,9 @@ impl State {
         };
         if let Some(view) = host.mirror(index, handle, true) {
             table_readable(list, u.kind, &view, u.slot, u.table_offset_dwords);
+            if u.kind == ResourceType::Srv {
+                crate::stale::sampled(list, host, index, &view);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);

@@ -18,6 +18,10 @@
 //!   magenta, unmade slots cyan; each change is logged;
 //! - `targets_at_multi` (0, 1): `crate::resource::targets_at_multi`
 //!   (ghost-1204l T2), logged when changed;
+//! - `placed_refresh`, `placed_copied` (0, 1): the ghost fix
+//!   (`crate::resource::placed_refresh`) and `VICTORY_PLACED_COPIED`
+//!   (`crate::resource::placed_copied`, from the next copy on), logged when
+//!   changed;
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -98,10 +102,14 @@ knobs! {
     SLOT_DEBUG_COLORS "slot_debug_colors",
     // `crate::resource::targets_at_multi` (ghost-1204l T2), 0 or 1.
     TARGETS_AT_MULTI "targets_at_multi",
+    // `crate::resource::placed_refresh` (the ghost fix) and
+    // `crate::resource::placed_copied`, 0 or 1.
+    PLACED_REFRESH "placed_refresh",
+    PLACED_COPIED "placed_copied",
 }
 
 /// Knobs whose changes are logged ("live: <key> = v").
-const LOGGED: [&str; 1] = ["targets_at_multi"];
+const LOGGED: [&str; 3] = ["targets_at_multi", "placed_refresh", "placed_copied"];
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -507,6 +515,27 @@ mod tests {
         assert_eq!(knob("texture_room_percent"), None);
         assert!(KNOBS.iter().any(|k| k.name == "slot_keep_old"));
         assert!(KNOBS.iter().any(|k| k.name == "slot_debug_colors"));
+    }
+
+    /// best1204o: the ghost fix and `VICTORY_PLACED_COPIED` follow the
+    /// file while it gives them, and go back to the launch's after.
+    #[cfg(windows)]
+    #[test]
+    fn placed_refresh_and_placed_copied_follow_the_file() {
+        use crate::resource::{placed_copied, placed_refresh};
+        let launched = (placed_refresh(), placed_copied());
+        for (refresh, copied) in [("0", "1"), ("1", "0"), ("0", "0"), ("1", "1")] {
+            set("placed_refresh", Some(refresh));
+            set("placed_copied", Some(copied));
+            assert_eq!(
+                (placed_refresh(), placed_copied()),
+                (refresh == "1", copied == "1")
+            );
+        }
+        set("placed_refresh", None);
+        set("placed_copied", None);
+        assert_eq!((placed_refresh(), placed_copied()), launched);
+        assert!(LOGGED.contains(&"placed_refresh") && LOGGED.contains(&"placed_copied"));
     }
 
     #[test]

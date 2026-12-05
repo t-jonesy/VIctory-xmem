@@ -108,6 +108,8 @@ mod shadow;
 pub(crate) mod signature;
 mod switch;
 #[cfg(windows)]
+mod stale;
+#[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
 mod texback;

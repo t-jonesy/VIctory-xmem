@@ -1178,6 +1178,10 @@ pub(crate) struct HostTexture {
     /// picked by index found (`crate::draw`, `VICTORY_UPLOAD_WAIT_PENDING=1`):
     /// [`CONTENT_UNKNOWN`], [`CONTENT_BLANK`] or [`CONTENT_FILLED`].
     pub(crate) content: std::sync::atomic::AtomicU8,
+    /// The frame (plus one; 0: never) a copy on the host last brought it up
+    /// to date from a target in its memory (`crate::texture::alias`): what
+    /// a slot that shows this very copy shows is that old (`crate::stale`).
+    pub(crate) refreshed: std::sync::atomic::AtomicU64,
 }
 
 /// [`HostTexture::content`]: not looked at.
@@ -1256,6 +1260,14 @@ struct Hosted {
     /// copy, plus one (0: never), and that target (diagnostics, best1204m).
     alias_copied: std::sync::atomic::AtomicU64,
     alias_source: std::sync::atomic::AtomicUsize,
+    /// Its host copy was let go or replaced ([`note_replaced`]): the frame,
+    /// plus one (0: never), why ([`REPLACED_BY_POOL_MOVE`] and the others),
+    /// and when that copy was last brought up to date by an alias copy
+    /// ([`HostTexture::refreshed`]): what a slot made before shows
+    /// (`crate::stale`, best1204o).
+    replaced: std::sync::atomic::AtomicU64,
+    replaced_why: std::sync::atomic::AtomicU8,
+    replaced_refreshed: std::sync::atomic::AtomicU64,
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1437,6 +1449,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        note_replaced(r, &old.0, REPLACED_FOR_LEVELS);
         if old.0.filled {
             sweep_members().remove(&(this as usize));
         }
@@ -1604,19 +1617,129 @@ pub(crate) static ALIAS_COUNTS: [std::sync::atomic::AtomicU64; 7] =
 pub(crate) const ALIAS_COPIES: usize = 0;
 pub(crate) const ALIAS_REFUSED: usize = 3;
 
-/// A copy into `placed` from `source` was recorded (`crate::texture::alias`).
+/// A copy into `placed` from `source` was recorded (`crate::texture::alias`)
+/// into its host copy `into`: the copy and the view note when, the view's
+/// format counts as one the title aliases (`crate::stale`), and with
+/// [`placed_refresh`] the view counts as a copy destination, so its host
+/// copy is never let go or moved for one no slot shows ([`movable`]).
 #[cfg(windows)]
-pub(crate) fn alias_copied(placed: This, source: This) {
+pub(crate) fn alias_copied(placed: This, source: This, into: Option<&HostTexture>) {
     use std::sync::atomic::Ordering::Relaxed;
     ALIAS_COUNTS[ALIAS_COPIES].fetch_add(1, Relaxed);
     if placed.is_null() {
         return;
     }
     let r = resource(placed);
-    r.host
-        .alias_copied
-        .store(crate::frame::current() + 1, Relaxed);
+    let now = crate::frame::current() + 1;
+    r.host.alias_copied.store(now, Relaxed);
     r.host.alias_source.store(source as usize, Relaxed);
+    if let Some(into) = into {
+        into.refreshed.store(now, Relaxed);
+    }
+    crate::stale::aliased_format(r.desc.format);
+    if placed_refresh() {
+        r.host.copy_destination.store(true, Relaxed);
+    }
+}
+
+/// `VICTORY_PLACED_REFRESH` (live `placed_refresh`; default 1, best1204o):
+/// a placed view kept up to date by alias copies (`crate::texture::alias`)
+/// is a copy destination: [`move_out`] (`VICTORY_POOL_MOVE`) and the idle
+/// sweep leave its host copy alone; and a slot found showing an older host
+/// copy of such a view than the one the copies go into is made again from
+/// its view once the list that copied has run (`crate::stale`,
+/// `HostHeap::texture_slot_reshow`). That is the ghost of ghost-1204l and
+/// the phone's backdrop (review-1204 C1): the depth of field's half-size
+/// scene, an R9G9B9E5 view of an R32_UINT target, was moved out of a block
+/// under the load-in's memory pressure; the alias copies went into the
+/// new copy, and the slot the draws read through their tables kept the
+/// old one, frozen at the load-in, for the session. 0: as before (the
+/// diagnostic line still counts).
+#[cfg(windows)]
+pub(crate) fn placed_refresh() -> bool {
+    #[cfg(test)]
+    match PLACED_REFRESH_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::PLACED_REFRESH.on(|| {
+        *LAUNCHED.get_or_init(|| {
+            let on = std::env::var("VICTORY_PLACED_REFRESH").map_or(true, |v| v.trim() != "0");
+            tracing::info!(
+                on,
+                "placed views kept up to date by alias copies stay where their slots look (VICTORY_PLACED_REFRESH)"
+            );
+            on
+        })
+    })
+}
+
+/// A test's choice for [`placed_refresh`]: 0 the switch, 1 off, 2 on.
+#[cfg(all(windows, test))]
+pub(crate) static PLACED_REFRESH_IN_TEST: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// What `crate::stale` asks of a placed view's texture `this`: its
+/// description, whether alias copies keep it up to date and from which
+/// target (title address of that target too), whether the host copied
+/// into it otherwise, its host copy now (the raw texture, and when an
+/// alias copy last went into it), and what [`note_replaced`] noted of the
+/// last copy let go. `None` if it has no host copy.
+#[cfg(windows)]
+pub(crate) struct PlacedState {
+    pub(crate) width: u64,
+    pub(crate) height: u32,
+    pub(crate) format: u32,
+    pub(crate) levels: u16,
+    pub(crate) alias_copied: u64,
+    pub(crate) alias_source: usize,
+    pub(crate) source_address: u64,
+    pub(crate) host_wrote: bool,
+    pub(crate) current: usize,
+    pub(crate) refreshed: u64,
+    pub(crate) replaced: u64,
+    pub(crate) replaced_why: u8,
+    pub(crate) replaced_refreshed: u64,
+    pub(crate) copy_destination: bool,
+}
+
+#[cfg(windows)]
+pub(crate) fn placed_state(this: This) -> Option<PlacedState> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
+        return None;
+    }
+    let copy = made_copy(this)?;
+    let source = r.host.alias_source.load(Relaxed);
+    // (The source's address only while it lives: a texture leaves the table
+    // before it is freed.)
+    let source_address = if source != 0 && textures().contains(&source) {
+        resource(source as This).data() as u64
+    } else {
+        0
+    };
+    Some(PlacedState {
+        width: r.desc.width,
+        height: r.desc.height,
+        format: r.desc.format,
+        levels: r.desc.mip_levels,
+        alias_copied: r.host.alias_copied.load(Relaxed),
+        alias_source: source,
+        source_address,
+        host_wrote: crate::texture::host_wrote(this as usize),
+        current: windows::core::Interface::as_raw(&copy.texture) as usize,
+        refreshed: copy.refreshed.load(Relaxed),
+        replaced: r.host.replaced.load(Relaxed),
+        replaced_why: r.host.replaced_why.load(Relaxed),
+        replaced_refreshed: r.host.replaced_refreshed.load(Relaxed),
+        copy_destination: r.host.copy_destination.load(Relaxed),
+    })
 }
 
 /// `placed` (a placed view's texture) found no target to copy from
@@ -2518,6 +2641,51 @@ fn pool_move_bytes() -> u64 {
     }) << 20
 }
 
+/// Whether [`move_out`] may let go of the host copy of texture `r` (at
+/// `at`) to make it anew in another block: a texture placed in title
+/// memory, filled from it, that the host never copied into
+/// (`crate::texture::host_wrote`) and that no copy on the host keeps up to
+/// date (`copy_destination`, which alias copies set with
+/// [`placed_refresh`]). Before best1204o an alias view (an R9G9B9E5 view
+/// of an R32_UINT target the title's shaders write: the sky, the bounced
+/// light, the half-size scene the depth of field and the phone's backdrop
+/// blur) was moved too: its new copy was filled by the alias copies, no
+/// upload ever ran to make its slots again, and the slots draws read
+/// through tables went on showing the old copy, frozen at the move, a
+/// picture of the first world frames (the ghost).
+#[cfg(windows)]
+fn movable(r: &Resource, at: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    fills(&r.desc)
+        && r.host.placed.load(Relaxed)
+        && !crate::texture::host_wrote(at)
+        && !r.host.copy_destination.load(Relaxed)
+}
+
+/// [`Hosted::replaced_why`]: [`move_out`] let it go for another block.
+#[cfg(windows)]
+pub(crate) const REPLACED_BY_POOL_MOVE: u8 = 1;
+/// [`want_level`] replaced it by one with more levels.
+#[cfg(windows)]
+pub(crate) const REPLACED_FOR_LEVELS: u8 = 2;
+/// [`take_idle`] let it go as idle.
+#[cfg(windows)]
+pub(crate) const REPLACED_AS_IDLE: u8 = 3;
+
+/// The host copy `old` of texture `r` is let go or replaced (`why`):
+/// noted for `crate::stale`, which tells a slot that still shows it.
+#[cfg(windows)]
+fn note_replaced(r: &Resource, old: &HostTexture, why: u8) {
+    use std::sync::atomic::Ordering::Relaxed;
+    r.host
+        .replaced
+        .store(crate::frame::current() + 1, Relaxed);
+    r.host.replaced_why.store(why, Relaxed);
+    r.host
+        .replaced_refreshed
+        .store(old.refreshed.load(Relaxed), Relaxed);
+}
+
 /// Since the start: textures moved out of waited-out blocks ([`move_out`]), their bytes, passes.
 #[cfg(windows)]
 pub(crate) static MOVED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -2545,7 +2713,7 @@ fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
         }
         // SAFETY: as in `take_idle` (the caller holds the table).
         let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+        if !movable(r, at) {
             continue;
         }
         let Ok(mut made) = r.host.made.try_lock() else {
@@ -2564,6 +2732,7 @@ fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
         crate::texture::unstage(at as This);
         r.host.grown.store(true, Relaxed);
         if let Some(old) = made.take() {
+            note_replaced(r, &old.0, REPLACED_BY_POOL_MOVE);
             bytes += old.0.bytes;
             if old.0.filled {
                 sweep_members().remove(&at);
@@ -2654,7 +2823,9 @@ fn take_idle(
         r.host.used.store(0, Relaxed);
         sweep_members().remove(&at);
         r.host.gone.store(true, Relaxed);
-        made.take()?
+        let taken = made.take()?;
+        note_replaced(r, &taken.0, REPLACED_AS_IDLE);
+        taken
     };
     KINDS[2].fetch_add(1, Relaxed);
     KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -3116,6 +3287,7 @@ impl HostTexture {
             piece,
             leaving_alone: Default::default(),
             content: std::sync::atomic::AtomicU8::new(CONTENT_UNKNOWN),
+            refreshed: Default::default(),
         }
     }
 }
@@ -3503,6 +3675,9 @@ fn hand_out_resource(
             copy_destination: Default::default(),
             alias_copied: std::sync::atomic::AtomicU64::new(0),
             alias_source: std::sync::atomic::AtomicUsize::new(0),
+            replaced: std::sync::atomic::AtomicU64::new(0),
+            replaced_why: std::sync::atomic::AtomicU8::new(0),
+            replaced_refreshed: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4018,7 +4193,10 @@ pub(crate) fn placed_copied() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_COPIED"))
+    // (Live `placed_copied`, best1204o: from the next copy on. Views a twin
+    // copy filled before keep it while their memory is unchanged; for a
+    // clean A/B launch with the switch instead.)
+    crate::live::PLACED_COPIED.on(|| *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_COPIED")))
 }
 
 /// A test's choice for [`placed_copied`]: 0 the switch, 1 off, 2 on.
@@ -5931,6 +6109,102 @@ float4 lit() : SV_Target { return 1.0; }
         );
         want_level(texture, 0);
         assert_eq!(host_copy(texture).unwrap().serial, more.serial);
+    }
+
+    /// The ghost (best1204o): an R9G9B9E5 view placed at an R32_UINT target
+    /// the host writes, kept up to date by alias copies. With
+    /// `VICTORY_PLACED_REFRESH` the copy makes it a copy destination, which
+    /// the pool's moves leave alone; without, it may be moved, and then a
+    /// slot made before shows the old copy while the copies go into the new
+    /// one: `crate::stale` finds that slot stale and has it made again.
+    #[cfg(windows)]
+    #[test]
+    fn an_alias_view_stays_where_its_slots_look() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        const UNORDERED: u32 = 0x4;
+        let run = |refresh: bool| {
+            PLACED_REFRESH_IN_TEST.store(if refresh { 2 } else { 1 }, Relaxed);
+            // R32_UINT 8x8 the host writes, and an R9G9B9E5 view at its
+            // address (as the depth of field's half-size scene).
+            let mut target = null;
+            let desc = ResourceDesc {
+                flags: UNORDERED,
+                ..texture(8, 8, 42, 1)
+            };
+            assert_eq!(
+                create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), iid, &mut target),
+                S_OK
+            );
+            let (at, _) = texture_memory(target).unwrap();
+            let words = [3, 0, 0, 0, 8, 0, 8, (1 << 16) | 1, 67, 1, 0, 0, 0, 0];
+            let lease = texture_at(at as u64, &words).unwrap();
+            let view = lease.this();
+            assert!(host_resource(view).is_some());
+            assert!(movable(resource(view), view as usize), "a placed view the title fills");
+            let copy_into = |list: &crate::host::HostList| {
+                assert!(crate::texture::alias(list, view, target), "the alias copy is recorded");
+            };
+            let list = host.new_list().unwrap();
+            copy_into(&list);
+            list.close();
+            host.execute(&[&list]);
+            let first = placed_state(view).unwrap();
+            assert!(first.alias_copied != 0 && first.refreshed == first.alias_copied);
+            assert_eq!(first.alias_source, target as usize);
+            assert_eq!(
+                movable(resource(view), view as usize),
+                !refresh,
+                "an alias view is never moved with the switch"
+            );
+            // What `move_out` does to a copy it moves.
+            {
+                let r = resource(view);
+                let mut made = r.host.made.lock().unwrap();
+                let old = made.take().unwrap();
+                note_replaced(r, &old.0, REPLACED_BY_POOL_MOVE);
+                REPLACED.lock().unwrap().push((crate::host::moment(), old));
+            }
+            let list = host.new_list().unwrap();
+            copy_into(&list);
+            list.close();
+            host.execute(&[&list]);
+            let now = placed_state(view).unwrap();
+            assert_ne!(now.current, first.current, "the copies go into a new copy");
+            assert_eq!(now.replaced_why, REPLACED_BY_POOL_MOVE);
+            assert_eq!(now.replaced_refreshed, first.refreshed);
+            // A slot made before shows the first copy.
+            let seen = crate::stale::Seen {
+                current: now.current,
+                refreshed: now.refreshed,
+                alias_copied: now.alias_copied,
+                replaced: now.replaced,
+                replaced_refreshed: now.replaced_refreshed,
+            };
+            let frame = now.refreshed - 1 + 2 * crate::stale::STALE_FRAMES;
+            let later = crate::stale::Seen {
+                refreshed: frame + 1,
+                alias_copied: frame + 1,
+                ..seen
+            };
+            let v = crate::stale::judge(frame, first.current, &later, placed_refresh());
+            assert!(v.fed && v.shows_other && v.stale, "{v:?}");
+            assert_eq!(v.reshow, refresh, "made again with the switch only");
+            let v = crate::stale::judge(frame, now.current, &later, placed_refresh());
+            assert!(!v.stale && !v.reshow, "{v:?}");
+            drop(lease);
+            object::release_boxed::<Resource>(target);
+        };
+        run(true);
+        run(false);
+        PLACED_REFRESH_IN_TEST.store(0, Relaxed);
+        println!(
+            "alias view: copy destination (never moved) with the switch; moved without, its old slot found stale"
+        );
     }
 
     /// A view's texture takes a copy into the texture under it only where

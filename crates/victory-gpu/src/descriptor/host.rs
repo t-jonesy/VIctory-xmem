@@ -314,6 +314,15 @@ static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// made due at the next texture pass ([`HostHeap::texture_slots_remapped`]).
 static MOVED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// Slots to make again from their record ([`HostHeap::texture_slot_reshow`]):
+/// the submission to wait for, the heap (its address), the slot and its
+/// record; and the slots asked for and not made yet.
+static RESHOWS: Mutex<Vec<(u64, usize, u32, u64)>> = Mutex::new(Vec::new());
+static RESHOW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, u32), u64>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Frames after which a slot asked for and not made is asked for again.
+const RESHOW_AGAIN_FRAMES: u64 = 240;
+
 pub(crate) fn moved(starts: Vec<u64>) {
     MOVED.lock().unwrap_or_else(|e| e.into_inner()).extend(starts);
 }
@@ -3453,6 +3462,8 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         meanwhile_line();
         crate::resource::alias_line();
+        crate::stale::line();
+        self.texture_slots_reshown();
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4342,6 +4353,96 @@ impl HostHeap {
     }
 
     /// What slot `index` views.
+    /// The raw host resource slot `index` keeps (0: none): what its view
+    /// shows, without taking a reference (`crate::stale`).
+    pub(crate) fn kept_raw(&self, index: u32) -> usize {
+        self.kept.get(index as usize).map_or(0, |kept| {
+            kept.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, |r| windows::core::Interface::as_raw(r) as usize)
+        })
+    }
+
+    /// Slot `index` shows an older host copy of its placed texture than the
+    /// one alias copies bring up to date now (`crate::stale`): it is made
+    /// again from the very record it was made from once `list`, which
+    /// copied into the new one, has run ([`HostHeap::texture_slots_flip`]
+    /// takes it). Once a slot until then. Returns whether it was asked.
+    pub(crate) fn texture_slot_reshow(&self, list: &crate::host::HostList, index: u32) -> bool {
+        let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
+            return false;
+        };
+        let heap = std::ptr::from_ref(self) as usize;
+        // (Asked again after a while: a list that never ran.)
+        let frame = crate::frame::current();
+        match RESHOW_PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((heap, index))
+        {
+            std::collections::hash_map::Entry::Occupied(mut asked) => {
+                if frame.saturating_sub(*asked.get()) < RESHOW_AGAIN_FRAMES {
+                    return false;
+                }
+                asked.insert(frame);
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(frame);
+            }
+        }
+        list.defer_host(move || {
+            let after = crate::host::submissions().0;
+            RESHOWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((after, heap, index, key));
+        });
+        true
+    }
+
+    /// Makes the slots of [`HostHeap::texture_slot_reshow`] whose list has
+    /// run, if they are still made from the record they were asked with;
+    /// returns how many.
+    fn texture_slots_reshown(&self) -> usize {
+        let finished = crate::host::submissions().1;
+        let own = std::ptr::from_ref(self) as usize;
+        let ready: Vec<(u64, usize, u32, u64)> = {
+            let mut all = RESHOWS.lock().unwrap_or_else(|e| e.into_inner());
+            if all.is_empty() {
+                return 0;
+            }
+            let (ready, wait) = all
+                .drain(..)
+                .partition(|&(after, heap, ..)| after <= finished && heap == own);
+            *all = wait;
+            ready
+        };
+        let mut made = 0;
+        for (_, heap, index, key) in ready {
+            RESHOW_PENDING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(heap, index));
+            let _made = self.made.lock(index);
+            if self.made.get(index) != Some(key) {
+                continue;
+            }
+            let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+                continue;
+            };
+            if let Some(kept) = make_descriptor(&view, self.at(index), None, true) {
+                #[cfg(feature = "diagnostics")]
+                note_before(index, key, "reshown (best1204o)");
+                self.put(index);
+                self.keep(index, kept);
+                made += 1;
+            }
+        }
+        crate::stale::reshown(made as u64);
+        made
+    }
+
     pub(crate) fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept
             .get(index as usize)?
