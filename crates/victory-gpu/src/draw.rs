@@ -4027,6 +4027,14 @@ impl State {
                 }
                 if print == crate::texture::blank_print(len) {
                     HEAP_TEXTURES_BLANK[1].fetch_add(1, Ordering::Relaxed);
+                    crate::blankwatch::filled_after_blank(
+                        heap.handle(index).and_then(crate::descriptor::view).as_ref(),
+                        index,
+                        looks,
+                        (at, len),
+                        frame,
+                        notified,
+                    );
                 }
                 if watch.is_none() {
                     crate::inplace::follow_texture(start, end, true);
@@ -6342,8 +6350,7 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let aliased = crate::texture::alias_refresh(list, *resource as This);
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

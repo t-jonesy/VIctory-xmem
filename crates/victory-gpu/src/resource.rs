@@ -1251,6 +1251,11 @@ struct Hosted {
     grown: std::sync::atomic::AtomicBool,
     /// Once used as a copy destination, the host allocation carries GPU data.
     copy_destination: std::sync::atomic::AtomicBool,
+    /// A placed view's texture brought up to date from a target in its
+    /// memory ([`alias_lookup`], `crate::texture::alias`): the frame of the last
+    /// copy, plus one (0: never), and that target (diagnostics, best1204m).
+    alias_copied: std::sync::atomic::AtomicU64,
+    alias_source: std::sync::atomic::AtomicUsize,
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1470,11 +1475,220 @@ fn sweep_members() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<
 
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
-/// title places in that memory in another format shows ([`alias_of`]). A
+/// title places in that memory in another format shows ([`alias_lookup`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::Mutex<Targets> = std::sync::Mutex::new(Targets::new());
+
+/// The textures the host writes, by the address of their memory
+/// ([`TARGETS_AT`]): the one made last there (as before best1204m: one made
+/// at the address of a live one takes its place, and when it goes the older
+/// one is found no more), and every live one, oldest first
+/// ([`targets_at_multi`]). Both are kept whatever the switch says, for the
+/// counts of the alias line ([`alias_line`]) and so it can change live.
+#[derive(Default)]
+struct Targets {
+    at: std::collections::BTreeMap<u64, usize>,
+    all: std::collections::BTreeMap<u64, Vec<usize>>,
+}
+
+impl Targets {
+    const fn new() -> Targets {
+        Targets {
+            at: std::collections::BTreeMap::new(),
+            all: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// `texture` was made at `address`: the one it took the place of in
+    /// `at`, if any (live: a texture leaves the table when it goes).
+    fn insert(&mut self, address: u64, texture: usize) -> Option<usize> {
+        self.all.entry(address).or_default().push(texture);
+        self.at
+            .insert(address, texture)
+            .filter(|&old| old != texture)
+    }
+
+    /// `texture` at `address` goes: how many live ones there `at` no longer
+    /// finds because of it (it was the one there, and others are left).
+    fn remove(&mut self, address: u64, texture: usize) -> usize {
+        let left = match self.all.get_mut(&address) {
+            Some(list) => {
+                list.retain(|&t| t != texture);
+                let left = list.len();
+                if left == 0 {
+                    self.all.remove(&address);
+                }
+                left
+            }
+            None => 0,
+        };
+        if self.at.get(&address) == Some(&texture) {
+            self.at.remove(&address);
+            return left;
+        }
+        0
+    }
+
+    /// The live ones at `address` [`alias_lookup`] may take, newest first:
+    /// `at`'s one alone, or with `multi` all of them.
+    fn at(&self, address: u64, multi: bool) -> Vec<usize> {
+        if multi {
+            self.all
+                .get(&address)
+                .map(|list| list.iter().rev().copied().collect())
+                .unwrap_or_default()
+        } else {
+            self.at.get(&address).copied().into_iter().collect()
+        }
+    }
+
+    /// The nearest address at or below `address` short of it, and the
+    /// newest texture there (`placed_inside_target`).
+    fn before(&self, address: u64, multi: bool) -> Option<(u64, usize)> {
+        if multi {
+            self.all
+                .range(..address)
+                .next_back()
+                .and_then(|(&start, list)| Some((start, *list.last()?)))
+        } else {
+            self.at
+                .range(..address)
+                .next_back()
+                .map(|(&start, &other)| (start, other))
+        }
+    }
+}
+
+/// `VICTORY_TARGETS_AT_MULTI` (live `targets_at_multi`; default 0): a view
+/// the title placed in another format at the address of a texture the host
+/// writes is matched to any live one there of its shape, the newest first
+/// ([`Targets`]), not only to the last one made there; when that one goes,
+/// an older one still there is found again (ghost-1204l H1: an R9G9B9E5 view
+/// lost its target and kept showing its last copy, a frozen early frame).
+/// 0: as before.
+#[cfg(windows)]
+pub(crate) fn targets_at_multi() -> bool {
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::TARGETS_AT_MULTI.on(|| {
+        *LAUNCHED.get_or_init(|| {
+            let on = std::env::var("VICTORY_TARGETS_AT_MULTI").is_ok_and(|v| v.trim() == "1");
+            tracing::info!(
+                on,
+                "placed views find every live target at their address (VICTORY_TARGETS_AT_MULTI)"
+            );
+            on
+        })
+    })
+}
+
+/// Why [`alias_lookup`] found no target for a placed view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Miss {
+    /// Not a placed view's texture of the kind looked up at all.
+    NotPlaced,
+    /// No live target at its address (as the switch finds them).
+    NoTarget,
+    /// One there, not of its shape.
+    OtherTarget,
+}
+
+/// Since the last alias line ([`alias_line`]): alias copies recorded (0),
+/// views that had a copy and found no target (1: none there, 2: another
+/// shape), copies refused by `crate::texture::alias` (3), targets that took
+/// the place of a live one in the map (4), live ones the map lost when the
+/// one in their place went (5), R8 or once-blank slots found filled (6).
+#[cfg(windows)]
+pub(crate) static ALIAS_COUNTS: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+pub(crate) const ALIAS_COPIES: usize = 0;
+pub(crate) const ALIAS_REFUSED: usize = 3;
+
+/// A copy into `placed` from `source` was recorded (`crate::texture::alias`).
+#[cfg(windows)]
+pub(crate) fn alias_copied(placed: This, source: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ALIAS_COUNTS[ALIAS_COPIES].fetch_add(1, Relaxed);
+    if placed.is_null() {
+        return;
+    }
+    let r = resource(placed);
+    r.host
+        .alias_copied
+        .store(crate::frame::current() + 1, Relaxed);
+    r.host.alias_source.store(source as usize, Relaxed);
+}
+
+/// `placed` (a placed view's texture) found no target to copy from
+/// (`miss`), or its copy was refused (`None`). Counted if it was copied
+/// before, or refused; said once a view (64 lines a session).
+#[cfg(windows)]
+pub(crate) fn alias_lost(placed: This, miss: Option<Miss>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if placed.is_null() {
+        return;
+    }
+    let r = resource(placed);
+    let copied = r.host.alias_copied.load(Relaxed);
+    let which = match miss {
+        None => ALIAS_REFUSED,
+        Some(_) if copied == 0 => return,
+        Some(Miss::NoTarget) => 1,
+        Some(_) => 2,
+    };
+    ALIAS_COUNTS[which].fetch_add(1, Relaxed);
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() >= 64 || !said.insert(placed as usize) {
+            return;
+        }
+    }
+    let source = r.host.alias_source.load(Relaxed);
+    let alive = source != 0 && textures().contains(&source);
+    tracing::warn!(
+        view = ?placed,
+        address = format_args!("{:#x}", r.data() as u64),
+        size = format_args!("{}x{}", r.desc.width, r.desc.height),
+        format = r.desc.format,
+        levels = r.desc.mip_levels,
+        layers = r.desc.depth_or_array_size,
+        source = format_args!("{source:#x}"),
+        source_alive = alive,
+        last_copy_frame = copied.checked_sub(1),
+        frame = crate::frame::current(),
+        why = ["", "no target at its address", "another target at its address", "copy refused"][which],
+        "alias: a view placed in a target's memory in another format lost its copy and keeps showing what it had"
+    );
+}
+
+/// The five-second line of [`ALIAS_COUNTS`] (ghost-1204l T1).
+#[cfg(windows)]
+pub(crate) fn alias_line() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now.saturating_sub(last) < 5000
+        || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
+        return;
+    }
+    let c: [u64; 7] = std::array::from_fn(|i| ALIAS_COUNTS[i].swap(0, Relaxed));
+    tracing::info!(
+        "alias refresh (5 s, targets_at_multi={}): copies {}; lost {} (no target {} / other target {} / refused {}); target map: overwritten {}, orphaned {}; once-blank or R8 slots found filled {}",
+        u8::from(targets_at_multi()),
+        c[0],
+        c[1] + c[2] + c[3],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5],
+        c[6]
+    );
+}
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the same
@@ -1494,9 +1708,15 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// stage wrote all zeros from a first stage that held light (run 88).
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
+    alias_lookup(this).ok()
+}
+
+/// [`alias_of`], and why it found none (best1204m).
+#[cfg(windows)]
+pub(crate) fn alias_lookup(this: This) -> Result<This, Miss> {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
-        return None;
+        return Err(Miss::NotPlaced);
     }
     let r = resource(this);
     // A level count of 0 asks for a full chain: not counted here.
@@ -1507,22 +1727,32 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             && d.sample_count <= 1
     };
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
-        return None;
+        return Err(Miss::NotPlaced);
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    let o = resource(other);
     const DEPTH: u32 = 0x2;
-    let same = one(&o.desc)
-        && o.desc.dimension == r.desc.dimension
-        && o.desc.width == r.desc.width
-        && o.desc.height == r.desc.height
-        && o.desc.mip_levels == r.desc.mip_levels
-        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
-        && o.desc.flags & DEPTH == 0
-        && target_format(o.desc.format) == o.desc.format
-        && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
+    let like = |o: &Resource| {
+        one(&o.desc)
+            && o.desc.dimension == r.desc.dimension
+            && o.desc.width == r.desc.width
+            && o.desc.height == r.desc.height
+            && o.desc.mip_levels == r.desc.mip_levels
+            && o.desc.depth_or_array_size == r.desc.depth_or_array_size
+            && o.desc.flags & DEPTH == 0
+            && target_format(o.desc.format) == o.desc.format
+            && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format))
+    };
+    // (With `targets_at_multi` the newest live one of its shape there,
+    // else the newest there, said below.)
+    let there = targets.at(r.data() as u64, targets_at_multi());
+    let other = *there
+        .iter()
+        .find(|&&o| like(resource(o as This)))
+        .or(there.first())
+        .ok_or(Miss::NoTarget)? as This;
+    let o = resource(other);
+    let same = like(o);
     if !same && r.desc.sample_count <= 1 {
         // What shaders wrote there is on the card in the other texture; this
         // one is filled from title memory, which they never reached. Each
@@ -1547,13 +1777,13 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    same.then_some(other).ok_or(Miss::OtherTarget)
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the
 /// title placed at `address` ([`texture_at`]), `this`, lies inside the
 /// memory of a texture the host renders to or writes without starting
-/// where that texture starts. [`alias_of`] finds only a view at the very
+/// where that texture starts. [`alias_lookup`] finds only a view at the very
 /// start; one placed further in (a level, a layer, a corner of an atlas) is
 /// filled from title memory, which the host's writes never reach: what
 /// lay there before (another texture's bytes) or zeros. Diagnostics for
@@ -1562,10 +1792,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
 fn placed_inside_target(address: u64, this: This) {
     let hit = {
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        targets
-            .range(..address)
-            .next_back()
-            .map(|(&start, &other)| (start, other))
+        targets.before(address, targets_at_multi())
     };
     let Some((start, other)) = hit else {
         return;
@@ -3274,6 +3501,8 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             copy_destination: Default::default(),
+            alias_copied: std::sync::atomic::AtomicU64::new(0),
+            alias_source: std::sync::atomic::AtomicUsize::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3285,10 +3514,14 @@ fn hand_out_resource(
             crate::texback::replaced(resource.data() as usize);
         }
         if !fills(&desc) {
-            TARGETS_AT
+            let address = resource.data() as u64;
+            let old = TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+                .insert(address, at);
+            if let Some(old) = old {
+                target_replaced(address, old, &desc);
+            }
         }
     }
     #[cfg(windows)]
@@ -3297,6 +3530,55 @@ fn hand_out_resource(
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+}
+
+/// A target made at `address` took the place of `old`, live, in the map's
+/// one-per-address view ([`Targets`]): counted, said (32 lines a session).
+#[cfg(windows)]
+fn target_replaced(address: u64, old: usize, desc: &ResourceDesc) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    ALIAS_COUNTS[4].fetch_add(1, Relaxed);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) >= 32 {
+        return;
+    }
+    let o = resource(old as This);
+    tracing::info!(
+        address = format_args!("{address:#x}"),
+        new = format_args!(
+            "{}x{} f{} levels {} layers {}",
+            desc.width, desc.height, desc.format, desc.mip_levels, desc.depth_or_array_size
+        ),
+        old = format_args!(
+            "{old:#x} {}x{} f{} levels {} layers {}",
+            o.desc.width,
+            o.desc.height,
+            o.desc.format,
+            o.desc.mip_levels,
+            o.desc.depth_or_array_size
+        ),
+        frame = crate::frame::current(),
+        "target map: a texture the host writes was made where a live one is; the map keeps the new one only"
+    );
+}
+
+/// A target at `address` went, and `left` live ones there are lost to the
+/// map's one-per-address view ([`Targets`]): counted, said (32 lines).
+#[cfg(windows)]
+fn target_orphaned(address: u64, left: usize, desc: &ResourceDesc) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    ALIAS_COUNTS[5].fetch_add(left as u64, Relaxed);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) >= 32 {
+        return;
+    }
+    tracing::info!(
+        address = format_args!("{address:#x}"),
+        gone = format_args!("{}x{} f{}", desc.width, desc.height, desc.format),
+        left,
+        frame = crate::frame::current(),
+        "target map: a texture the host writes went; older live ones at its address are no longer found (without VICTORY_TARGETS_AT_MULTI)"
+    );
 }
 
 #[cfg(windows)]
@@ -3316,10 +3598,13 @@ impl Drop for Resource {
                 all.remove(&address);
             }
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
+                let left = TARGETS_AT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(at, address);
+                if left != 0 {
+                    target_orphaned(at, left, &self.desc);
                 }
             }
         }
@@ -4053,6 +4338,33 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A made at an address, then B there, then B freed: A is found again
+    /// with every live target kept (`VICTORY_TARGETS_AT_MULTI`), lost to the
+    /// one-per-address view (counted orphaned).
+    #[test]
+    fn targets_at_keep_an_older_live_target_findable() {
+        let mut t = Targets::new();
+        let (at, a, b) = (0x7_0000_0000u64, 0x1000usize, 0x2000usize);
+        assert_eq!(t.insert(at, a), None);
+        assert_eq!(t.insert(at, b), Some(a));
+        assert_eq!(t.at(at, true), [b, a]);
+        assert_eq!(t.at(at, false), [b]);
+        assert_eq!(t.remove(at, b), 1);
+        assert_eq!(t.at(at, true), [a]);
+        assert_eq!(t.at(at, false), Vec::<usize>::new());
+        assert_eq!(t.before(at + 1, true), Some((at, a)));
+        assert_eq!(t.before(at + 1, false), None);
+        // A, the one the map lost, goes: nothing more lost, nothing left.
+        assert_eq!(t.remove(at, a), 0);
+        assert!(t.at(at, true).is_empty() && t.all.is_empty());
+        // The older one goes first: the newer stays in both views.
+        t.insert(at, a);
+        t.insert(at, b);
+        assert_eq!(t.remove(at, a), 0);
+        assert_eq!(t.at(at, false), [b]);
+        assert_eq!(t.at(at, true), [b]);
+    }
 
     #[cfg(windows)]
     mod native_triangle {

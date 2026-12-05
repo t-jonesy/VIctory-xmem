@@ -164,8 +164,32 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+/// Brings `placed`, a texture a shader reads, up to date from the target
+/// in its memory if it is a placed view of one in another format
+/// ([`crate::resource::alias_lookup`], [`alias`]): whether it was. A view
+/// that was copied before and finds no target now, or whose copy is
+/// refused, is counted and said (`crate::resource::alias_lost`, ghost-1204l
+/// T1): it keeps showing its last copy.
+pub(crate) fn alias_refresh(list: &HostList, placed: This) -> bool {
+    use crate::resource::Miss;
+    match crate::resource::alias_lookup(placed) {
+        Ok(source) => {
+            let done = alias(list, placed, source);
+            if !done {
+                crate::resource::alias_lost(placed, None);
+            }
+            done
+        }
+        Err(Miss::NotPlaced) => false,
+        Err(miss) => {
+            crate::resource::alias_lost(placed, Some(miss));
+            false
+        }
+    }
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
-/// of `source` in another format (`crate::resource::alias_of`), up to date
+/// of `source` in another format (`crate::resource::alias_lookup`), up to date
 /// with what the host wrote to `source`: the texels of every level and
 /// layer are copied as they are.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
@@ -307,6 +331,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    crate::resource::alias_copied(placed, source);
     let Some(buffer) = &through.buffer else {
         unsafe {
             for index in 0..through.parts.len() {

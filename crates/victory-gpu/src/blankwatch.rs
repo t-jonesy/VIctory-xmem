@@ -224,3 +224,68 @@ pub(crate) fn still_blank(view: Option<&View>, slot: u32, looks: u8, at: u64, le
         "lod-black: a texture is still blank after 3 rechecks"
     );
 }
+
+/// Lines of [`filled_after_blank`] a session.
+const FILLED_LINES: u64 = 200;
+
+/// A look at slot `slot`'s texture (holding `view`), `[at, at + len)`,
+/// whose memory read blank when it was uploaded or looked at last, found it
+/// changed at `frame` (`notified`: told by the memory's watch, not read).
+/// Said for R8 textures (the lod-black ring slots that stayed blank in the
+/// ghost runs, ghost-1204l) and textures said blank before, once each, at
+/// most [`FILLED_LINES`] a session; counted in the alias line.
+pub(crate) fn filled_after_blank(
+    view: Option<&View>,
+    slot: u32,
+    looks: u8,
+    (at, len): (u64, u64),
+    frame: u64,
+    notified: bool,
+) {
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if LINES.load(Relaxed) >= FILLED_LINES {
+        return;
+    }
+    let Some((address, words, first, copied)) = view.and_then(texture_of) else {
+        return;
+    };
+    let address = if address == 0 { at } else { address };
+    // DXGI R8_TYPELESS to R8_SINT, A8_UNORM.
+    let r8 = (60..=65).contains(&words[8]);
+    let key = (address, words[4], words[6], words[7] >> 16);
+    let said_blank = SAID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|said| said.contains_key(&key));
+    if !r8 && !said_blank {
+        return;
+    }
+    static SAID_FILLED: Mutex<Option<std::collections::HashSet<Key>>> = Mutex::new(None);
+    if !SAID_FILLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(key)
+    {
+        return;
+    }
+    LINES.fetch_add(1, Relaxed);
+    #[cfg(windows)]
+    crate::resource::ALIAS_COUNTS[6].fetch_add(1, Relaxed);
+    tracing::info!(
+        address = format_args!("{address:#x}"),
+        size = format_args!("{}x{}", words[4], words[6]),
+        format = words[8],
+        levels = words[7] >> 16,
+        first_level = first,
+        slot,
+        looks,
+        frame,
+        notified,
+        bytes = len,
+        gpu_copied = copied,
+        r8,
+        "lod-black: a slot whose texture read blank found it filled"
+    );
+}

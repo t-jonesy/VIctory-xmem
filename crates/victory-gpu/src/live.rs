@@ -16,6 +16,8 @@
 //!   `slot_keep_old` (0, 1, 2): the texture room lines and what a slot shows
 //!   while its new texture uploads; `slot_debug_colors` (0, 1): stand-ins
 //!   magenta, unmade slots cyan; each change is logged;
+//! - `targets_at_multi` (0, 1): `crate::resource::targets_at_multi`
+//!   (ghost-1204l T2), logged when changed;
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -94,7 +96,12 @@ knobs! {
     // (`crate::descriptor::host::slot_debug_colors`,
     // `VICTORY_SLOT_DEBUG_COLORS`): 0 or 1.
     SLOT_DEBUG_COLORS "slot_debug_colors",
+    // `crate::resource::targets_at_multi` (ghost-1204l T2), 0 or 1.
+    TARGETS_AT_MULTI "targets_at_multi",
 }
+
+/// Knobs whose changes are logged ("live: <key> = v").
+const LOGGED: [&str; 1] = ["targets_at_multi"];
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -206,7 +213,11 @@ fn set(key: &str, value: Option<&str>) {
             let now = value.and_then(|v| v.parse::<i64>().ok()).unwrap_or(UNSET);
             let was = k.value.swap(now, Relaxed);
             // (The texture room lines and what slots show meanwhile: logged.)
-            if was != now && (k.name.starts_with("texture_room") || k.name.starts_with("slot_")) {
+            if was != now
+                && (k.name.starts_with("texture_room")
+                    || k.name.starts_with("slot_")
+                    || LOGGED.contains(&k.name))
+            {
                 tracing::info!(
                     "live: {} = {}",
                     k.name,
