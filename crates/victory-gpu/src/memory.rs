@@ -333,6 +333,48 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Bumped whenever anything [`ready`] reads of [`MEMORY`] changes: the
+/// frame, the pendings it drains, the pages, copies, card pages, stretches
+/// and faults it keeps, or the memory itself new (upstream PR 533). Every
+/// change of `MEMORY` comes through [`ready`] or a deferred [`Memory::land`]
+/// (its only two locks that change it; the probes' locks only read), so a
+/// per-list memo at the epoch answers for a call that finds every key it
+/// would set already set ([`ready_memo`]). Kept whether the memo is on or
+/// not: a memo made before the switch went off must not match after.
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_READY_MEMO` (live `ready_memo`; default 0, best1204n, upstream
+/// PR 533 by cerealfordinner, upstream `VICTORY_MEMO` on by default): a call
+/// of [`ready`] whose list's last slow call was at the current [`EPOCH`], in
+/// the same frame and heap, and that finds every per-list key the body would
+/// set already set, answers from the list's memo without the global lock
+/// of [`MEMORY`] ([`memoed`]). Claimed upstream: 1 % lows +12 %, average the
+/// same. 0: every call takes the lock, as before.
+pub(crate) fn ready_memo() -> bool {
+    static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::READY_MEMO.on(|| {
+        *LAUNCHED.get_or_init(|| std::env::var("VICTORY_READY_MEMO").is_ok_and(|v| v.trim() == "1"))
+    })
+}
+
+/// [`ready`] calls answered from the memo (0) and slow calls with the memo
+/// on (1), since the last report; and the memo hits by dispatches that read
+/// (2) and that build (3), counted into the report's uses.
+static MEMO_COUNTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What a list's last slow [`ready`] answered, and what it answered for.
+pub(crate) struct Memo {
+    epoch: u64,
+    frame: u64,
+    heap: usize,
+    copies: usize,
+    directory: u64,
+    faults: u64,
+    base: u32,
+    card_pages: bool,
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -1382,7 +1424,21 @@ impl Memory {
             return;
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
-        let s = std::mem::take(&mut self.stats);
+        let mut s = std::mem::take(&mut self.stats);
+        // Calls the memo answered ([`ready_memo`]) are uses all the same.
+        let memo: [u64; 4] =
+            std::array::from_fn(|i| MEMO_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        s.uses[0] += memo[2];
+        s.uses[1] += memo[3];
+        if memo[0] + memo[1] != 0 {
+            tracing::info!(
+                ready_memo = u8::from(ready_memo()),
+                "title memory by address: ready memo (VICTORY_READY_MEMO) per frame: {:.1} calls answered from the list's memo, {:.1} slow calls ({:.1} % hits)",
+                memo[0] as f64 / frames,
+                memo[1] as f64 / frames,
+                100.0 * memo[0] as f64 / (memo[0] + memo[1]) as f64
+            );
+        }
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
@@ -1591,23 +1647,48 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    let memo_on = ready_memo();
+    if memo_on && let Some(ready) = memoed(list, heap, addresses, written, constants, use_, threads)
+    {
+        MEMO_COUNTS[0].fetch_add(1, Relaxed);
+        MEMO_COUNTS[2 + usize::from(use_ != Use::Reads)].fetch_add(1, Relaxed);
+        return Some(ready);
+    }
     #[cfg(feature = "diagnostics")]
     let waiting = crate::clock::Instant::now();
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
+        EPOCH.fetch_add(1, AcqRel);
     }
     let m = guard.as_mut()?;
+    if memo_on {
+        MEMO_COUNTS[1].fetch_add(1, Relaxed);
+    }
+    let mut dirty = false;
+    let sig = |m: &Memory| {
+        (
+            m.copies.len(),
+            m.card_pages.len(),
+            m.stretches.len(),
+            m.pages.len(),
+            m.faults.2,
+        )
+    };
+    let was = sig(m);
     #[cfg(feature = "diagnostics")]
     WAITED.fetch_add(
         waiting.elapsed().as_nanos() as u64,
         std::sync::atomic::Ordering::Relaxed,
     );
     if LET_GO_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        dirty = true;
         let ranges = std::mem::take(&mut *LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
         m.let_go(ranges);
     }
     if WHOLE_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        dirty = true;
         let ranges = std::mem::take(&mut *WHOLE.lock().unwrap_or_else(|e| e.into_inner()));
         let later: Vec<(u64, u64)> = ranges
             .into_iter()
@@ -1623,6 +1704,7 @@ pub(crate) fn ready(
     }
     let frame = crate::frame::current();
     if m.frame != frame {
+        dirty = true;
         m.frame = frame;
         m.refused.clear();
         m.named.fill(0);
@@ -1649,8 +1731,7 @@ pub(crate) fn ready(
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
-    // a frame with the same arguments.
-    const READ: usize = usize::MAX - 0x6d;
+    // a frame with the same arguments. (Its key `READ`: below.)
     let named =
         |kind: usize, at: u64| list.first_use(usize::MAX - (kind << 26) - (at / PAGE) as usize);
     // A title address in two constants (low dword, then bits 32 to 39), or
@@ -1710,6 +1791,7 @@ pub(crate) fn ready(
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     m.land(at);
+                    EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 }
             });
             m.bring_up(list);
@@ -1817,10 +1899,131 @@ pub(crate) fn ready(
         m.dump.walked(addresses);
     }
     let directory = &m.directory.1;
+    let directory = directory.gpu(directory.span().0);
+    if dirty || sig(m) != was {
+        EPOCH.fetch_add(1, AcqRel);
+    }
+    if memo_on {
+        let memo = Memo {
+            epoch: EPOCH.load(Acquire),
+            frame,
+            heap: key,
+            copies: m.copies.len(),
+            directory,
+            faults: m.faults.2,
+            base,
+            card_pages: !m.card_pages.is_empty(),
+        };
+        list.with_ready_memo(|slot, _| *slot = Some(memo));
+    }
     Some(Ready {
-        directory: directory.gpu(directory.span().0),
+        directory,
         faults: m.faults.2,
         base,
+    })
+}
+
+/// The list's mark for a read of title memory by address ([`ready`]).
+const READ: usize = usize::MAX - 0x6d;
+
+/// [`ready`] without the lock, when nothing it could read or do has changed
+/// for this list since its slow call (`memo.epoch`, in the same frame and
+/// heap): every key the body could set for these arguments is set already
+/// (the same short-circuits; one unset and the slow call runs). The body's
+/// other work all stands behind one of these keys or behind [`EPOCH`] (upstream
+/// #533; audited against this tree's body, see the commit). Left to the next
+/// slow call: the spare pages' refill, and the stats (the uses are counted in
+/// [`MEMO_COUNTS`] and added to the report's).
+fn memoed(
+    list: &HostList,
+    heap: &HostHeap,
+    addresses: &[u64],
+    written: &[u64],
+    constants: &[u32],
+    use_: Use,
+    threads: Option<[u32; 3]>,
+) -> Option<Ready> {
+    use std::sync::atomic::Ordering::Acquire;
+    // Pendings change what the body does the moment they are set: the slow
+    // call must run.
+    if LET_GO_PENDING.load(Acquire) || WHOLE_PENDING.load(Acquire) {
+        return None;
+    }
+    let builds = use_ != Use::Reads;
+    // (`shadow::in_buffer` takes the buffers' lock, which the slow path never
+    // holds this list's lock for: these terms are found before it is taken.)
+    let sizes = builds && sizes_wait() && asks_size(written, constants, threads);
+    let backs: Option<Vec<Option<(u64, u64)>>> =
+        (use_ == (Use::Builds { back: true })).then(|| {
+            addresses
+                .iter()
+                .filter(|&&a| a >= 1 << 32)
+                .map(|&at| crate::shadow::in_buffer(at, 1).filter(|&(_, len)| len <= BACK))
+                .collect()
+        });
+    let frame = crate::frame::current();
+    list.with_ready_memo(|memo, used| {
+        let memo = memo.as_ref()?;
+        if memo.epoch != EPOCH.load(Acquire)
+            || memo.frame != frame
+            || memo.heap != std::ptr::from_ref(heap) as usize
+        {
+            return None;
+        }
+        if !used(READ) || (sizes && !used(SIZES)) {
+            return None;
+        }
+        if !used(usize::MAX - (6 << 33) - memo.copies) {
+            return None;
+        }
+        for (i, &c) in constants.iter().enumerate() {
+            if let Some(&high) = constants.get(i + 1)
+                && (1..=0x1F).contains(&high)
+                && c >= 0x1_0000
+            {
+                let at = u64::from(c) | u64::from(high) << 32;
+                if !used(usize::MAX - (1 << 26) - (at / PAGE) as usize) {
+                    return None;
+                }
+            }
+            if builds
+                && (0x0100_0000..0x2000_0000).contains(&c)
+                && !used(usize::MAX - (1 << 26) - ((u64::from(c) << 8) / PAGE) as usize)
+            {
+                return None;
+            }
+        }
+        for (n, &at) in addresses.iter().filter(|&&a| a >= 1 << 32).enumerate() {
+            if !used(usize::MAX - (3 << 26) - (at / PAGE) as usize) {
+                return None;
+            }
+            if builds && !used(usize::MAX - (3 << 33) - (at >> 8) as usize) {
+                return None;
+            }
+            if builds && written.contains(&at) {
+                if !used(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
+                    return None;
+                }
+                if let Some(backs) = &backs
+                    && let Some((start, _)) = backs[n]
+                    && !used(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
+                {
+                    return None;
+                }
+            }
+            if !used(usize::MAX - (2 << 26) - (at / PAGE) as usize) {
+                return None;
+            }
+        }
+        if memo.card_pages {
+            list.arena_uses
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Some(Ready {
+            directory: memo.directory,
+            faults: memo.faults,
+            base: memo.base,
+        })
     })
 }
 

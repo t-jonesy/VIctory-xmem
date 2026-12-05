@@ -12,6 +12,7 @@
 //!   containers hold them);
 //! - `census=<anything>`: when its value changes, what ran since the last
 //!   census is written to `<file>.census`, by name;
+//! - `ready_memo` (0, 1): `crate::memory::ready_memo` (upstream PR 533);
 //! - `ab=<seconds>;<key>=<a>|<b>;..`: by turns of so many seconds, every key
 //!   named has its value `a`, then `b`, and so on. Each turn's frame times,
 //!   its first second left out, go to `<file>.out`.
@@ -77,6 +78,8 @@ knobs! {
     EARLY_MS "early_ms",
     TURN "turn",
     THROTTLE "throttle",
+    // `crate::memory::ready_memo` (upstream PR 533), 0 or 1.
+    READY_MEMO "ready_memo",
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
