@@ -386,6 +386,87 @@ const WINDOW_MOST: u64 = 64;
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Which in-place indirect executions are clamped alone, outside any batch
+/// (`VICTORY_IN_PLACE_ALONE`, live `in_place_alone` 0 none, 1 dispatch, 2
+/// all, 3 shadow): none by default; `dispatch` (#121), `all`, or `shadow`
+/// (upstream PR 445: only the title's ray-traced shadow and trace dispatches,
+/// 1.0.2.1 hashes, [`RT_TRACE_SHADERS`]).
+///
+/// Alone, each costs a clamp of its own after a wait for every earlier
+/// shader write, and the title issues 5000 to 11000 a frame: RX 9070 XT,
+/// 4K FSR performance, idle cinematic camera, daytime, 60 s each, 0 /
+/// dispatch / 0 / dispatch: 21.5 / 14.2 / 23.3 / 14.9 fps, GPU wait 14 /
+/// 25 / 13 / 31 ms; `all` at night 11.8 fps against `dispatch`'s 13.2.
+/// Nothing went missing in either; turn it on where pop-in shows.
+fn in_place_alone(kind: u32, hash: Option<&str>) -> bool {
+    static SET: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let launched = *SET.get_or_init(|| {
+        let set = alone_mode(std::env::var("VICTORY_IN_PLACE_ALONE").ok().as_deref());
+        tracing::info!(
+            kinds = ALONE_NAMES[usize::from(set)],
+            "in-place indirect executions clamped alone (VICTORY_IN_PLACE_ALONE)"
+        );
+        set
+    });
+    let set = crate::live::IN_PLACE_ALONE
+        .get()
+        .map_or(launched, |v| v.clamp(0, 3) as u8);
+    alone_for(set, kind, hash)
+}
+
+const ALONE_NAMES: [&str; 4] = ["none", "dispatches", "all", "shadow and trace dispatches"];
+
+/// [`in_place_alone`]'s setting: 0 none, 1 dispatches, 2 every kind, 3 the
+/// ray-traced shadow and trace dispatches.
+fn alone_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("all") => 2,
+        Some("dispatch") => 1,
+        Some("shadow") => 3,
+        _ => 0,
+    }
+}
+
+/// The shaders of the title's ray-traced shadow and trace passes (1.0.2.1),
+/// by the first 16 hex digits of their hashes (upstream PR 445): the in-place
+/// dispatches whose records a later pass writes before the batch clamp runs.
+const RT_TRACE_SHADERS: [&str; 5] = [
+    "0873f80dd84a3c5c",
+    "e8c962358d862e3f",
+    "afeea48bbb9913ad",
+    "a1b20bc47e3c9597",
+    "17829ac71aab4e8d",
+];
+
+/// Whether `kind` (PC numbering: 2 a dispatch) of the program `hash` is
+/// clamped alone under `mode` ([`alone_mode`]).
+fn alone_for(mode: u8, kind: u32, hash: Option<&str>) -> bool {
+    match mode {
+        2 => true,
+        1 => kind == 2, // DISPATCH in `execute_indirect`
+        3 => kind == 2 && hash.is_some_and(|h| RT_TRACE_SHADERS.contains(&h)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn in_place_alone_modes() {
+    assert_eq!(alone_mode(None), 0);
+    assert_eq!(alone_mode(Some("dispatch")), 1);
+    assert_eq!(alone_mode(Some(" all ")), 2);
+    assert_eq!(alone_mode(Some("shadow")), 3);
+    assert_eq!(alone_mode(Some("0")), 0);
+    assert!(alone_for(1, 2, None));
+    assert!(!alone_for(1, 10, None));
+    assert!(alone_for(2, 0, None));
+    assert!(!alone_for(0, 2, None));
+    assert!(alone_for(3, 2, Some("a1b20bc47e3c9597")));
+    assert!(!alone_for(3, 2, Some("0000000000000000")));
+    assert!(!alone_for(3, 0, Some("a1b20bc47e3c9597")));
+    assert!(!alone_for(3, 2, None));
+}
+
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
 fn in_place_indirect(arguments: u64, kind: u32) {
     // The range histogram only feeds this module's INFO report. In normal
@@ -1864,6 +1945,9 @@ impl State {
     }
 
     fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -3405,6 +3489,7 @@ impl State {
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = EARLY_BUDGETS;
+        let early_ms = crate::live::EARLY_MS.get().map_or(early_ms, |v| v.clamp(0, 100) as u64);
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
@@ -4386,6 +4471,9 @@ impl State {
     fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5647,6 +5735,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if crate::pipeline::live_skips(self.pipeline as This) {
+            return false;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5740,11 +5831,22 @@ impl State {
         let ordered = in_place;
         // Alone: no batch at all. Else a batch that a shader writing buffers
         // was recorded after is not used: a new one is opened here, after it.
+        // Kept out of batches opened before the passes that write their
+        // records only on request (`in_place_alone`): `dispatch` (#121) or
+        // `all` (the initial commit's default: in-place draws batched lost
+        // palms and trees for runs of frames, runs pop-5 and pop-11 to
+        // pop-15); each costs a clamp and a wait. By default batched, as
+        // before #121: half again the frame rate here.
+        let alone = ordered
+            && in_place_alone(kind, p.stages.first().map(|s| s.shader.hash.as_str()));
         if ordered {
             self.window = None;
         }
+        if alone {
+            self.batch = None;
+        }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if max == 1 && count.is_none() {
+        let batch = if !alone && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {

@@ -344,6 +344,11 @@ VICTORY_BAKE_SOURCES_ONLY=
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
+# Clamp in-place indirect executions alone, against pop-in (costs frame rate;
+# shadow: only the ray-traced shadow and trace dispatches, against their flicker).
+# choices: dispatch|all|shadow
+VICTORY_IN_PLACE_ALONE=
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
